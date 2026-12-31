@@ -50,3 +50,18 @@ at 1100 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.01
 at 1100 expect tracks=1 visible=- blocker=desk:partition
 at 1200 obstacle id=partition active=false
 at 1200 expect sight=desk:clear visible=desk command=desk:on
+
+# Both camera and eye rays cross authored glass in the editor preview.
+# A window never cuts away an overlapping solid wall.
+at 1300 editor_entity id=sensor kind=camera min=0.9,1.9,0 max=1.1,2.1,0.2
+at 1300 editor_entity id=observer kind=person min=0.9,0,1.9 max=1.1,1.7,2.1
+at 1300 editor_entity id=task kind=light_zone min=0.9,1.4,4 max=1.1,1.7,4.3
+at 1300 editor_entity id=behind kind=window dynamic=false min=0,0,0.95 max=2,3,1.05
+at 1300 editor_entity id=front kind=window dynamic=false min=0,0,2.95 max=2,3,3.05
+at 1300 expect editor_zone_visual=task:on
+at 1400 editor_entity id=wall kind=furniture dynamic=false min=0,0,2.99 max=2,3,3.01
+at 1400 expect editor_zone_visual=task:off
+at 1500 editor_undo
+at 1500 expect editor_zone_visual=task:on
+at 1600 editor_entity id=reflection kind=mirror dynamic=false min=0,0,1.5 max=2,3,1.6
+at 1600 expect editor_zone_visual=task:off

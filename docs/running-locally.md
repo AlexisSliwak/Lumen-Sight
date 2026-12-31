@@ -246,9 +246,15 @@ choose **Sign in** instead. For the interactive bootstrap equivalent, use
 
 ## 6. Sign in and create a property
 
-Choose **Sign in** for an existing account. Alternatively, choose **Account →
-Use browser**, enter the displayed code on your server, then return and choose
-**Finish sign-in**. Never authorize a code supplied by someone else.
+Choose **Sign in** for an existing account. On the private Docker stack,
+use direct sign-in or **Create owner account**. For browser approval,
+the coordinator must advertise the same trusted origin and path prefix
+you configured. A different host, including a different loopback name,
+can prevent approval. Use direct sign-in if the addresses differ.
+
+Choose **Account → Use browser**, enter the displayed code on your
+server, then return and choose **Finish sign-in**. Never authorize a
+code supplied by someone else.
 Check the device code after leaving its field. For a backup code, choose
 **Use recovery code** to show a full keyboard. **Use authenticator** returns
 to numeric entry. The approval form accepts recovery codes in lowercase,
@@ -278,11 +284,35 @@ recovery code, and a code from the new authenticator. Follow the
 [session and recovery steps](deployment.md#sessions-ownership-and-deletion)
 before retiring the original device.
 
+### Share or withdraw household access
+
+Under **Account → Account details**, check the household ID. As Owner,
+choose **Invite member** for a read-only Viewer or a Manager who can
+configure devices, control lights, map and correct occupancy. The role
+covers the household's current and future properties. Use **Invite Owner**
+only to grant full control. Share the one-time code privately before its
+displayed expiry. Retrying a lost reply keeps the original deadline.
+Leaving the view hides the code.
+
+The recipient needs a verified account on this coordinator with the
+invited email. For a first sign-in, use **Create owner account** and verify
+enrollment in Studio. Then choose **Accept invitation** in account details
+or on the phone's empty Properties screen. Accepting a limited invitation
+keeps an existing role. To change a Viewer to Manager or the reverse,
+remove the old membership and issue a fresh invitation.
+
+Under **Manage access**, **Withdraw invitation** cancels an offer.
+**Remove member** ends a Viewer’s or Manager’s household access and cancels
+all outstanding invitations to that address in this household, including
+Owner offers. Check each affected property separately under **Controller →
+Paired phones**. Local phone grants and other sign-ins remain active.
+
 ## 7. Claim edge, bind HA, select initial lights
 
 **Generate edge code** and **Pair a phone** show the property and local
 expiry time. Keep each code private. The code closes at its deadline.
-If it expires while you select files, setup stops before starting the
+When the last open controller code expires, the status returns to unpaired.
+If a code expires while you select files, setup stops before starting the
 controller. After successful setup, **Retry overview** refreshes the property
 without pairing a second time.
 If you are unsure whether a claim finished, check **Controller** or
@@ -341,7 +371,9 @@ Choose **Bind local edge** and enter the trusted HTTPS address and local
 administrator token. **Connect Home Assistant** validates the Home Assistant
 URL and access token at the edge. In **Lights → Choose Home Assistant
 lights**, select **Add fixture** and check the entity ID and property.
-Record the new fixture ID for authoring. Reopen the list if your selection
+Check both identifiers. The property fixture ID selects the physical
+record. The Home Assistant entity, such as `light.hall`, binds that light
+to a record in the model. Reopen the list if your selection
 expires or the property changes. Choose **Manage fixture** for an existing
 light or **Choose another light** to return to the list. Studio keeps
 your search. **Not added** shows just the remaining candidates. Each new
@@ -368,26 +400,46 @@ on a connected Android device/emulator. For iOS on macOS, install pods and run
 `pnpm ios` as described in [Mobile](mobile.md). The configured HTTPS origin must
 be reachable and trusted by the phone; host localhost is wrong.
 
-Choose **Controller → Pair a phone** on the desktop. Keep the local address, code, and fingerprint in view.
+The local default `https://127.0.0.1:7341` works on this computer only.
+Configure a trusted HTTPS address both devices can reach. Use **Controller
+→ Bind local edge** with that exact address before choosing **Pair a phone**.
+In **Map → Local pairing → Pair local edge**, enter the address and a fresh
+code. Verify the fingerprint before confirming.
 
-In the app, log in/select home, choose **Map -> Pair Local Edge**, enter the
-trusted edge endpoint/code, compare fingerprint, finish the guided pass, and
-wait for exact acknowledgements.
+During the [guided pass](mobile.md#guided-mapping-pass), the phone shows
+capture readings and upload progress. Reconstruction needs pose tracking
+and at least 30 qualified frames over three seconds. Wait for exact
+acknowledgements, then inspect the returned preview, pass ID and base
+revision before choosing **Apply reviewed map**. A later upload result
+can refer to a different pass.
 
 Open **Overview → Open property model** in the desktop workspace.
 
-Author/confirm in order:
+The approved phone grid helps position walls. A cell can affect the editor
+preview while leaving live sight clear. Draw missing blockers with **Add →
+Shape → Wall**. Leave openings around glass. A window transmits sight and
+does not cut a hole in an overlapping solid wall.
 
-1. property boundary and vertical range;
-2. indoor and bounded outdoor-property sections;
-3. directed portals, including property exits;
-4. camera definitions and expected portal coverage;
-5. fixtures using Step 7 light IDs/entity bindings;
-6. zones with matching two-way fixture mappings.
+In **Inspector → Managed Home Schema**, review the model in this order.
 
-Save and confirm `world_revision` advances. Capture proposes structural
-surfaces only; it never creates fixtures/zones. Cloud-only fallback is
-read-only.
+1. Confirm the property boundary and vertical range, then indoor and
+   bounded outdoor sections.
+2. Add directed portals, including exits. Confirm cameras and their
+   expected portal coverage.
+3. Under **Explicit Lights**, choose **+ Light Fixture Record** and expand
+   the generated ID. In **Selected property light**, match the name, entity
+   and fixture ID to the light selected in Step 7. Choose **Bind this light**.
+   For manual entry, **HA entity binding ID** takes the entity, for example
+   `light.hall`. **Live Home → All lights** shows both identifiers.
+4. Under **Light Zones**, expand a zone and edit **Fixture mappings**.
+   Verify that both the zone and fixture show the link. A new binding
+   clears **Managed** on the model record and retains mappings for review.
+   Confirm the intended records and enable management where appropriate.
+   Check the separate physical assignments in Step 9.
+
+Choose **File → Publish Home** and check the saved world revision. Opening
+a clean layout and saving it again leaves the revision unchanged. Cloud-only
+fallback is read-only. Mapping never selects lights or creates zones.
 
 **Gate:** capture complete, records confirmed, mappings agree, revision saved.
 
@@ -425,7 +477,10 @@ fixture returns to **Lights**.
 In **Overview**, open **Zone activity** to inspect active and inactive
 zones or select **No reading** to find missing observations. Open a camera
 from its current sightline, or follow the occupancy link when a blind
-section explains the selected zone's demand. Choose **Overrides** to inspect forced and external
+section explains the selected zone's activity. **Assigned zones** shows
+activity across the whole assignment. Check **Desired** for the controller’s
+decision and **Reported** for device feedback. For example, inferred outdoor
+occupancy can trigger only eligible outdoor fixtures. Choose **Overrides** to inspect forced and external
 overrides. Select a fixture and open **Assigned zones**, or select a zone
 and open **Lights in this zone**. These lists work without a floor plan.
 An inventory link can show a fixture outside the current search. Choose
@@ -573,7 +628,9 @@ has saved the project or its manifest disappeared, a normal save stops.
 Keep the unsaved edits with **Save As** in a new location, then reopen the
 original to compare. Recovery and draft exports never publish a layout.
 
-**File → Publish Home** sends the current snapshot to the bound writer.
+**File → Publish Home** sends a changed snapshot to the bound writer.
+The toolbar shows **World** for the saved property version and **Local rev**
+for a standalone draft.
 You can keep editing while it saves. Publish again to include later edits.
 Closing during publication waits for confirmation and keeps the editor
 open if more edits remain. Choose **Keep open** to cancel the pending close.
@@ -626,6 +683,22 @@ draft and filter until the next edit. Clear the search and choose
 management explicitly. Outdoor inferred occupancy and per-camera cloud
 inference require separate Owner consent.
 
+### Retire a selected light
+
+1. As Owner, confirm Shadow on the current controller. Resume Auto to
+   release any override. Turn off management and clear all zone assignments.
+2. If the model references this selection, open its record under **Explicit
+   Lights**. Use **Delete Fixture + Clear Zone Mappings** to remove the
+   record and its links, including a direct fixture ID match. Review and
+   reconfirm the affected zones. For a replacement, create a new record
+   and bind and map the replacement explicitly. Publish the changed model.
+3. Wait for pending commands and the latest configuration to be applied.
+   In **Lights → Manage fixture → Retire selection**, match the entity and
+   property, confirm and check controller sync. This removes the selection
+   from LumenSight and leaves Home Assistant unchanged. You can select it
+   again later. On a phone, use **Lights → Retire selection** after the
+   same preparation.
+
 ## 10. Review, activate, operate, verify, stop
 
 In **Overview**, select a fixture and activation zone. The sightline panel
@@ -640,7 +713,13 @@ identify records to review in the editor. These are examples. Other items
 may need the same repair. Choose **Check again** after a repair. If the
 configuration or world changed, choose **Refresh room** to reload it.
 
-In the native editor choose **Workspace → Overview → Check readiness**.
+While Shadow is confirmed, use **View → Live Home State → Show local sight
+lines** in the model. Check a blocked path across a wall and a clear path
+through an opening. An unavailable or stale overlay cannot confirm either.
+
+The bound property model has no Workspace menu. Return to **Studio →
+Overview → Automation** or to the original standalone editor window
+for **Workspace → Overview → Check readiness**.
 Owners and Managers can open matching devices and sections directly from
 the coordinator’s report. Review model-only records in the Inspector.
 Use **Check again** after corrections. To enable lighting, return to
@@ -667,7 +746,10 @@ In **Occupancy**, Owners and Managers can use **Correct count** or **Clear
 count** for confirmed blind sections with portal inference. Check the name,
 ID and reported count. Enter a whole number from 0 to 10,000, or use the
 step controls. A correction can change automatic lighting. After confirming,
-use **Refresh occupancy** to check the next controller reading. If the
+check the controller result separately from the observed count. **Queued**
+means the controller still needs to respond. After rejection or an
+unconfirmed result, use **Refresh occupancy** and review the current
+reading. A matching count alone cannot confirm this request. If the
 controller, world or reading changed, review it again before submitting.
 
 If a count correction is accepted but local cleanup fails, check the live
@@ -676,7 +758,13 @@ its earlier receipt. A newer local world or a changed count can prevent
 the controller from applying a queued correction. Review the latest readings
 before requesting another change.
 
-If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. If the controller reports a newer configuration, review that number and
+If the coordinator is unavailable, use **Pause locally** on the bound Owner
+desktop. On a cold start, Studio can offer **Review local pause** for a
+previously verified property. Check the property ID, controller and
+configuration, then confirm within two minutes. This needs a valid saved
+sign-in, a verified Owner binding and a reachable controller with an active
+lease. The desktop cannot check unseen account changes during an outage.
+If the controller reports a newer configuration, review that number and
 confirm the pause again. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.
 
 Before full verification, follow the [mobile build setup](mobile.md#build-and-launch)

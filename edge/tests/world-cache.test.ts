@@ -29,10 +29,11 @@ test('world cache verifies and installs a content-addressed bundle', async () =>
     mkdirSync(project);
     writeFileSync(join(project, 'manifest.json'), '{"schema_version":3}');
     const archive = join(directory, 'world.lumenworld');
+    // GNU tar treats a Windows drive prefix in the archive name as a remote host.
     const packed = spawnSync(
       'tar',
-      ['-cf', archive, '-C', project, 'manifest.json'],
-      {encoding: 'utf8'},
+      ['-cf', 'world.lumenworld', '-C', 'project', 'manifest.json'],
+      {cwd: directory, encoding: 'utf8', windowsHide: true},
     );
     assert.equal(packed.status, 0, packed.stderr);
     const content = readFileSync(archive);

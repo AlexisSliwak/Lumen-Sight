@@ -10,6 +10,14 @@ export interface Reading {
   issue: string;
 }
 
+export function controllerDescription(edge: RuntimeSnapshot['edge']) {
+  const last = edge.lastSeenAt && Number.isFinite(Date.parse(edge.lastSeenAt))
+    ? new Date(edge.lastSeenAt).toLocaleString() : 'never';
+  const expires = edge.state === 'pairing' && edge.pairingExpiresAt && Number.isFinite(Date.parse(edge.pairingExpiresAt))
+    ? ' · Code expires ' + new Date(edge.pairingExpiresAt).toLocaleString() : '';
+  return edge.state + expires + ' · Last seen: ' + last;
+}
+
 export function matchWords(query: string) {
   const words = query.trim().toLowerCase().split(/\s+/u);
   return (text: string) => {

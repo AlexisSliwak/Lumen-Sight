@@ -6,7 +6,8 @@
     <key>RootRelativeBundlePath</key><string>Applications/@LUMEN_APP_BUNDLE@</string>
     <key>BundleIsRelocatable</key><false/>
     <key>BundleHasStrictIdentifier</key><true/>
-    <key>BundleIsVersionChecked</key><true/>
+    <!-- A verified channel switch or recovery may restore a lower bundle revision. -->
+    <key>BundleIsVersionChecked</key><false/>
     <key>BundleOverwriteAction</key><string>upgrade</string>
   </dict>
 </array>

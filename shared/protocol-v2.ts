@@ -24,7 +24,7 @@ import {
   type SectionOccupancy,
   type ZoneRuntimeState,
 } from './generated/lumen_v2.js';
-import {toWire} from './wire.js';
+import {fromWire, toWire} from './wire.js';
 import {cameraIssue} from './camera-health.js';
 
 export const LIVE_PROTOBUF_SUBPROTOCOL = 'lumen.v2.protobuf';
@@ -139,6 +139,7 @@ function edgeStatus(value: DomainEdgeStatus): import('./generated/lumen_v2.js').
     connected: value.online ?? value.state === 'online',
     activeLease: value.state === 'online' || value.state === 'degraded',
     leaseExpiresAtUnixMs: unixMilliseconds(value.leaseExpiresAt) || undefined,
+    pairingExpiresAtUnixMs: unixMilliseconds(value.pairingExpiresAt ?? null) || undefined,
     version: value.version ?? '',
     observedAtUnixMs: unixMilliseconds(value.lastSeen ?? value.lastSeenAt),
     diagnostic: value.state,
@@ -225,6 +226,7 @@ export function runtimeSnapshotMessage(
     edge: edgeStatus(value.edge),
     cameras: value.cameras.map(cameraStatus),
     occupancy: value.occupancy.map(sectionOccupancy),
+    occupancyCorrections: [...value.occupancyCorrections ?? []],
     zones: value.zones.map(zoneRuntime),
     lights: value.lights.map(lightRuntime),
   };
@@ -618,11 +620,14 @@ export function edgeEnvelopeToControlMessage(
     ) {
       throw new Error('Binary edge runtime event metadata is inconsistent.');
     }
-    const payload = decodedEventPayload(event);
-    if (payload && typeof payload === 'object' && 'homeId' in payload &&
-        payload.homeId !== envelope.homeId) {
+    const raw = decodedEventPayload(event);
+    // Check both spellings before normalizing the JSON adapter's fields.
+    if (raw && typeof raw === 'object' &&
+        (('homeId' in raw && raw.homeId !== envelope.homeId) ||
+         ('home_id' in raw && raw.home_id !== envelope.homeId))) {
       throw new Error('Binary edge event payload is scoped incorrectly.');
     }
+    const payload = event.payload?.$case === 'adapterPayloadJson' ? fromWire(raw) : raw;
     return {
       type: 'runtime_events',
       events: [

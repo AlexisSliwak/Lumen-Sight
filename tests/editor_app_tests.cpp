@@ -2601,6 +2601,34 @@ void testManagedTargetRejectsSecretsAndIncompleteRouting() {
         "loopback HTTP should remain available for local development");
 }
 
+void testLayoutStatusUsesTheAcknowledgedWorld() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    require(app.layoutStatus() == "Local rev 0", "a local project reports its edit history");
+    app.attachManagedHome({"home", "https://example.test"}, 7);
+    auto runtime = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    runtime->homeId = "home";
+    runtime->worldRevision = 7;
+    require(app.ingestRuntimeSnapshot(runtime) == lumen::EditorRuntimeIngestResult::Applied,
+        "a current property snapshot should load");
+    app.setLocalWriterReachable(true);
+    app.resizeViewport(240, 200);
+    require(app.snapshot().revision == 0 && app.layoutStatus() == "World 7",
+        "even a narrow managed layout must never use the local cursor for its world number");
+    const auto sent = app.store().apply({"edit", "test", 0, {lumen::SetLabelEdit{"desk", "draft"}}});
+    require(app.layoutStatus() == "Unsaved changes", "an edit must disclose the pending draft");
+    app.undo();
+    require(!app.dirty() && app.layoutStatus() == "World 7", "undo returns to the reviewed layout");
+    app.redo();
+    static_cast<void>(app.store().apply({"edit", "test", 0, {lumen::SetLabelEdit{"desk", "newer"}}}));
+    app.acceptManagedSave("verified.lumenworld", sent, 8);
+    require(app.layoutStatus() == "Unsaved changes", "a receipt must not acknowledge a later draft");
+    app.undo();
+    require(!app.dirty() && app.snapshot().revision == 1 && app.layoutStatus() == "World 8",
+        "a clean layout follows its receipt even before telemetry catches up");
+    app.requireManagedWorldReload();
+    require(app.layoutStatus() == "Read only", "a conflict must take priority over the saved base");
+}
+
 void testReceiptAcknowledgesOnlyThePublishedSnapshot() {
     lumen::EditorApplication app(lumen::SpatialWorld{});
     app.attachManagedHome({"demo", "https://example.test"}, 8);
@@ -2641,6 +2669,206 @@ void testReceiptAcknowledgesOnlyThePublishedSnapshot() {
             "redoing an unpublished change remains dirty");
 }
 
+void testExplicitPropertyLights() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    app.attachManagedHome({"home", "https://example.test"}, 7);
+    app.setLocalWriterReachable(true);
+    auto state = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    state->homeId = "home";
+    state->worldRevision = 7;
+    state->configRevision = 9;
+    state->eventSequence = 10;
+    state->edgeReachable = true;
+    state->source = lumen::EditorRuntimeSource::LocalEdge;
+    const auto add = [&](const std::string& id, const std::string& entity) {
+        auto& light = state->lights.emplace_back();
+        light.id = id;
+        light.entityId = entity;
+        light.displayName = "Hall";
+    };
+    add("fixture-1", "light.hall");
+    add("added-id", "light.hall_2");
+    add("missing", "");
+    add("other", "switch.hall");
+    add("wrong", "light.invalid-name");
+    add("repeated", "light.first");
+    add("repeated", "light.second");
+    add("one", "light.same");
+    add("two", "light.same");
+    const auto refresh = [&] {
+        require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::Applied,
+            "the authorized property catalog must apply");
+    };
+    refresh();
+    auto& editor = app.session();
+    lumen::LightFixture fixture;
+    fixture.id = app.nextLightFixtureId();
+    fixture.displayName = "Unassigned Light";
+    require(fixture.id == "fixture-2" && !app.dirty() && app.snapshot().world->lightFixtures.empty(),
+        "receiving a catalog must neither enroll nor implicitly link any fixture");
+    editor.setLightFixture(fixture);
+    const auto choices = app.propertyLightsFor(fixture.id);
+    require(choices && choices->size() == 2 && choices->front().displayName == choices->back().displayName
+            && choices->front().entityId == "light.hall" && choices->back().entityId == "light.hall_2",
+        "same-name lights remain distinct and malformed or ambiguous rows cannot be bound");
+    const auto reject = [&](const std::string& id, const lumen::EditorPropertyLight& choice) {
+        const auto before = app.snapshot().world;
+        try {
+            app.bindPropertyLight(id, choice);
+            throw std::runtime_error("an unavailable or mismatched binding unexpectedly succeeded");
+        } catch (const std::invalid_argument&) {
+            require(app.snapshot().world == before, "a failed binding must preserve model and history");
+        }
+    };
+    auto mixed = choices->front();
+    mixed.entityId = choices->back().entityId;
+    reject(fixture.id, mixed);
+    app.bindPropertyLight(fixture.id, choices->back());
+    const auto bound = app.snapshot().world;
+    const auto& record = bound->lightFixtures.at(fixture.id);
+    require(record.entityBindingId == "light.hall_2" && record.displayName == "Hall"
+            && !record.managed && record.zoneIds.empty() && bound->lightZones.empty()
+            && app.liveRuntime()->lights.size() == 9,
+        "a catalog choice must only bind the exact entity in the model");
+    app.bindPropertyLight(fixture.id, choices->back());
+    require(app.snapshot().world == bound, "choosing the existing binding must not add an edit");
+    app.undo();
+    require(app.snapshot().world->lightFixtures.at(fixture.id) == fixture, "undo must remove a model binding");
+    app.redo();
+    lumen::LightFixture another;
+    another.id = app.nextLightFixtureId();
+    editor.setLightFixture(another);
+    reject(another.id, choices->back());
+    lumen::Zone zone;
+    zone.id = "hall";
+    zone.bounds = {{0, 0, 0}, {1, 2, 1}};
+    editor.setLightZone(zone);
+    editor.setLightAssignment(zone.id, fixture.id, true);
+    auto assigned = app.snapshot().world->lightFixtures.at(fixture.id);
+    assigned.managed = true;
+    assigned.displayName = "Custom";
+    editor.setLightFixture(assigned);
+    app.bindPropertyLight(fixture.id, choices->front());
+    const auto changed = app.snapshot().world;
+    const auto& rebound = changed->lightFixtures.at(fixture.id);
+    require(!rebound.managed && rebound.displayName == "Custom" && rebound.zoneIds == assigned.zoneIds
+            && changed->lightZones.at(zone.id).fixtureIds == std::vector<std::string>{fixture.id}
+            && !changed->lightZones.at(zone.id).confirmed,
+        "rebinding must preserve the reviewed mapping and custom label without enabling automation");
+    app.undo();
+    require(app.snapshot().world->lightFixtures.at(fixture.id) == assigned,
+        "undo must restore the original assignment and Managed state together");
+    editor.setLightAssignment(zone.id, fixture.id, false);
+    require(!app.snapshot().world->lightFixtures.at(fixture.id).managed
+            && app.snapshot().world->lightZones.at(zone.id).fixtureIds.empty(),
+        "unassignment must still clear both sides and disable the final managed mapping");
+
+    app.setLocalWriterReachable(false);
+    require(!app.propertyLightsFor(fixture.id), "cached lights cannot be offered after losing the writer");
+    reject(fixture.id, choices->front());
+    app.setLocalWriterReachable(true);
+    ++state->eventSequence;
+    ++state->configRevision;
+    refresh();
+    reject(fixture.id, choices->front());
+    state->lights.clear();
+    ++state->eventSequence;
+    ++state->configRevision;
+    refresh();
+    const auto empty = app.propertyLightsFor(fixture.id);
+    require(empty && empty->empty(), "an empty catalog must not fall back to stale choices");
+    app.attachManagedHome({"other", "https://example.test"}, 7);
+    app.setLocalWriterReachable(true);
+    state->homeId = "other";
+    state->configRevision = 9;
+    add("fixture-1", "light.hall");
+    add("added-id", "light.hall_2");
+    refresh();
+    reject(fixture.id, choices->front());
+    editor.removeLightFixture(fixture.id);
+    reject(fixture.id, choices->front());
+
+    // Imported records can use the catalog ID directly. Clearing an entity
+    // alone does not retire that reference or free the row for another record.
+    lumen::LightFixture imported;
+    imported.id = "fixture-1";
+    editor.setLightFixture(imported);
+    editor.setLightAssignment(zone.id, imported.id, true);
+    zone = app.snapshot().world->lightZones.at(zone.id);
+    zone.confirmed = true;
+    editor.setLightZone(zone);
+    const auto byId = app.propertyLightsFor(imported.id);
+    const auto free = app.propertyLightsFor(another.id);
+    require(byId && byId->size() == 1 && byId->front().entityId == "light.hall"
+            && free && free->size() == 1 && free->front().entityId == "light.hall_2",
+        "an exact catalog ID reserves that row and cannot be redirected to another light");
+    reject(imported.id, free->front());
+    editor.removeLightFixture(imported.id);
+    const auto retired = app.snapshot().world;
+    require(!retired->lightFixtures.contains(imported.id) && !retired->lightZones.at(zone.id).confirmed
+            && retired->lightZones.at(zone.id).fixtureIds.empty() && app.nextLightFixtureId() != imported.id,
+        "retiring an ID-bound light clears every reference without reusing the selected ID");
+    app.detachManagedHome();
+    another.entityBindingId = "light.manual";
+    editor.setLightFixture(another);
+    require(!app.propertyLightsFor(another.id) && app.snapshot().world->lightFixtures.at(another.id) == another,
+        "standalone records retain manual binding without a property catalog");
+}
+
+void testCameraReportBindings() {
+    const auto check = [](std::string sourceId, std::vector<std::string> reports,
+                          bool shared, lumen::EditorCameraHealth health,
+                          std::string_view expected) {
+        lumen::SpatialWorld world;
+        auto& camera = world.cameraDefinitions["camera-logical"];
+        camera.id = "camera-logical";
+        camera.sourceBindingId = std::move(sourceId);
+        camera.position = {0, 1.5, 0};
+        camera.frustumBounds = {{-1, 0, -1}, {1, 2, 1}};
+        if (shared) {
+            auto other = camera;
+            other.id = "other-camera";
+            world.cameraDefinitions.emplace(other.id, other);
+        }
+        lumen::EditorApplication app(world);
+        app.attachManagedHome({"home", "https://example.test"}, 1);
+        app.setLocalWriterReachable(true);
+        auto state = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+        state->homeId = "home";
+        state->worldRevision = 1;
+        state->source = lumen::EditorRuntimeSource::LocalEdge;
+        state->edgeReachable = true;
+        for (const auto& id : reports) {
+            auto& report = state->cameras.emplace_back();
+            report.id = id;
+            report.displayName = "Front";
+            report.health = health;
+            report.calibrated = true;
+        }
+        require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::Applied,
+            "camera reports must remain home scoped");
+        const auto& overlays = app.renderFrame().overlays;
+        const auto matches = [&](const auto& label) { return label.text.find(expected) != std::string::npos; };
+        const auto found = std::find_if(overlays.begin(), overlays.end(), matches);
+        require(found != overlays.end() && std::count_if(overlays.begin(), overlays.end(), matches) == (shared ? 2 : 1),
+            "missing or duplicated camera label " + std::string(expected));
+        require(!app.dirty() && app.snapshot().revision == 0 && app.liveRuntime()->cameras.size() == reports.size(),
+            "resolving reports must not change the authored definitions or the catalog");
+        return found->color;
+    };
+    const auto online = lumen::EditorCameraHealth::Online;
+    const auto equal = check("camera-logical", {"camera-logical"}, false, online, "Front  |  ONLINE  |  CALIBRATED");
+    const auto alias = check("cam", {"cam"}, false, online, "Front  |  ONLINE  |  CALIBRATED");
+    const auto offline = check("cam", {"cam"}, false, lumen::EditorCameraHealth::Offline, "Front  |  OFFLINE");
+    const auto missing = check("cam", {}, false, online, "camera-logical  |  NO REPORT");
+    require(equal == alias && offline != alias && missing != offline && missing != alias,
+        "unique aliases must share health colors and missing reports need a neutral state");
+    check("cam", {"cam"}, true, online, "BINDING CONFLICT");
+    check("cam", {"cam", "camera-logical"}, false, online, "BINDING CONFLICT");
+    check("cam", {"cam", "cam"}, false, online, "BINDING CONFLICT");
+    check("new-source", {"cam"}, false, online, "NO REPORT");
+}
+
 void testManagedZoneOverlayOrder() {
     lumen::SpatialWorld world;
     for (const auto* id : {"a", "b", "c", "d"}) {
@@ -2656,6 +2884,8 @@ void testManagedZoneOverlayOrder() {
     snapshot->worldRevision = 1;
     snapshot->eventSequence = 7;
     snapshot->edgeReachable = true;
+    snapshot->source = lumen::EditorRuntimeSource::LocalEdge;
+    app.setLocalWriterReachable(true);
     const auto labels = [&]() {
         require(app.ingestRuntimeSnapshot(snapshot) == lumen::EditorRuntimeIngestResult::Applied,
                 "zone sample should be accepted");
@@ -2687,6 +2917,8 @@ void testAccountChangeRetiresManagedStateWithoutLosingDraft() {
     state->homeId = "home";
     state->worldRevision = 4;
     state->eventSequence = 5;
+    state->source = lumen::EditorRuntimeSource::LocalEdge;
+    state->edgeReachable = true;
     require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::Applied,
             "the current home should receive a live snapshot");
     app.setLocalWriterReachable(true);
@@ -2767,6 +2999,8 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
     initial->eventSequence = 20;
     initial->lifecycle = "shadow";
     initial->edgeReachable = true;
+    initial->cloudReachable = true;
+    initial->leaseExpiresAtUnixMs = 90'000;
     initial->tracks.push_back({
         "track-1",
         {0.2, 0.0, 0.3},
@@ -2833,6 +3067,13 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
     application.setRuntimeConnectivity(false, true);
     require(!application.readOnly(),
         "local writer recovery must enable offline authoring without a newer cloud event");
+    require(!application.renderFrame().liveRuntime,
+        "a connected local writer cannot make a disconnected hosted report current");
+    application.setRuntimeConnectivity(true, true);
+    require(!application.renderFrame().liveRuntime && application.liveRuntime()->eventSequence == 20,
+        "reconnecting a transport cannot restore cached overlays without an authorized reading");
+    require(application.ingestRuntimeSnapshot(initial) == lumen::EditorRuntimeIngestResult::Applied,
+        "a full hosted refresh at the same cursor can restore current evidence");
     initial->tracks.front().id = "mutated-by-caller";
     require(
         application.liveRuntime()->tracks.front().id == "track-1",
@@ -2891,8 +3132,9 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
         "an event sequence gap must force a full resync");
     require(
         application.runtimeResyncRequired()
-            && application.readOnly(),
-        "a sequence gap must make optimistic editing read-only");
+            && application.readOnly() && !application.renderFrame().liveRuntime
+            && application.liveRuntime()->eventSequence == 20,
+        "a sequence gap must pause overlays and optimistic editing while retaining the last reading");
     auto stale = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*initial);
     stale->eventSequence = 19;
     require(
@@ -2967,6 +3209,55 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
         "both unreachable");
 }
 
+void testWindowVisibility() {
+    lumen::SpatialWorld world;
+    auto& pane = world.entities["pane"];
+    pane.id = "pane";
+    pane.kind = lumen::EntityKind::Window;
+    pane.dynamic = false;
+    pane.closedBounds = {{2.95, 0, 0}, {3.05, 2, 1}};
+    pane.openOffset = {0, 0, 1.5};
+    const auto preview = [&] {
+        auto scene = lumen::visibilityWorldForSpatial(world);
+        scene.bounds = {{-1, -1, -1}, {6, 3, 3}};
+        scene.cameras.clear();
+        scene.cameras.emplace("cam", lumen::Camera{"cam", {0, 2, 0}});
+        auto& zone = scene.zones["zone"];
+        zone.id = "zone";
+        zone.bounds = {{4, 1.45, 0.45}, {5, 1.55, 0.55}};
+        zone.onDelayMs = 0;
+        lumen::SpatialEngine engine(std::move(scene));
+        const lumen::Observation eye{"cam", "body", {2, 0, 0.5}, {}, 0.9,
+            lumen::Posture::Standing, {lumen::SightPolicy::Reachable, {2, 1.5, 0.5}, 0.01}};
+        const auto frame = engine.processFrame(0, {eye});
+        if (pane.kind == lumen::EntityKind::Mirror) {
+            require(frame.rejected.size() == 1 && frame.rejected.front().reason == "camera_ray_hits_mirror",
+                "a mirror still rejects the camera observation");
+        } else {
+            require(frame.rejected.empty(), "glass cannot reject the camera observation");
+        }
+        return engine.sight("zone");
+    };
+    require(preview().state == lumen::SightState::Clear, "a window transmits sight");
+    pane.parameter = 1;
+    require(preview().state == lumen::SightState::Clear, "moving a pane does not block sight");
+    pane.parameter = 0;
+    pane.active = false;
+    require(preview().state == lumen::SightState::Clear, "inactive glass has no effect");
+    pane.active = true;
+    auto& wall = world.entities["wall"];
+    wall = pane;
+    wall.id = "wall";
+    wall.kind = lumen::EntityKind::Furniture;
+    wall.closedBounds = {{3.15, 0, 0}, {3.25, 2, 1}};
+    require(preview().blockerId == wall.id, "a pane cannot remove an adjacent solid blocker");
+    wall.active = false;
+    pane.closedBounds = {{0.95, 0, 0}, {1.05, 2, 1}};
+    require(preview().state == lumen::SightState::Clear, "camera rays pass through glass");
+    pane.kind = lumen::EntityKind::Mirror;
+    require(preview().state != lumen::SightState::Clear, "a rejected observation cannot turn on a zone");
+}
+
 void testEditorVisibilityUsesTheAuthoredOutline() {
     for (const double slope : {0.0, 0.25}) {
         for (const bool closed : {false, true}) {
@@ -3013,6 +3304,7 @@ void testEvidenceExpiresWithoutEvents() {
     sample->edgeReachable = true;
     sample->eventSequence = 7;
     sample->leaseExpiresAtUnixMs = 90'000;
+    sample->cloudReachable = true;
     auto& camera = sample->cameras.emplace_back();
     camera.id = "hall";
     camera.healthObservedAtUnixMs = 20'000;
@@ -3022,6 +3314,10 @@ void testEvidenceExpiresWithoutEvents() {
                 && app.expireRuntimeObservations(79'999) == 80'000
                 && app.liveRuntime()->cameras.front().cloudInferenceActive == false,
             "an explicit inactive report remains distinct from a missing one before the deadline");
+    app.setRuntimeConnectivity(true, false);
+    require(!app.runtimeCurrent() && !app.renderFrame().liveRuntime
+                && app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied,
+        "edge loss must pause hosted readings even while the coordinator stays online");
     const auto original = app.liveRuntime();
     require(app.expireRuntimeObservations(80'000) == 90'000
                 && !app.liveRuntime()->cameras.front().cloudInferenceActive
@@ -3029,15 +3325,20 @@ void testEvidenceExpiresWithoutEvents() {
                 && original->cameras.front().cloudInferenceActive == false
                 && app.liveRuntime()->eventSequence == 7 && app.liveRuntime()->edgeReachable,
             "health expiry clears only effective processing and cannot mutate a previous snapshot");
-    require(!app.expireRuntimeObservations(90'000) && !app.liveRuntime()->edgeReachable,
-            "a quiet transport cannot extend an expired lease");
+    require(app.renderFrame().liveRuntime && !app.expireRuntimeObservations(90'000)
+                && !app.liveRuntime()->edgeReachable && !app.renderFrame().liveRuntime
+                && app.liveRuntime()->cameras.front().id == "hall",
+            "a quiet transport must pause overlays at lease expiry and keep the authorized reading");
+    require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::IgnoredStale
+                && !app.renderFrame().liveRuntime,
+            "repeating an expired lease at the same cursor cannot revive an overlay");
     sample->leaseExpiresAtUnixMs = 150'000;
     camera.healthObservedAtUnixMs = 90'000;
     camera.cloudInferenceActive = true;
     require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
                 && app.expireRuntimeObservations(90'001) == 150'000
                 && app.liveRuntime()->cameras.front().cloudInferenceActive == true
-                && app.liveRuntime()->eventSequence == 7,
+                && app.liveRuntime()->eventSequence == 7 && app.renderFrame().liveRuntime,
             "a newer complete lease receipt may restore fresh evidence at the same event cursor");
     require(app.ingestRuntimeSnapshot(original) == lumen::EditorRuntimeIngestResult::IgnoredStale
                 && !app.expireRuntimeObservations(150'000)
@@ -3051,10 +3352,19 @@ void testEvidenceExpiresWithoutEvents() {
     require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
                 && app.expireRuntimeObservations(150'000) == 210'000,
             "a directly authenticated local writer does not need a cloud lease timestamp");
+    app.setRuntimeConnectivity(false, true);
+    require(app.renderFrame().liveRuntime != nullptr,
+        "a directly connected controller must remain current during a coordinator outage");
     app.setLocalWriterReachable(false);
-    require(!app.expireRuntimeObservations(150'001) && !app.liveRuntime()->edgeReachable
+    require(!app.renderFrame().liveRuntime && !app.expireRuntimeObservations(150'001) && !app.liveRuntime()->edgeReachable
                 && !app.liveRuntime()->cameras.front().cloudInferenceActive && !app.dirty(),
             "losing the local writer must clear claims about current processing");
+    app.setLocalWriterReachable(true);
+    app.setRuntimeConnectivity(false, true);
+    require(!app.renderFrame().liveRuntime
+                && app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
+                && app.renderFrame().liveRuntime,
+            "only a new direct reading can resume local overlays at the same event cursor");
 }
 
 void testLocalSightFollowsOnlyVerifiedGeometry() {
@@ -3099,6 +3409,17 @@ void testLocalSightFollowsOnlyVerifiedGeometry() {
     app.setLocalSight(std::nullopt);
     require(!app.localSight() && app.renderFrame().lines.size() == baseline,
             "expiry must immediately remove stale evidence from the cached frame");
+    auto hosted = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*writer);
+    hosted->source = lumen::EditorRuntimeSource::ControlPlane;
+    hosted->cloudReachable = true;
+    hosted->leaseExpiresAtUnixMs = 90'000;
+    require(app.ingestRuntimeSnapshot(hosted) == lumen::EditorRuntimeIngestResult::Applied,
+        "a matching hosted report should be accepted");
+    app.setRuntimeConnectivity(false, true);
+    app.setLocalSight(sample);
+    require(!app.renderFrame().liveRuntime && app.renderFrame().lines.size() > direct,
+        "fresh direct sight survives a paused hosted overlay");
+    app.setLocalSight(std::nullopt);
     sample.homeId = "other";
     app.setLocalSight(sample);
     require(!app.localSight(), "another home's coordinates must never be accepted");
@@ -3623,10 +3944,14 @@ int main() {
         testLightZonesAndDensityPathsAreExplicitlyVisualized();
         testUnicodeProjectRoundTrip();
         testManagedTargetRejectsSecretsAndIncompleteRouting();
+        testLayoutStatusUsesTheAcknowledgedWorld();
         testReceiptAcknowledgesOnlyThePublishedSnapshot();
+        testExplicitPropertyLights();
+        testCameraReportBindings();
         testManagedZoneOverlayOrder();
         testAccountChangeRetiresManagedStateWithoutLosingDraft();
         testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld();
+        testWindowVisibility();
         testEditorVisibilityUsesTheAuthoredOutline();
         testEvidenceExpiresWithoutEvents();
         testLocalSightFollowsOnlyVerifiedGeometry();

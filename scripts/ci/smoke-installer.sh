@@ -13,6 +13,7 @@ case "$kind" in
     root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/Lumen"
     "$root/runtime/node.exe" "$checker" "$root" "$version"
     editor="$root/native/lumen_editor_native.exe"
+    "$editor" --startup-smoke-test --renderer=portable
     "$editor" --workspace-smoke-test --renderer=portable
     "$editor" --smoke-test --renderer=portable
     ;;
@@ -59,6 +60,7 @@ case "$kind" in
     "$root/runtime/bin/node" tests/session_keychain_integration.mjs "$helper"
     "$root/runtime/bin/node" "$checker" "$root" "$version"
     editor="$root/../MacOS/lumen_editor_native"
+    "$editor" --startup-smoke-test --renderer=portable
     "$editor" --workspace-smoke-test --renderer=portable
     "$editor" --smoke-test --renderer=portable
     ;;
@@ -90,6 +92,8 @@ export HOME=$profile XDG_RUNTIME_DIR=$profile/run
 export XDG_CONFIG_HOME=$HOME/config XDG_CACHE_HOME=$HOME/cache XDG_DATA_HOME=$HOME/data
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 unset DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS GNOME_KEYRING_CONTROL
+# Startup should work even if no credential provider is available.
+xvfb-run -a env DBUS_SESSION_BUS_ADDRESS=unix:path=/missing /opt/lumensight/native/lumen_editor_native --startup-smoke-test --renderer=portable
 xvfb-run -a dbus-run-session -- bash -euo pipefail <<'KEYRING'
 control=$(printf %s test-keyring | gnome-keyring-daemon --unlock --components=secrets)
 eval "$control"

@@ -74,8 +74,9 @@ EditorCameraHealth cameraHealth(
     case wire::CAMERA_CONNECTION_STATE_AUTH_ERROR:
         return EditorCameraHealth::AuthenticationError;
     case wire::CAMERA_CONNECTION_STATE_OFFLINE:
-    case wire::CAMERA_CONNECTION_STATE_UNSPECIFIED:
         return EditorCameraHealth::Offline;
+    case wire::CAMERA_CONNECTION_STATE_UNSPECIFIED:
+        return EditorCameraHealth::Unknown;
     default:
         protocolError("camera contains an unknown connection state");
     }
@@ -294,6 +295,7 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
         }
         EditorLiveLightState decoded;
         decoded.id = light.light_id();
+        decoded.entityId = light.entity_id();
         decoded.displayName = light.name();
         decoded.desiredOn = light.desired_on();
         decoded.reported = reportedLight(light.reported());

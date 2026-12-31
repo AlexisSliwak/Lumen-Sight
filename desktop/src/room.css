@@ -335,6 +335,12 @@ dialog[open]:has(> .palette),.palette { display: flex; flex-direction: column; }
   overscroll-behavior: contain; scroll-padding: 5px;
 }
 .palette .results button { flex: none; }
+.related-readings > .list-filter { flex: none; }
+@media(max-height:480px) {
+  /* Keep one scroll surface below the title when the filter and rows cannot fit together. */
+  .related-readings { overflow-y: auto; scroll-padding: 5px; }
+  .related-readings > .results { flex: none; max-height: none; overflow: visible; }
+}
 .support-template summary { color: var(--mint); font-size: 13px; cursor: pointer; }
 .support-template small,.support-template textarea { display: block; margin-top: 12px; width: 100%; }
 .results button.current { background: #263c35; border-color: #345547; color: var(--mint); }
@@ -419,17 +425,27 @@ dialog[open]:has(> .palette),.palette { display: flex; flex-direction: column; }
   .room-links button { font-size: 12px; }
 }
 @media(max-width:780px) {
-  header .connection,.jump kbd,.context span { display: none; }
+  header { gap: 6px; padding-inline: 10px; }
+  header .logo { font-size: 0; gap: 0; margin: 0; }
+  header .context { min-width: 0; max-width: 42vw; padding-inline: 4px; gap: 5px; }
+  header .context span { min-width: 0; }
+  header .connection { padding-inline: 4px; gap: 6px; white-space: nowrap; }
+  .jump kbd { display: none; }
   .hero,.quick,.room-grid,.wide .fields { grid-template-columns: minmax(0,1fr); }
   .introduction,.atelier { padding: 22px; }
   .wide .alignment-image { grid-row: auto; }
   .room-links { grid-template-columns: 1fr 1fr; }
-  header .logo { font-size: 16px; }
   .welcome { justify-content: start; }
   .interior { min-height: 165px; }
   .shell { --side: 52px; }
   .nav-item { padding: 8px 4px; }
   .art-label,.art-foot,.selectors { flex-wrap: wrap; }
+}
+@media(max-width:540px) {
+  header .logo,.context svg:first-child,header .connection .pill { display: none; }
+  header .context { flex: 1; max-width: none; justify-content: start; }
+  header .spacer { display: none; }
+  header .connection { font-size: 11px; }
 }
 @media(prefers-reduced-motion:reduce) {
   * { transition: none !important; animation: none !important; }

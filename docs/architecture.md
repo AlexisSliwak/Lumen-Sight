@@ -47,7 +47,9 @@ Mutation receipts retain their event alongside the result. An idempotent retry
 republishes the same event sequence after persistence, recovering from an
 earlier fan-out failure. Consumers ignore already-applied sequences. Claiming
 an occupied home requires local release even if another pairing code predates
-the first claim.
+the first claim. While a controller is unpaired, its pending status and
+code deadline come from the remaining unused, unexpired offers. Clients
+age that deadline locally even without a new event sequence.
 
 A cold start reads the installation once. Migration 002 stores ordered records
 and revisioned event slots scoped to each property. Normal writes compare the
@@ -189,10 +191,10 @@ All clients use the same home-scoped authorization and runtime model:
   choices use their own `editor/preferences.json` across channels. Startup
   moves an older editor preferences file there before Studio reads its
   own settings. Both use a lock when saving. Imports keep local consent
-  for automatic checks and downloads. Notifications are independent. A staged installer belongs to the running
-  profile and selected channel. Studio revalidates its digest before an
-  explicit handoff to the system package manager. Both clients reject offers
-  without a matching [saved-data family](../shared/releases.ts).
+  for automatic checks and downloads. Notifications are independent.
+  A staged update belongs to the running profile and selected channel.
+  Both desktop clients reject offers without a matching
+  [saved-data family](../shared/releases.ts).
 - The Services view uses Docker Compose with a fixed manifest or a project
   token restricted to one Railway environment. A local confirmation names
   the action and target. The app inspects the service again before acting.
@@ -323,7 +325,19 @@ This session receipt stays separate from the coordinator snapshot. A queued
 edit or a live connection cannot clear it. The same applied Shadow revision
 or a later applied mode supersedes it. Replacement, sign-out and account
 changes discard the old binding’s receipt.
-Releasing a writer persists its loss of authority.
+On a transport failure during startup, Studio can review a local pause
+without inventing a live property. The protected proof binds a login,
+property, household and controller to a verified Owner. The local review
+checks a live lease and expires after two minutes. Access denial, replacement
+and release invalidate it. If protected writes are unavailable at a known
+denial, `session.json.pause-denials` retains only digests of the revoked
+binding generations until the next protected write. An outage cannot prove
+that a previously unknown remote revocation has or has not occurred.
+
+The explicit emergency setting `LUMEN_EDGE_ACTIVE_LEASE=false` prevents
+reactivation for the life of the process. Releasing a writer persists its
+loss of authority. A running controller can keep capturing locally until
+the service is stopped.
 A replacement starts in Shadow with no inherited camera consent or sensor fits.
 
 Publishing an inspected world removes readings for deleted zones and
@@ -484,7 +498,10 @@ three seconds. These settings do not change the freshness of a decoded frame.
 Frames are normalized into 200 ms fusion epochs. The supervisor rejects late
 epochs before inference and checks again after asynchronous processing. Each
 epoch retains the latest complete frame from each camera, including empty
-frames, so buffered arrivals cannot count the same camera twice.
+frames, so buffered arrivals cannot count the same camera twice. The first
+contribution opens a separate collection window for that home and epoch.
+Later frames in the same epoch keep its deadline. A newer epoch flushes
+older ones for the same home in timestamp order.
 
 On both the controller and the optional worker, each RTMO session uses up to
 four CPU threads for individual operations, capped by the parallelism available
@@ -632,7 +649,11 @@ An Owner or Manager can request a corrected count from 0 to 10,000 for
 a confirmed blind section using portal inference. The coordinator checks
 the published section and reported policy. A queue receipt never replaces
 a reading. The controller checks its current world and applies the change
-through the occupancy engine.
+through the occupancy engine. The coordinator retains up to 32 outcomes
+in acceptance order for the current writer. Correlation uses a public
+correction ID scoped to the property, writer and request. A controller
+reply updates that outcome and publishes an event, independently of any
+later change in the observed count. Pending corrections cannot be evicted.
 
 An outdoor-property token:
 
@@ -656,6 +677,15 @@ telemetry through **Choose Home Assistant lights**. Listing candidates does not
 add anything. Studio and the editor keep the original signed selection in the
 desktop service until confirmation and bind it to the reviewed controller and
 configuration. Already selected entities lead to their fixture controls.
+The managed editor uses the selected Home Assistant entity to bind a model
+record. A binding change clears its management flag and preserves the
+reciprocal mappings for review.
+
+Only the Owner may retire an unmanaged, unassigned selection in Auto.
+The writer must be online, caught up and confirmed in Shadow. The server
+checks the writer, revisions, entity, pending commands, model fixture IDs,
+entity references and zone mappings together. The change queues a full
+catalog sync and leaves the physical device in Home Assistant.
 
 Outdoor inferred demand retains its section provenance through the native
 oracle and edge. Sharing a zone with an eligible outdoor fixture cannot opt an
@@ -680,6 +710,11 @@ passes; live observations received during a pass take precedence over its rows
 and missing-entity results.
 During a failed read, cached telemetry is retained only for the same entity;
 rebinding a fixture cannot transfer the previous entity's reported state.
+If one device returns from unavailable or unknown while the connection
+stays open, a conflicting forced setting is reconciled through the usual
+lease and lifecycle checks. Auto waits for fresh demand. Returning from
+an outage cannot by itself prove someone moved a wall switch.
+
 Permanent On or Off settings follow the fixture. A rebind clears temporary
 holds and wall-switch overrides and waits for fresh demand on the new device.
 
@@ -753,6 +788,10 @@ recheck the revision after discovery, and commit in one transaction.
 Edge command replay checks the home, operation, arguments and any expected revision
 before returning either an in-flight or durable receipt. Reusing a key for a
 different request returns a conflict and cannot report another operation's success.
+The coordinator keeps completed command identities for retries. When reserving
+or settling a single pending command, it copies the immutable list once and
+persists only the changed position. A withdrawal or reordering that touches
+other records uses the full property queue. Other properties retain their order.
 Camera calibration, removal, cloud consent and light configuration commit their
 catalog changes, revision, outbox event and replay receipt in one transaction.
 
@@ -953,9 +992,12 @@ earlier upload. Failure preserves the failed revision and later revisions for re
 The edge performs sparse TSDF/depth fusion and emits revisioned preview
 batches. Private voxel accumulation stores active cells in flat chunk bricks
 with a cached camera-space ray table; multi-frame reconstruction CLI passes
-fuse fixed frame blocks in parallel and merge them in ascending block order to
-preserve deterministic voxel values and key order. The metric-depth adapter sorts accumulated cells into a compact sorted grid,
-releases the accumulators, and merges the sorted result into the private
+fuse fixed frame blocks in parallel and merge them in ascending block order.
+At most 32 workers reuse one accumulator and calibration cache each. Each waits
+for its previous block to merge before reading the next one. This bounds
+intermediate grids by worker count and preserves voxel values and key order.
+The metric-depth adapter sorts accumulated cells into a compact sorted grid,
+releases the accumulators and merges the sorted result into the private
 candidate. It uses the same evidence
 thresholds and protected-cell checks as generic patches. It validates the
 merged candidate before publication. Published voxels, previews and edits
@@ -965,10 +1007,12 @@ policy, label, or protected authored-entity edit rejects the entire patch.
 Fixed-camera tracks remain transient overlays.
 The metric-depth reconstruction CLI does not count distinct camera viewpoints;
 that policy check applies only to nonmetric patches in the generic core.
-The editor can include occupied reconstructed voxels in a preview. The live
-oracle verifies the voxel file checksum and validates its records without
-materializing the unused voxel grid, and uses the reviewed world geometry,
-including exact concave and oblique surface outlines and box obstacles. Raw reconstruction voxels alone do not
+The editor can include occupied reconstructed voxels in a preview. The editor
+and oracle checksum and parse saved voxel records in bounded chunks. The editor
+builds grid pages as it reads. Legacy files with unordered records or unusual
+spelling use a full, independently checksummed compatibility read. The live
+oracle validates the records without retaining the grid. It uses the reviewed
+world geometry, including exact concave and oblique surface outlines and box obstacles. Raw reconstruction voxels alone do not
 establish a physical occluder. A static supporting face may meet ground contact
 without hiding the person. Eye tests use the full eye error envelope, with a
 clear witness or a proof of blockage. An inconclusive aperture search returns
@@ -1001,8 +1045,15 @@ camera, light, zone and occupancy readings for one controller and property
 can share a commit. Every message counts toward the limit until the commit
 finishes. The first reading starts without a batching delay. A slow consumer or an
 outbound buffer exceeding 16 MiB closes with code 1013; clients reconnect and
-resume or fetch a snapshot. Durable edge-command notifications coalesce while
-repository refresh is in flight. Routine snapshots skip global command scans.
+resume or fetch a snapshot. Command notifications coalesce by property while a
+repository refresh is in flight. Only a property's ready controller checks its
+queue. Heartbeats can renew its lease. Routine snapshots skip dispatch, and a
+Redis subscriber reconnect checks all local controllers for missed commands.
+During a handshake the server records the latest notification for that
+property. After sending the ready response it refreshes the queue if a newer
+event or a subscriber outage intervened while publishing the online event.
+When a replacement writer connects, the server retires the former writer's
+socket, including a handshake still waiting for publication on another replica.
 A local pause can supersede a command and queue a safety sync, so the reporting
 connection checks its own queue after committing that pause.
 Mobile malformed frames and regressing
@@ -1023,7 +1074,9 @@ rows across history and catalog updates: command drafts defer collection
 copies until accessed, borrow frozen unmutated collections for read-only
 lookups, record append/eviction lineage for `audit`, `idempotency`, and
 `edgeCommands` journals so persistence diffs skip unchanged prefixes, and
-carry idempotency and edge-command indexes forward across commits. Read-only
+carry idempotency and edge-command indexes forward across commits. A writer
+first adopts any newer confirmed replica state, so even a rejected local
+operation retains those updates and their indexes. Read-only
 projections share frozen snapshots without cloning, and event bus listeners
 subscribe by `home_id`. At startup the built-in PostgreSQL
 reader freezes its private snapshot by collection and by home. Later
@@ -1096,6 +1149,11 @@ transports live person identities or trajectories. An Owner can opt in to
 client reads anonymous zone evidence directly from the bound controller.
 Sight expires within five seconds and must match the displayed model.
 Overlay refreshes leave the project revision and dirty flag unchanged.
+Offline views retain last-known readings with their provenance. A camera
+alias resolves only to the corresponding authored camera. A scan grid
+can affect an editor preview. The live oracle uses reviewed geometry.
+Windows transmit sight in both paths, including when closed. An overlapping
+solid wall still blocks the ray.
 A paused editor wakes on input and managed updates. A burst queues one wake
 event and redraws respect the configured frame cap. The wait also ends when a
 lease, a camera observation or local sight expires, even on a quiet stream.
@@ -1193,6 +1251,7 @@ Roles are hierarchical:
 | Configure cameras/lights and control lights | yes | yes | no |
 | Reconcile occupancy | yes | yes | no |
 | Manage members/invitations | yes | no | no |
+| Retire a selected light | yes | no | no |
 | Pair/revoke edges | yes | no | no |
 | Enable cloud camera inference | yes | no | no |
 | Activate automation | yes | no | no |
@@ -1279,10 +1338,36 @@ and daily while open. The phone defers interrupted checks until it returns
 to the foreground. In-app notices show the channel and available version
 outside Settings. Studio and phone dismissals last for the session. The standalone editor remembers the dismissed version.
 The selected channel, running version and notification categories are
-independent. Studio validates the release metadata, checksum
-list, archive and contained app version before revealing a separate copy.
-A manually chosen folder gets an offline integrity check only. The phone
-locates the exact mobile source archive for its selected channel. See
+independent. A locally verified receipt makes a postponed update visible
+offline. It cannot authorize installation. A manually chosen Studio folder
+gets an offline integrity check only.
+
+[Desktop restart preparation](../cli/services/managed-update.ts) fetches the
+reviewed release and the exact running release for recovery. It checks both
+against the platform, architecture, format, size and digest. For GitHub
+packages it also matches the tag and commit in `build.json` and verifies
+the published checksums before accepting either package. After explicit
+approval and a clean-workspace check, a [separate process](../cli/services/package-runner.ts)
+waits for the app to exit and checks the active installation again. The OS
+package manager replaces the installed version at the existing shortcut.
+[Portable Studio](../cli/services/portable-update.ts) compares the whole app
+directory with the published archive before swapping directories. Unexpected
+files block replacement. The worker frees its temporary reference before
+unpacking the replacement. It tests startup in a disposable profile without
+requiring the operator's keyring. Full diagnostics still test credentials.
+A partial change within the reviewed pair of releases triggers recovery.
+Unknown or incompatible builds block further replacement. On Debian the
+package must also be configured at the expected version. After a successful
+start, the worker retires the matching verified download from the old profile.
+It records the outcome for the next launch. The editor bundled in Studio
+follows Studio’s version.
+
+On direct Android builds the phone downloads to private storage. A native
+check verifies the package name, version, signer, digest and saved-data
+format before Android requests user approval. Restoring a postponed transfer
+checks the cached file against the saved digest. Backgrounding cancels work
+only until handoff. Android reports the final result. Store builds use their own
+track. Source builds link to the exact tagged sources. See
 [Release operations](releases.md) for distribution limits and recovery.
 
 A Studio-launched editor delegates updates to Studio. The standalone

@@ -2,7 +2,7 @@ import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react
 import {Box, Text, useApp, useBoxMetrics, useInput, usePaste, useWindowSize, type Key, type WindowSize} from 'ink';
 import type {HomeSummary, LightRuntimeState, RuntimeSnapshot, SectionOccupancy} from '../shared/contracts.js';
 import {cameraAdvice} from '../shared/camera-health.js';
-import {occupancyCorrectionProblem} from '../shared/occupancy.js';
+import {correctionDescription, occupancyCorrectionProblem} from '../shared/occupancy.js';
 import {liveGroups, matchWords} from '../shared/live-status.js';
 import {ControlPlaneError, isAccessLoss, type ManagedHomeClient} from './services/control-plane.js';
 import type {DoctorReport} from './services/diagnostics.js';
@@ -757,6 +757,9 @@ function readingDetails(row: Reading, catalog: Catalog, snapshot: RuntimeSnapsho
     }
   } else if (section) {
     const problem = occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled);
+    const latest = snapshot.occupancyCorrections?.findLast(item =>
+      item.sectionId === section.sectionId && item.worldRevision === snapshot.worldRevision);
+    if (latest) lines.push(correctionDescription(latest));
     if (problem) lines.push(problem);
     lines.push(
       `${section.kind.replaceAll('_', ' ')} · Inferred occupancy ${section.inferredOccupancyEnabled ? 'enabled' : 'disabled'}`,
@@ -849,6 +852,25 @@ function latest(current: RuntimeSnapshot, incoming: RuntimeSnapshot, update: Rol
   return runtime.home.role === role ? runtime : {...runtime, home: {...runtime.home, role}};
 }
 
+type LiveNotice = string | {
+  sectionId: string;
+  name: string;
+  correctionId: string;
+  worldRevision: number;
+  cleanupWarning: string | undefined;
+  readWarning?: string;
+};
+
+function noticeText(notice: LiveNotice, snapshot: RuntimeSnapshot) {
+  if (typeof notice === 'string') return notice;
+  const result = snapshot.worldRevision === notice.worldRevision && snapshot.occupancyCorrections?.find(item =>
+    item.correctionId === notice.correctionId && item.sectionId === notice.sectionId &&
+    item.worldRevision === notice.worldRevision && item.requestedCount === 0);
+  const message = result ? correctionDescription(result) + ' · ' + notice.name :
+    'Reconciliation requested for ' + notice.name + '. Controller result unconfirmed.';
+  return [message, notice.cleanupWarning, notice.readWarning].filter(Boolean).join('\n');
+}
+
 interface LiveHomeProps {
   readonly initial: RuntimeSnapshot;
   readonly control: DashboardControl;
@@ -866,11 +888,12 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const [snapshot, setSnapshot] = useState(initial);
   const [connection, setConnection] = useState<HomeLiveConnectionState>();
   const [warning, setWarning] = useState('');
-  const [notice, setNotice] = useState('');
+  const [result, setNotice] = useState<LiveNotice>('');
+  const notice = noticeText(result, snapshot);
   const [review, setReview] = useState<Review>();
   const [details, setDetails] = useState<string>();
   const [failedRead, setFailedRead] = useState(false);
-  const unrefreshed = useRef('');
+  const unrefreshed = useRef<LiveNotice>('');
   const [filter, setFilter] = useState<'all' | 'issues' | 'overrides' | 'watch'>('all');
   const [pins, setPins] = useState<Pins>(() => new Map());
   const [selection, setSelection] = useState<string>();
@@ -1007,13 +1030,13 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   }
 
   // A failed follow-up read does not undo an accepted command.
-  async function run(action: string, operation: () => Promise<string>, command?: Command) {
+  async function run(action: string, operation: () => Promise<LiveNotice>, command?: Command) {
     const pending = command?.kind === 'shadow' ? undefined : command;
     if (action !== 'refresh') unrefreshed.current = '';
     phase.current = pending ? 'checking' : 'working';
     setBusy(true);
     setNotice(pending ? 'Checking current property…' : 'Working…');
-    let receipt = '';
+    let receipt: LiveNotice = '';
     try {
       if (pending) {
         const changed = reviewChange(pending, received.current) ?? await refresh(pending)
@@ -1048,8 +1071,10 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       } else {
         if (receipt) unrefreshed.current = receipt;
         if (receipt || action === 'refresh') setFailedRead(true);
-        const result = unrefreshed.current ? `${unrefreshed.current}\nRefresh failed` : `Unable to ${action}`;
-        setNotice(`${result} · ${message(error)}`);
+        const accepted = unrefreshed.current;
+        const readWarning = (accepted ? 'Refresh failed' : 'Unable to ' + action) + ' · ' + message(error);
+        setNotice(typeof accepted === 'string' ? [accepted, readWarning].filter(Boolean).join('\n') :
+          {...accepted, readWarning});
       }
     } finally {
       phase.current = 'idle';
@@ -1079,7 +1104,11 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
         const receipt = await control.clearOccupancy(command.section.sectionId, homeId, {
           worldRevision: command.snapshot.worldRevision, count: command.section.count, edgeId: command.snapshot.edge.id,
         });
-        const queued = `Reconciliation requested for ${command.section.name}. Awaiting edge telemetry.`;
+        if (receipt.correctionId) return {
+          correctionId: receipt.correctionId, sectionId: receipt.sectionId, name: command.section.name,
+          worldRevision: command.snapshot.worldRevision, cleanupWarning: receipt.cleanupWarning,
+        };
+        const queued = `Reconciliation requested for ${command.section.name}. Controller result unconfirmed.`;
         return receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued;
       }, command);
       return;

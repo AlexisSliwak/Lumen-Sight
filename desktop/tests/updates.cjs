@@ -51,6 +51,14 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
   await until(() => evaluate('!document.querySelector("#setting-results") && document.activeElement.value === ""'), 'clear search');
   assert.deepEqual((await read()).value, initial.value, 'finding controls never changes a preference');
 
+  // Exercise the renderer without handing the test machine to an installer.
+  for (const phase of ['installing', 'restarting']) {
+    win.webContents.send('settings-change', {...initial, phase, value: {...initial.value, automaticChecks: true}});
+    await visible('[aria-label="Automatic downloads"]:disabled');
+    await visible('[aria-label="Automatic checks"]:disabled');
+  }
+  win.webContents.send('settings-change', initial);
+  await visible('[aria-label="Automatic checks"]:enabled');
   savePreferences(directory, initial.value, {automaticDownloads:false, askForUpdates:true});
   win.emit('focus');
   await visible('.approval-reminder button:enabled');
@@ -90,7 +98,7 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
 module.exports = async function updates({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win}) {
   const {dataFormats, formatMarker} = await import('../../dist/shared/releases.js');
   const {loadPreferences, savePreferences} = await import('../../dist/cli/services/studio-settings.js');
-  const {configDirectory} = await import('../../dist/cli/services/platform-paths.js');
+  const {configDirectory, cacheDirectory} = await import('../../dist/cli/services/platform-paths.js');
   const directory = configDirectory(process.platform, process.env, profile);
   const original = {fetch: globalThis.fetch, open: shell.openPath, show: shell.showItemInFolder};
   const digest = content => createHash('sha256').update(content).digest('hex');
@@ -109,9 +117,8 @@ module.exports = async function updates({evaluate, until, visible, click, screen
   const transfers = [];
   let opened = '';
   let shown = '';
-  let failed = true;
   shell.showItemInFolder = file => { shown = file; };
-  shell.openPath = async file => { opened = file; return failed ? 'OS denied' : ''; };
+  shell.openPath = async file => { opened = file; return ''; };
   globalThis.fetch = async (url, options) => {
     assert.equal(options.credentials, 'omit');
     if (url === 'https://api.github.com/repos/AlexisSliwak/Lumen-Sight/releases/latest') return Response.json(row);
@@ -284,18 +291,17 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await idle();
     assert.equal((await read()).ready, true);
     assert.equal(transfers.length, 4, 'returning to a postponed update needs no download');
-    await control('Open installer');
-    await until(async () => (await read()).failure, 'OS handoff failure');
-    assert.equal(basename(opened), installer);
-    assert.deepEqual(readFileSync(opened), payload);
-    await control('Show file');
-    await until(() => shown === opened, 'reveal failed handoff');
-    failed = false;
-    await control('Open installer');
-    await until(async () => (await read()).status.includes('Installer opened'), 'explicit OS handoff');
-    writeFileSync(opened, 'tampered');
-    opened = '';
-    await settings('openInstaller');
+    const cached = join(cacheDirectory(process.platform, process.env, profile),
+      ...(running.includes('-nightly.') ? ['nightly'] : []), 'studio-update-stable', installer);
+    assert.deepEqual(readFileSync(cached), payload);
+    await control('Update and Restart');
+    await until(async () => (await read()).failure, 'block replacement of a source checkout');
+    assert.match((await read()).status, /original shortcut/);
+    assert.equal((await read()).ready, true, 'blocked restart retains the downloaded update');
+    assert.equal(opened, '', 'Studio never hands a user an installer to run');
+    assert.equal(shown, '');
+    writeFileSync(cached, 'tampered');
+    await settings('restart');
     await idle();
     assert.equal(opened, '');
     assert.equal((await read()).ready, false);
@@ -313,7 +319,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     assert.equal(loadPreferences(directory).automaticDownloads, false);
     await require('./services-panel.cjs').inspectWithInstaller({evaluate, visible, click});
     assert.equal((await read()).ready, true, 'inspecting services leaves the verified installer ready');
-    console.log('Update consent, interruption, typing, postponed package, integrity and OS handoff passed.');
+    console.log('Update consent, interruption, typing, postponed package, integrity and guarded restart passed.');
   } finally {
     globalThis.fetch = original.fetch;
     shell.openPath = original.open;

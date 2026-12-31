@@ -10,6 +10,7 @@ export type {WorkspacePage, Action, Input, FormRequest, ActivationReadiness, Run
   HomeLiveConnectionState, RoomPlan, SightReport};
 export type Provider = 'local' | 'railway';
 export type Operation = 'start' | 'stop' | 'restart' | 'update';
+export type MonitorRead<T> = T | {temporarilyUnavailable: string};
 export type StudioReply<T> = {ok: true; value: T} | {ok: false; message: string};
 export interface Component {
   id: string;
@@ -49,7 +50,8 @@ export interface SettingsState {
   askForUpdates: boolean;
   automaticDownloads: boolean;
   ready: boolean;
-  phase: 'idle' | 'checking' | 'verifying' | 'installing' | 'downloading';
+  phase: 'idle' | 'checking' | 'verifying' | 'installing' | 'downloading' | 'restarting';
+  outcome?: string;
   progress: number;
   checkedAt: number | null;
   info: UpdateInfo | null;
@@ -57,8 +59,8 @@ export interface SettingsState {
   failure: boolean;
   notification: string;
 }
-export type SettingsAction = 'read' | 'change' | 'reset' | 'export' | 'import' | 'check' | 'install' | 'verify' | 'cancel' | 'dismiss'
-  | 'allowDownloads' | 'stopDownloads' | 'download' | 'openInstaller' | 'reveal' | 'later';
+export type SettingsAction = 'read' | 'change' | 'reset' | 'export' | 'import' | 'check' | 'verify' | 'cancel' | 'dismiss'
+  | 'allowDownloads' | 'stopDownloads' | 'download' | 'restart' | 'dismissOutcome' | 'later';
 export type SupportLink = 'releases' | 'bug' | 'idea';
 
 export interface Dashboard {
@@ -67,8 +69,8 @@ export interface Dashboard {
   support(kind: SupportLink): Promise<void>;
   request(input: FormRequest): Promise<StudioState>;
   watch(listener: (event: Feed) => void): () => void;
-  plan(home: string): Promise<RoomPlan>;
-  sight(home: string): Promise<SightReport>;
+  plan(home: string): Promise<MonitorRead<RoomPlan>>;
+  sight(home: string): Promise<MonitorRead<SightReport>>;
   readiness(home: string, local: boolean): Promise<ActivationReadiness | null>;
   frame(home: string, camera: string): Promise<Uint8Array>;
   pause(home: string, revision: number, edgeId: string): Promise<StudioSnapshot | {retryRevision: number}>;

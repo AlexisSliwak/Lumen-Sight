@@ -131,6 +131,9 @@ test('editor launch uses its payload directory, detaches, and survives CLI exit'
     },
   });
   assert.equal(child.unreferenced, true);
+  assert.equal(processes.editorOpen, true);
+  child.emit('exit', 0, null);
+  assert.equal(processes.editorOpen, false);
 });
 
 test('editor launch reports an immediate native startup failure', async () => {

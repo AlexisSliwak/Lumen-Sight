@@ -41,8 +41,47 @@ module.exports = async function verify(win, problems, getStudy) {
       writeFileSync(join(process.env.LUMEN_UI_EVIDENCE, file+'.png'), frame.toPNG());
     }
     assert.deepEqual(overflow, [], file + ' horizontal overflow');
+    if (['zone-activity','zone-activity-long','light-overrides'].includes(file)) {
+      await checkReadingDialog(file, width);
+    }
   }
 
+  async function checkReadingDialog(file, width) {
+    const layout = () => evaluate(`(() => {
+      const dialog = document.querySelector('dialog[open]');
+      const search = dialog.querySelector('.list-filter');
+      const results = dialog.querySelector('.results');
+      const box = results.getBoundingClientRect();
+      const title = dialog.querySelector('.dialog-title').getBoundingClientRect();
+      const bottom = Math.min(box.bottom, dialog.getBoundingClientRect().bottom);
+      const items = [...results.querySelectorAll('button')];
+      const visible = items.filter(button => {
+        const r = button.getBoundingClientRect();
+        return r.top >= Math.max(title.bottom, box.top) - 1 && r.bottom <= bottom + 1;
+      });
+      return {extra:search.offsetHeight - search.querySelector('input').offsetHeight,
+        focused:visible.includes(document.activeElement), count:items.length, visible:visible.length,
+        overflow:dialog.scrollWidth - dialog.clientWidth, nested:results.scrollHeight - results.clientHeight};
+    })()`);
+    const original = await layout();
+    assert.ok(original.extra < 6, file + ' search consumes only its own height');
+    if (file.endsWith('-long')) assert.equal(original.count, 51, '50 readings and paging');
+    else assert.equal(original.visible, 2, file + ' both rows fit without scrolling');
+    try {
+      win.webContents.setZoomFactor(2);
+      await until(() => evaluate(`innerWidth === ${width / 2}`), 'high zoom');
+      for (const index of new Set([0, 1, original.count - 1])) {
+        await evaluate(`document.querySelectorAll('.related-readings .results button')[${index}].focus()`);
+        const row = await layout();
+        assert.ok(row.focused, file + ' row ' + index + ' clears the title at 200%');
+        assert.ok(row.overflow <= 1 && row.nested <= 1, file + ' only one scroll surface at 200%');
+      }
+    } finally {
+      win.webContents.setZoomFactor(1);
+      await until(() => evaluate(`innerWidth === ${width}`), 'restore zoom');
+      await evaluate('document.querySelector("dialog .icon").focus(); document.querySelector("dialog").scrollTo(0,0)');
+    }
+  }
   async function findResult(text) {
     await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",ctrlKey:true}))`);
     await until(() => evaluate('document.activeElement.matches("dialog [role=combobox]")'), 'keyboard search focus');
@@ -404,12 +443,18 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
       await screenshot('small-property',842,690);
       await screenshot('minimum-property',800,560);
       assert.equal(await evaluate('document.querySelector("nav").scrollHeight <= document.querySelector("nav").clientHeight + 1'), true);
+      await evaluate(`window.observedStates = [];
+        window.stopObserving = window.lumen.watch(feed => {
+          if (feed.type === "state") window.observedStates.push(feed.state);
+        }); true;`);
       await nav('Cameras');
       await visible('[data-action="connect"]');
       await screenshot('cameras',1180,792);
       await nav('Controller');
       await visible('[data-action="pair"]');
       await screenshot('controller',1240,788);
+      const interrupted = await evaluate('window.stopObserving(); window.observedStates.filter(state => state !== "live")');
+      assert.deepEqual(interrupted, [], 'navigating an unchanged property preserves its live connection');
       await button('pair');
       await visible('.sensitive');
       await visible('[data-action="setupEdge"]');
@@ -458,6 +503,27 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
       await findResult('account details');
       await enterResult();
       await visible('[data-action="inviteOwner"]');
+      await button('inviteMember');
+      await visible('dialog select[name=role]');
+      assert.equal(await evaluate('document.querySelector("dialog select[name=role]").value'), 'Viewer');
+      const memberReview = await evaluate('document.querySelector("dialog .fields p").innerText');
+      assert.match(memberReview, /current and future properties/i);
+      assert.match(memberReview, /Viewers can read.*Managers can control lights/i);
+      assert.match(memberReview, /Existing members keep their role/i);
+      assert.equal(await evaluate('document.querySelector("dialog option[value=Owner]")'), null);
+      await click('[aria-label="Close dialog"]');
+      await submit('inviteMember', {email: 'visitor@example.invalid', role: 'Manager'});
+      await visible('.sensitive');
+      assert.equal(await evaluate('document.querySelector(".sensitive").innerText.includes("visitor@example.invalid · manager")'), true);
+      await button('householdAccess');
+      await visible('[data-action="withdrawInvitation"].danger');
+      assert.equal(await evaluate('document.querySelector(".sensitive,[data-action=removeMember]")'), null);
+      await submit('withdrawInvitation', {});
+      await until(() => evaluate('document.querySelector(".workspace h1").innerText.includes("Invitation withdrawn")'), 'withdrawn');
+      await button('householdAccess');
+      await visible('[data-action="identity"]');
+      assert.equal(await evaluate('document.querySelector("[data-action=withdrawInvitation]")'), null);
+      await button('identity');
       await button('reviewDeletion');
       await visible('[data-action="identity"]');
       const review = await evaluate('document.querySelector(".scroll").innerText');
@@ -503,6 +569,48 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   await visible('.preflight .primary:enabled');
   assert.match(await evaluate('document.querySelector(".inspector .evidence").innerText'), /Measured calibration · ±3 cm/);
   await screenshot('installed-plan',1320,850);
+  await evaluate(`window.realRead = window.roomProbe.sight;
+    window.readCount = 0;
+    window.roomProbe.sight = async home => ++window.readCount === 1
+      ? {temporarilyUnavailable:'Controller timed out.'} : window.realRead(home); true;`);
+  await until(() => evaluate('document.body.innerText.includes("Controller timed out.")'), 'temporary sight failure');
+  assert.equal(await evaluate('document.querySelector(".plan polyline")'), null, 'stale sightline removed');
+  await visible('.plan polyline');
+  assert.equal(await evaluate('document.body.innerText.includes("Controller timed out.")'), false, 'sightline recovered without navigation');
+  await evaluate(`window.showRoom = visible => {
+    Object.defineProperty(document, 'hidden', {configurable:true, value:!visible});
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  window.showRoom(false); window.readCount = 0;`);
+  await delay(1150);
+  assert.equal(await evaluate('window.readCount'), 0, 'a hidden room does no polling');
+  assert.equal(await evaluate('!!document.querySelector(".plan polyline")'), false);
+  await evaluate(`window.roomProbe.sight = async () => { window.readCount++; throw new Error('Owner access required.'); };
+    window.showRoom(true);`);
+  await until(() => evaluate('document.body.innerText.includes("Owner access required.")'), 'permission loss');
+  await evaluate('window.showRoom(false);window.showRoom(true)');
+  await delay(1150);
+  assert.equal(await evaluate('window.readCount'), 1, 'denied reads never trigger automated retry');
+  assert.equal(await evaluate('!!document.querySelector(".plan polyline")'), false);
+  await evaluate(`delete document.hidden;
+    window.realPlan = window.roomProbe.plan;
+    window.planCount = 0;
+    window.roomProbe.plan = async home => ++window.planCount === 1
+      ? {temporarilyUnavailable:'Plan not ready.'} : window.realPlan(home);
+    window.roomProbe.sight = window.realRead;
+    window.tryRoom('live', room => ({edge:{...room.edge,id:'replacement'}}));`);
+  await until(() => evaluate('document.body.innerText.includes("Plan not ready.")'), 'writer replacement');
+  await visible('.plan polyline');
+  assert.equal(await evaluate('window.planCount'), 2, 'recover the new writer’s plan');
+  await evaluate(`window.roomProbe.plan = () => new Promise(resolve => { window.finishLatePlan = resolve; });
+    window.tryRoom('live', room => ({edge:{...room.edge,id:'slow'}}));`);
+  await until(() => evaluate('typeof window.finishLatePlan === "function"'), 'slow plan');
+  await evaluate(`window.roomProbe.plan = window.realPlan; window.tryRoom('live')`);
+  await visible('.plan polyline');
+  await evaluate(`window.finishLatePlan({temporarilyUnavailable:'Old controller.'}); true;`);
+  await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+  assert.equal(await evaluate('document.body.innerText.includes("Old controller.")'), false, 'late result from previous writer ignored');
+  assert.equal(await evaluate('!!document.querySelector(".plan polyline")'), true);
   const lastAction = () => evaluate('[document.querySelector(".scroll").dataset.actionKey,document.querySelector(".scroll").dataset.actionTarget]');
   await click('.inspector .evidence button');
   assert.deepEqual(await lastAction(), ['cameras','C1'], 'review the camera behind the local sightline');
@@ -510,6 +618,19 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
     zones: room.zones.map(zone => ({...zone, sectionId:null, reasons:['blind_occupancy']})),
   }))`);
   await visible('.inspector .section-link');
+  await evaluate(`window.tryRoom('live', room => ({
+    occupancy: room.occupancy.map(section => ({...section, classification:'outdoor'})),
+    lights: room.lights.map(light => ({...light, desiredOn:false, reportedState:'off', lastReason:'no_active_zone'})),
+    zones: room.zones.map(zone => ({...zone, sectionId:null, reasons:['blind_occupancy']})),
+  }))`);
+  await until(() => evaluate('document.querySelector(".inspector dd:nth-of-type(3)").innerText === "Off"'), 'indoor light excludes outdoor occupancy');
+  const readings = () => evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('.inspector dt'),
+    field => [field.textContent, field.nextElementSibling.textContent]))`);
+  const outdoor = await readings();
+  assert.equal(outdoor['Assigned zones'], '1 active');
+  assert.equal(outdoor.Desired, 'Off');
+  assert.equal(outdoor.Reported, 'off');
+  assert.ok(!('Auto demand' in outdoor));
   await click('.inspector .section-link');
   assert.deepEqual(await lastAction(), ['occupancy','room'], 'the installed plan resolves a missing telemetry section ID');
   await evaluate('window.tryRoom("live")');
@@ -523,7 +644,7 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   assert.equal(await evaluate('document.querySelector(".inspector h2").textContent'),'Reading lamp');
   assert.match(await evaluate('document.querySelector(".inspector .evidence").innerText'), /Blocked by Partition/);
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.inspector dd')).slice(0,4).map(e=>e.textContent.toLowerCase())`),
-    ['off','on','on','off'], 'the other zone still demands light, the physical report stays off');
+    ['off','1 active','on','off'], 'another zone is active, desired is on, the physical report stays off');
   assert.match(await evaluate('document.querySelector(".inspector").innerText'),/Another assigned zone/);
   await click('.inspector .controls .segmented button:last-child');
   assert.equal(await evaluate('document.querySelector(".scroll").dataset.actionTarget'),'lamp');

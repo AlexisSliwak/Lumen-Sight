@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
 import type {Channel} from '../../shared/preferences.js';
-import {compareReleaseVersions, dataFormats, incompatibleBuild, runningChannel} from '../../shared/releases.js';
+import {compareReleaseVersions, dataFormats, incompatibleBuild, localFeedMaximumBytes, ReleaseError, runningChannel} from '../../shared/releases.js';
 import {
   createReadStream,
   createWriteStream,
@@ -13,8 +13,11 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
+  unlink,
 } from 'node:fs/promises';
+import {writeLockedFile} from './directory-lock.js';
 import {basename, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import type {
@@ -23,7 +26,6 @@ import type {
   SupportedPlatform,
 } from './platform-paths.js';
 
-const MAXIMUM_MANIFEST_BYTES = 1024 * 1024;
 const SHA_256 = /^[a-fA-F0-9]{64}$/;
 
 export interface ReleaseArtifact {
@@ -249,13 +251,63 @@ export async function prepareDestination(root: string, candidate: UpdateCandidat
 
 /** Cache paths are derived from current release metadata. A previous download
  * never grants permission to open a different version or a substituted file. */
-export async function verifiedCache(root: string, candidate: UpdateCandidate, signal?: AbortSignal) {
+export async function verifiedCache(root: string, candidate: Pick<UpdateCandidate, 'version' | 'artifact'>, signal?: AbortSignal) {
   try {
     runningChannel(candidate.version);
     const path = await assertNoSymlink(root, [candidate.version, ...safeArtifactSegments(basename(candidate.artifact.path))]);
     await verifyArtifact(path, candidate.artifact, signal);
     return path;
   } catch { signal?.throwIfAborted(); return undefined; }
+}
+
+async function pendingReceipt(marker: string): Promise<Release | undefined> {
+  try {
+    const info = await lstat(marker);
+    if (info.isFile() && info.size <= 128 * 1024) {
+      const record: unknown = JSON.parse(await readFile(marker, 'utf8'));
+      return parseManifest({schemaVersion: 1, releases: [record]}).releases[0];
+    }
+  } catch { /* Missing or unreadable metadata never authorizes package removal. */ }
+  return undefined;
+}
+
+/** A local receipt can restore the review screen. Install always consults the source again. */
+export async function postponedUpdate(root: string, installed: string, channel: Channel,
+  platform: SupportedPlatform, arch: SupportedArch, signal?: AbortSignal): Promise<UpdateCandidate | undefined> {
+  const entry = await pendingReceipt(join(root, channel + '-pending.json'));
+  const artifact = entry?.artifacts[0];
+  if (!entry || !artifact || entry.desktopFormat !== dataFormats.desktop ||
+      runningChannel(entry.version) !== channel || artifact.platform !== platform || artifact.arch !== arch ||
+      (runningChannel(installed) === channel && compareVersions(entry.version, installed) <= 0)) return;
+  const sourcePath = await verifiedCache(root, {version: entry.version, artifact}, signal);
+  if (!sourcePath) throw new Error('The postponed installer changed. Check for updates and download it again.');
+  return {version: entry.version, notes: entry.notes, sourcePath, artifact};
+}
+
+// The update lock serializes receipts. Only a freshly staged, postponed file is
+// eligible for cleanup. A package handed to the OS may still be in use.
+export async function rememberPending(root: string, {version, artifact, notes}: UpdateCandidate, signal?: AbortSignal) {
+  const channel = runningChannel(version);
+  const marker = join(root, channel + '-pending.json');
+  const previous = await pendingReceipt(marker);
+  const next = {version, notes: notes?.slice(0, 16_384), desktopFormat: dataFormats.desktop, artifacts: [{...artifact, path: basename(artifact.path)}]};
+  const prior = previous?.artifacts[0];
+  const old = previous && prior && previous.version !== version && runningChannel(previous.version) === channel
+    ? await verifiedCache(root, {version: previous.version, artifact: prior}, signal) : undefined;
+  // Cancellation during verification must leave the previous receipt intact.
+  signal?.throwIfAborted();
+  await writeLockedFile(marker, JSON.stringify(next));
+  // Leave replaced files and unrelated siblings untouched. Empty directories
+  // are the only directories this housekeeping step is allowed to remove.
+  if (!previous || !old) return;
+  await unlink(old).catch(() => undefined);
+  await rmdir(join(root, previous.version)).catch(() => undefined);
+}
+
+export async function forgetPending(root: string, version: string) {
+  const marker = join(root, runningChannel(version) + '-pending.json');
+  const previous = await pendingReceipt(marker);
+  if (!previous || previous.version === version) await rm(marker, {force: true});
 }
 
 export class DirectoryUpdateSource implements UpdateSource {
@@ -283,7 +335,7 @@ export class DirectoryUpdateSource implements UpdateSource {
     if (metadata.isSymbolicLink() || !metadata.isFile()) {
       throw new Error('Update manifest must be a regular non-symlink file.');
     }
-    if (metadata.size > MAXIMUM_MANIFEST_BYTES) {
+    if (metadata.size > localFeedMaximumBytes) {
       throw new Error('Update manifest exceeds the 1 MiB safety limit.');
     }
     let parsed: unknown;
@@ -305,14 +357,24 @@ export class DirectoryUpdateSource implements UpdateSource {
     arch: SupportedArch,
     signal?: AbortSignal,
   ): Promise<UpdateCandidate | undefined> {
+    return this.#find(currentVersion, platform, arch, false, signal);
+  }
+
+  async exact(version: string, platform: SupportedPlatform, arch: SupportedArch, signal: AbortSignal) {
+    const found = await this.#find(version, platform, arch, true, signal);
+    if (!found) throw new ReleaseError('The local release feed needs an installer for v' + version + '. Ask the feed administrator to add it.');
+    return found;
+  }
+
+  async #find(currentVersion: string, platform: SupportedPlatform, arch: SupportedArch, exact: boolean, signal?: AbortSignal) {
     const availability = this.#availability;
     const previouslyVerified = availability.verified;
     delete availability.verified;
     signal?.throwIfAborted();
-    const switching = runningChannel(currentVersion) !== this.#channel;
+    const switching = !exact && runningChannel(currentVersion) !== this.#channel;
     const manifest = await this.#manifest();
     const compatibleReleases = manifest.releases
-      .filter(release => runningChannel(release.version) === this.#channel &&
+      .filter(release => exact ? release.version === currentVersion : runningChannel(release.version) === this.#channel &&
         (switching || compareVersions(release.version, currentVersion) > 0))
       .sort((left, right) => compareVersions(right.version, left.version))
       .map((release) => {
@@ -334,6 +396,10 @@ export class DirectoryUpdateSource implements UpdateSource {
         value.artifact !== undefined,
     );
     if (!compatible) {
+      if (switching) {
+        const channel = this.#channel === 'nightly' ? 'Nightly' : 'Stable';
+        throw new Error(`This local feed has no ${channel} installer for ${platform} ${arch}. Ask the feed administrator or switch back to your installed channel.`);
+      }
       return undefined;
     }
 
@@ -424,5 +490,5 @@ function sameArtifactMetadata(left: BigIntStats, right: BigIntStats): boolean {
 }
 
 export const updateSourceLimits = {
-  maximumManifestBytes: MAXIMUM_MANIFEST_BYTES,
+  maximumManifestBytes: localFeedMaximumBytes,
 } as const;

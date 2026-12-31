@@ -4,7 +4,7 @@ jest.mock('../specs/NativeLumenPlatform', () => ({
 }));
 import {acceptFrame, fromProto, watch} from '../src/live';
 import {LiveEnvelope, RuntimeSnapshot} from '../src/generated/lumen_v2';
-import {parseRuntime} from '../src/models';
+import {observeFreshness, parseRuntime} from '../src/models';
 import {Api, ApiError} from '../src/api';
 import {deferred, flush, memoryCredentials, response, runtimeWire} from './helpers';
 const current = () => parseRuntime(runtimeWire());
@@ -25,6 +25,38 @@ const frame = (sequence = 4) =>
       payload: {$case: 'runtimeSnapshot', value: snapshot(sequence)},
     }),
   ).finish();
+test('binary correction history retains outcomes independently from section readings', () => {
+  const wire = snapshot();
+  const result = {correctionId: 'a'.repeat(43), requestedCount: 5, sectionId: 'hall',
+    worldRevision: 1, status: 'rejected'};
+  const parsed = fromProto({...wire, occupancyCorrections: [result]}, 'home');
+  expect(parsed.corrections).toEqual([result]);
+  expect(parsed.sections).toEqual([]);
+  for (const change of [{status: 'done'}, {requestedCount: 10001}, {sectionId: ''}, {correctionId: 'bad'}]) {
+    expect(() => fromProto({...wire, occupancyCorrections: [{...result, ...change}]}, 'home')).toThrow(/correction/);
+  }
+  expect(() => fromProto({...wire, occupancyCorrections: [result, result]}, 'home')).toThrow(/correction/);
+});
+
+test('pairing ages without events and an equal-cursor reconnect can confirm an expired offer', () => {
+  const now = Date.now();
+  const wire = snapshot();
+  const edge = {homeId: 'home', diagnostic: 'pairing', connected: false, pairingExpiresAtUnixMs: now + 5000};
+  const pending = fromProto(RuntimeSnapshot.fromPartial({...wire, edge}), 'home');
+  expect(observeFreshness(pending, now + 4999)).toEqual({runtime: pending, nextAt: now + 5000});
+  const expired = observeFreshness(pending, now + 5000);
+  expect(expired.runtime.edge.state).toBe('unpaired');
+  expect(expired.runtime.edge.pairingExpiresAt).toBeUndefined();
+  expect(expired.runtime.eventSequence).toBe(pending.eventSequence);
+  expect(expired.nextAt).toBeUndefined();
+  const refresh = LiveEnvelope.encode(LiveEnvelope.fromPartial({
+    homeId: 'home', sequence: wire.eventSequence, payload: {$case: 'runtimeSnapshot', value: {
+      ...wire, edge: {homeId: 'home', connected: false, diagnostic: 'unpaired'},
+    }},
+  })).finish();
+  expect(acceptFrame(refresh, pending)?.edge.state).toBe('unpaired');
+});
+
 test('valid binary snapshot advances with distinct revision counters', () => {
   expect(acceptFrame(frame(), current())).toMatchObject({
     eventSequence: 4,

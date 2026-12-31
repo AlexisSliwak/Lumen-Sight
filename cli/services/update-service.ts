@@ -4,7 +4,8 @@ import type {
   SupportedArch,
   SupportedPlatform,
 } from './platform-paths.js';
-import {verifiedCache} from './update-source.js';
+import type {Channel} from '../../shared/preferences.js';
+import {forgetPending, postponedUpdate, rememberPending, verifiedCache} from './update-source.js';
 import type {InstallerAdapter} from './installer.js';
 import type {
   StageProgress,
@@ -48,6 +49,7 @@ export interface InstallUpdateOptions {
   }) => boolean | Promise<boolean>;
   readonly onState?: (state: UpdateState) => void;
   readonly beforeHandoff?: () => void | Promise<void>;
+  readonly prepareRestart?: (candidate: UpdateCandidate, path: string) => Promise<void>;
 }
 
 export class UpdateLock {
@@ -136,6 +138,13 @@ export class UpdateService {
     this.#cacheDirectory = options.cacheDirectory;
   }
 
+  async restore(channel: Channel, signal?: AbortSignal): Promise<UpdateState | undefined> {
+    const candidate = await postponedUpdate(join(this.#cacheDirectory, 'updates'), this.#currentVersion,
+      channel, this.#platform, this.#arch, signal);
+    if (candidate) return {status: 'available', version: candidate.version, candidate, downloaded: true};
+    return undefined;
+  }
+
   check(signal?: AbortSignal): Promise<UpdateState> {
     if (this.#inFlightCheck) {
       return this.#inFlightCheck;
@@ -207,7 +216,17 @@ export class UpdateService {
         candidate: checked.candidate,
         installerPath,
       });
+      const verifyStaged = async () => {
+        options.signal?.throwIfAborted();
+        if (await verifiedCache(stagedDirectory, checked.candidate, options.signal) !== installerPath) {
+          throw new Error('The saved installer changed before opening. Verify the package again.');
+        }
+      };
+      // A review can stay open while the package changes. Check before replacing
+      // the pending receipt or stopping services, and again after shutdown.
+      if (!confirmed || options.beforeHandoff) await verifyStaged();
       if (!confirmed) {
+        if (!cached) await rememberPending(stagedDirectory, checked.candidate, options.signal);
         const downloaded = {...checked, downloaded: true};
         options.onState?.(downloaded);
         return downloaded;
@@ -220,10 +239,14 @@ export class UpdateService {
       };
       options.onState?.(installing);
       await options.beforeHandoff?.();
-      options.signal?.throwIfAborted();
-      if (options.requireCached && await verifiedCache(stagedDirectory, checked.candidate, options.signal) !== installerPath) {
-        throw new Error('The saved installer changed before opening. Verify the package again.');
+      await verifyStaged();
+      if (options.prepareRestart) {
+        // A postponed update remains available if the editor declines to close.
+        await options.prepareRestart(checked.candidate, installerPath);
+        return installing;
       }
+      await forgetPending(stagedDirectory, checked.version);
+      options.signal?.throwIfAborted();
       await this.#installer.handoff(
         installerPath,
         checked.candidate.artifact.kind,

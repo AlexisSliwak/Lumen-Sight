@@ -49,18 +49,12 @@ export const checkedBase64 = (value: unknown): string => {
   }
   return value;
 };
-export function decodeWithEncoding(value: unknown): {encoded: string; bytes: Uint8Array} {
-  const encoded = checkedBase64(value);
-  const bytes = Buffer.from(encoded, 'base64');
-  return {
-    encoded,
-    bytes: bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? new Uint8Array(bytes.buffer)
-      : Uint8Array.from(bytes),
-  };
-}
+export type EncodedChunk = {readonly base64: string};
 export const decode = (value: unknown): Uint8Array => {
-  return decodeWithEncoding(value).bytes;
+  const bytes = Buffer.from(checkedBase64(value), 'base64');
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? new Uint8Array(bytes.buffer)
+    : Uint8Array.from(bytes);
 };
 export const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 export interface Credentials {

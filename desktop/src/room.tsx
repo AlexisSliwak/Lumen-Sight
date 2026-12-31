@@ -21,8 +21,8 @@ const short = (value: string) => value.length > 24 ? value.slice(0,21) + '…' :
 const states = {clear: 'Clear sightline', blocked: 'Path blocked', uncertain: 'Uncertain path',
   empty: 'No current sightline', out_of_view: 'Outside field of view'};
 
-function useMonitor(home: string, revision: number, owner: boolean, attempt: number) {
-  const [model, setModel] = useState<RoomPlan>();
+function useMonitor(home: string, revision: number, edgeId: string | null, attempt: number) {
+  const [model, setModel] = useState<{writer: string; plan: RoomPlan}>();
   const [evidence, setEvidence] = useState<SightReport>();
   const [notice, fail] = useState('');
   const [conflict, setConflict] = useState(false);
@@ -31,18 +31,44 @@ function useMonitor(home: string, revision: number, owner: boolean, attempt: num
     setEvidence(undefined);
     setConflict(false);
     fail('');
-    if (!owner) return;
-    let stopped = false, pending = false;
+    if (!edgeId) return;
+    const writer = edgeId;
+    let stopped = false, pending = false, ready = false;
+    let delay = 1000;
     let next: ReturnType<typeof setTimeout> | undefined;
     let expiry: ReturnType<typeof setTimeout> | undefined;
+    function retry(reason: string) {
+      clearTimeout(expiry);
+      setEvidence(undefined);
+      fail(reason + ' Trying again…');
+      next = setTimeout(read, delay);
+      delay = Math.min(delay * 2, 30_000);
+    }
     async function read() {
       if (pending || stopped || document.hidden) return;
       pending = true;
-      const start = performance.now();
       try {
+        if (!ready) {
+          const plan = await window.lumen.plan(home);
+          if (stopped || document.hidden) return;
+          if ('temporarilyUnavailable' in plan) return retry(plan.temporarilyUnavailable);
+          if (plan.worldRevision !== revision) {
+            stopped = true;
+            setConflict(true);
+            fail('The coordinator and controller have different world revisions.');
+            return;
+          }
+          setModel({writer, plan});
+          fail('');
+          if (!plan.installed || !plan.zones.length) { stopped = true; return; }
+          ready = true;
+        }
+        const start = performance.now();
         const report = await window.lumen.sight(home);
         if (stopped || document.hidden) return;
+        if ('temporarilyUnavailable' in report) return retry(report.temporarilyUnavailable);
         if (report.worldRevision !== revision) {
+          stopped = true;
           setEvidence(undefined);
           setConflict(true);
           fail('Local geometry has changed. Refresh the room.');
@@ -53,36 +79,33 @@ function useMonitor(home: string, revision: number, owner: boolean, attempt: num
         setEvidence(remaining > 0 ? report : undefined);
         if (remaining > 0) expiry = setTimeout(() => setEvidence(undefined), remaining);
         fail('');
-        next = setTimeout(read, 1000);
+        delay = 1000;
+        next = setTimeout(read, delay);
       } catch (error) {
-        if (!stopped) { setEvidence(undefined); fail(message(error)); }
+        if (!stopped) {
+          stopped = true;
+          setEvidence(undefined);
+          fail(message(error));
+        }
       } finally { pending = false; }
     }
     function resume() {
       clearTimeout(next);
+      clearTimeout(expiry);
       setEvidence(undefined);
       if (!document.hidden) void read();
     }
-    void window.lumen.plan(home).then(plan => {
-      if (stopped) return;
-      if (plan.worldRevision !== revision) {
-        setConflict(true);
-        fail('The coordinator and controller have different world revisions.');
-        return;
-      }
-      setModel(plan);
-      if (!plan.installed || !plan.zones.length) return;
-      document.addEventListener('visibilitychange', resume);
-      void read();
-    }).catch(err => { if (!stopped) fail(message(err)); });
+    document.addEventListener('visibilitychange', resume);
+    void read();
     return () => {
       stopped = true;
       clearTimeout(next);
       clearTimeout(expiry);
       document.removeEventListener('visibilitychange', resume);
     };
-  }, [home, revision, owner, attempt]);
-  const plan = owner && model?.homeId === home && model.worldRevision === revision ? model : undefined;
+  }, [home, revision, edgeId, attempt]);
+  const plan = model?.writer === edgeId && model.plan.homeId === home && model.plan.worldRevision === revision
+    ? model.plan : undefined;
   return {plan, report: plan && evidence?.worldRevision === revision ? evidence : undefined, notice, conflict};
 }
 
@@ -233,13 +256,15 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
   const policy = ray && ray.policy !== 'unknown' ? title(ray.policy) : '';
   const {homeId, cameras, occupancy, zones} = snapshot;
   let active = 0, missing = assigned.size;
-  let calling: RuntimeSnapshot['zones'][number] | undefined;
+  let activeZone: RuntimeSnapshot['zones'][number] | undefined;
   for (const reading of zones) {
     if (reading.homeId !== homeId || !assigned.has(reading.id)) continue;
     --missing;
-    if (reading.active) { ++active; calling = reading; }
+    if (reading.active) { ++active; activeZone = reading; }
   }
-  const demand = calling ? true : assigned.size && !missing ? false : undefined;
+  // Zone activity alone cannot tell us whether a light accepts inferred occupancy.
+  const activity = !current || !assigned.size ? 'Unknown' :
+    active ? active + ' active' : missing ? 'Unknown' : 'None active';
   const camera = ray?.cameraId ? cameras.find(c => c.homeId === homeId && c.id === ray.cameraId) : undefined;
   // Live zone events can omit the section. The installed plan is revision-checked by useMonitor.
   const sectionId = zone?.sectionId ?? selectedZone?.sectionId;
@@ -272,7 +297,7 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
     {fixture ? <>
       <dl>
         {(zone || selectedZone) && <><dt>Selected zone</dt><dd>{current && selectedZone ? title(selectedZone.transition) : 'Unknown'}</dd></>}
-        <dt>Auto demand</dt><dd>{!current || demand == null ? 'Unknown' : demand ? 'On' : 'Off'}</dd>
+        <dt>Assigned zones</dt><dd>{activity}</dd>
         <dt>{current ? 'Desired' : 'Last desired'}</dt><dd>{fixture.desiredOn ? 'On' : 'Off'}</dd>
         <dt>{current ? 'Reported' : 'Last report'}</dt><dd className={current && fixture.reportedState === 'on' ? 'amber' : ''}>{fixture.reportedState}</dd>
         <dt>Connection</dt><dd>{!current ? 'Unknown' : fixture.connected ? 'Connected' : 'Disconnected'}</dd>
@@ -280,9 +305,9 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
         {fixture.overrideMode !== 'auto' && <><dt>Return to Auto</dt><dd>{returnDescription(fixture.overrideUntil)}</dd></>}
       </dl>
       {!current && <small className="amber">Last known state. Waiting for a live controller.</small>}
-      {current && active === 1 && calling && !selectedZone?.active &&
-        <small className="mint">Another assigned zone is calling for light.
-          <button className="plain calling-zone" onClick={() => selectZone(calling.id)}>{calling.name} <ArrowRight size={13}/></button>
+      {current && active === 1 && activeZone && !selectedZone?.active &&
+        <small className="mint">Another assigned zone is active.
+          <button className="plain calling-zone" onClick={() => selectZone(activeZone.id)}>{activeZone.name} <ArrowRight size={13}/></button>
         </small>}
       {current && (active > 1 || missing > 0) && <div className="row wrap zone-summary">
         {active > 1 && <button className="plain" aria-haspopup="dialog" onClick={() => reviewZones('active')}>
@@ -763,7 +788,7 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
   const owner = home.role === 'owner';
   const current = localPause === null && connection === 'live' && snapshot.edge.state === 'online';
   const firstRoom = owner && !worldRevision && !lights.length && !snapshot.cameras.length;
-  const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom && !!snapshot.edge.id, attempt);
+  const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom ? snapshot.edge.id : null, attempt);
   const chosen = lights.find(l => l.homeId === homeId && (id === undefined || l.id === id));
   // Never show controls for a former assignment or silently switch their target.
   const assignmentChanged = !!zoneId && id !== null && !chosen?.zoneIds.includes(zoneId);

@@ -84,6 +84,8 @@ jobs:
           file: edge/Dockerfile
           platforms: ${{ matrix.platform }}
           load: true
+          # Refresh Debian packages before the image check even if the base tag is unchanged.
+          no-cache-filters: runtime
           cache-from: type=gha,scope=edge-${{ matrix.architecture }}
           cache-to: type=gha,scope=edge-${{ matrix.architecture }},mode=max
           tags: lumensight-edge-smoke:${{ matrix.architecture }}

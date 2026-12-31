@@ -14,11 +14,12 @@ public:
     // Returns true when the operator chooses the local layout editor.
     bool draw(float scale, bool resumeLayout, bool connect = true);
     bool drawNotices(float scale);
+    bool requestUpdateClose(bool layoutReady);
     [[nodiscard]] bool needsFrequentRefresh() const;
     void focusSearch();
     [[nodiscard]] static bool checkSearch();
     [[nodiscard]] static bool checkFormRecovery();
-    void checkInstallation();
+    void checkInstallation(bool startupOnly);
     [[nodiscard]] bool checkingInstallation() const;
     [[nodiscard]] bool installationHealthy() const;
 

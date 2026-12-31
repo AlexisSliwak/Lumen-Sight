@@ -55,7 +55,7 @@ function command(executable, arguments_, options = {}) {
   });
   if (result.status !== 0) {
     throw new Error(
-      `${executable} failed (${result.status}): ${result.stderr ?? ''}`,
+      `${executable} failed (exit ${result.status}, signal ${result.signal}).`,
     );
   }
   return result;
@@ -115,7 +115,8 @@ function runEditor(arguments_, environment) {
       clearTimeout(timeout);
       reject(error);
     });
-    child.once('exit', (code, signal) => {
+    // Wait for both pipes so a short-lived failure cannot lose its diagnostic.
+    child.once('close', (code, signal) => {
       clearTimeout(timeout);
       resolve({
         code,
@@ -218,6 +219,7 @@ try {
   let localPuts = 0;
   let sentForeignProject = false;
   let sentVerifiedProject = false;
+  let sentReviewedEdit = false;
   let delayPublication = true;
   let receiptMode = 'valid';
   let metadataReads = 0;
@@ -322,6 +324,7 @@ try {
         const committed = Buffer.from(body.content_base64, 'base64');
         sentForeignProject ||= committed.includes(foreignId);
         sentVerifiedProject ||= committed.includes(verifiedId);
+        sentReviewedEdit ||= committed.includes('writer-check') && committed.includes('reviewed');
         if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 350));
         const digest = createHash('sha256').update(committed).digest('hex');
         if (receiptMode === 'dropped') {
@@ -417,6 +420,24 @@ try {
     LUMEN_RELEASE_CHANNEL: 'nightly',
     LUMEN_SESSION_FILE: '',
   };
+  // Describe failed checks without logging session bytes, request bodies or child output.
+  function sessionChanged(priorSession) {
+    try {
+      return readFileSync(sessionPath, 'utf8') !== priorSession;
+    } catch {
+      return 'unreadable';
+    }
+  }
+  function describeRun(result, expectedError, priorSession) {
+    return JSON.stringify({
+      exit: result.code,
+      signal: result.signal,
+      expectedError,
+      errorMatched: expectedError && result.stderr.includes(expectedError),
+      sessionChanged: priorSession === undefined ? undefined : sessionChanged(priorSession),
+      runtimeGets, metadataReads, localGets, localPuts, cloudRequests, cloudPuts,
+    });
+  }
   const originalSession = readFileSync(sessionPath, 'utf8');
   for (const [endpoint, mode] of [
     [`http://127.0.0.1:${cloudPort}`, '--managed-save-smoke-test'],
@@ -427,10 +448,12 @@ try {
     const mismatch = await runEditor([
       '--home', homeId, '--endpoint', endpoint, mode, '--renderer=portable',
     ], environment);
-    if (mismatch.code !== 2 || !mismatch.stderr.includes('another control-plane endpoint')
-        || localGets || localPuts || cloudRequests
-        || readFileSync(sessionPath, 'utf8') !== originalSession) {
-      throw new Error('A different endpoint reused or migrated the saved CLI credential.');
+    const expected = 'another control-plane endpoint';
+    if (mismatch.signal || mismatch.code !== 2 || !mismatch.stderr.includes(expected)
+        || localGets || localPuts || cloudRequests || metadataReads || runtimeGets
+        || sessionChanged(originalSession)) {
+      throw new Error(`Endpoint mismatch check failed for ${mode}. `
+        + describeRun(mismatch, expected, originalSession));
     }
   }
 
@@ -450,9 +473,7 @@ try {
     result.signal ||
     !result.stdout.includes('Managed world save smoke test passed')
   ) {
-    throw new Error(
-      `Native editor failed (${result.code ?? result.signal}): ${result.stderr}\n${result.stdout}`,
-    );
+    throw new Error('Managed editor save failed. ' + describeRun(result, undefined, originalSession));
   }
   if (metadataReads < 1 || localGets !== 1 || localPuts !== 1 || cloudPuts !== 0) {
     throw new Error(
@@ -464,8 +485,8 @@ try {
   if (rendered < 3) {
     throw new Error(`Publisher stopped presenting the UI during delayed HEAD and PUT (${rendered} frames).`);
   }
-  if (sentForeignProject || !sentVerifiedProject) {
-    throw new Error('Published a different cached world instead of the verified download.');
+  if (sentForeignProject || !sentVerifiedProject || !sentReviewedEdit) {
+    throw new Error('Expected exactly the reviewed edit of the verified download.');
   }
   // A newer revision may contain identical bytes after an explicit rollback.
   // A changed ETag on an unchanged revision can indicate a replacement writer.
@@ -473,13 +494,15 @@ try {
     metadataRevision = revision;
     metadataDigest = digest;
     const previousReads = metadataReads;
+    const priorSession = readFileSync(sessionPath, 'utf8');
     const stale = await runEditor([
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
-    if (stale.code !== 5 || metadataReads <= previousReads || localPuts !== 1 || cloudPuts !== 0
-        || !stale.stderr.includes('active layout changed')) {
-      throw new Error('A stale editor must reject publication and retain the local draft. ' + stale.stderr);
+    const expected = 'active layout changed';
+    if (stale.signal || stale.code !== 5 || metadataReads <= previousReads || localPuts !== 1
+        || cloudPuts !== 0 || !stale.stderr.includes(expected)) {
+      throw new Error('Stale publication check failed. ' + describeRun(stale, expected, priorSession));
     }
   }
   metadataRevision = '0';
@@ -491,9 +514,11 @@ try {
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
+    const expected = 'Publication unconfirmed. Editor open for review.';
     if (unconfirmed.code !== 5 || localPuts !== priorPuts + 1 || cloudPuts !== 0
-        || !unconfirmed.stderr.includes('Publication unconfirmed. Editor open for review.')) {
-      throw new Error(`A ${mode} receipt must keep the editor open without replaying the PUT. ${unconfirmed.stderr}`);
+        || !unconfirmed.stderr.includes(expected)) {
+      throw new Error(`A ${mode} receipt must keep the editor open without replaying the PUT. `
+        + describeRun(unconfirmed, expected));
     }
   }
   receiptMode = 'valid';
@@ -523,7 +548,7 @@ try {
   ], environment);
   if (sightGets !== 0) throw new Error('Local sight must be opt-in, including after an authenticated reconnect.');
   if (quiet.code !== 0 || resumeCursor !== '7' || !quiet.stdout.includes('event=7 world=0 config=2')) {
-    throw new Error('Quiet stream failed to resume and display its cloud baseline: ' + quiet.stdout + quiet.stderr);
+    throw new Error('Quiet stream failed to resume and display its cloud baseline. ' + describeRun(quiet));
   }
   const sight = await runEditor([
     '--home', homeId, '--endpoint', cloudEndpoint, '--sight-smoke-test', '--renderer=portable',
@@ -531,7 +556,7 @@ try {
   quietRecovery = false;
   if (sight.code !== 0 || sightGets === 0 || !sight.stdout.includes('Local sight summary presented')
       || !sight.stdout.includes('event=7 world=0 config=2')) {
-    throw new Error('Authenticated local sight should coexist with a quiet cloud stream. ' + sight.stdout + sight.stderr);
+    throw new Error('Authenticated local sight should coexist with a quiet cloud stream. ' + describeRun(sight));
   }
   // Changing accounts must invalidate both an opening property and a save
   // that is preparing its first PUT, even on the same server and property.
@@ -552,7 +577,7 @@ try {
     if (!replaced || stale.code !== (phase === 'GET' ? 2 : 5) || stale.signal
         || !stale.stderr.includes('account has changed') || localPuts !== before || cloudPuts !== 0) {
       throw new Error(`The editor must reject a replacement account before publishing after ${phase}. `
-        + `Exit ${stale.code}, unexpected PUTs ${localPuts - before}. ` + stale.stderr);
+        + describeRun(stale, 'account has changed'));
     }
   }
   const originalTokens = {

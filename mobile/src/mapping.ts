@@ -1,6 +1,6 @@
 import {ApiError, request, nativeRequest, type Requester, type RequestOptions} from './api';
 import {PairingRejected, readEdgeAccess, rejectPairing} from './pairing';
-import {decode, type Credentials, type Platform} from './platform';
+import {decode, type Credentials, type EncodedChunk, type Platform} from './platform';
 import {Spool, type PassSummary} from './spool';
 import {
   checkCheckpoint, completionDetail, mappingStatus, readPreview, uploadProblem,
@@ -18,6 +18,11 @@ const unconfirmedStop = 'Capture shutdown failed. Close the app to release the c
 const lostTracking = 'Tracking was lost. Hold still and mark this position again.';
 export type PassAction = 'apply' | 'discard' | 'finish' | 'retry';
 type UploadTarget = 'all' | 'active' | {saved: string};
+interface SurveyInput {
+  revision: number;
+  positions: readonly string[];
+  paste?: string;
+}
 
 export class Mapping {
   capabilities: Json | null = null;
@@ -26,6 +31,11 @@ export class Mapping {
     home: string;
     id: string;
     generation: number;
+    surveyInput?: SurveyInput;
+    rgbOnly?: boolean;
+    trackedFrames: number;
+    firstPoseNs?: number;
+    lastPoseNs?: number;
     retry?: {delayMs: number; afterMs: number};
   };
   private opened?: string;
@@ -45,6 +55,16 @@ export class Mapping {
   statusDetail = '';
   readonly previews = new Map<string, CapturePreview>();
   readonly uploadProblems = new Map<string, string>();
+  private readonly results = new Map<string, {detail: string; committed: boolean; evidence?: string}>();
+  recentResults(home: string) {
+    return this.selected === home ? [...this.results].reverse() : [];
+  }
+  dismissResult(home: string, id: string): void {
+    if (this.selected !== home || !this.results.has(id)) return;
+    if (this.results.get(id)?.detail === this.detail) this.detail = '';
+    this.results.delete(id);
+    this.notify();
+  }
   detail = '';
   private selected: string | null = null;
   private generation = 0;
@@ -138,6 +158,8 @@ export class Mapping {
       const response = await this.captureRequest(home, '', {}, current);
       if (!current()) return;
       this.status = mappingStatus(response, home);
+      if (this.owner?.surveyInput && this.owner.surveyInput.revision !== this.status.worldRevision)
+        this.owner.surveyInput = undefined;
       this.statusDetail = '';
     } catch (error) {
       if (!current()) return;
@@ -167,6 +189,7 @@ export class Mapping {
       if (!current()) return;
       this.opened = undefined;
       this.pairingRejected = false;
+      this.results.clear();
       this.previews.clear();
       this.uploadProblems.clear();
       this.detail = action === 'pair' ? 'Local edge paired securely.' :
@@ -176,6 +199,28 @@ export class Mapping {
       if (this.pairingRejected) this.statusDetail = new PairingRejected().message;
       this.notify();
     }
+  }
+  // Drafts belong to this pass, even while a different tab is mounted.
+  get surveyInput() {
+    return this.owner?.id === this.active ? this.owner.surveyInput : undefined;
+  }
+  editSurvey(id: string | null, input: SurveyInput): void {
+    const owner = this.owner;
+    if (!owner || owner.id !== id || !this.capturing(owner.home) || this.surveyWaiting ||
+        (this.status && input.revision !== this.status.worldRevision)) return;
+    owner.surveyInput = input;
+    this.notify();
+  }
+  get rgbOnly(): boolean {
+    // The active provider may have fallen back since the last hardware probe.
+    if (this.owner?.id === this.active && this.owner.rgbOnly !== undefined) return this.owner.rgbOnly;
+    return this.capabilities?.camera_available === true && this.capabilities.pose_tracking_available === false &&
+      this.capabilities.depth_mode !== 'checking';
+  }
+  get trackedFrames() { return this.owner?.trackedFrames ?? 0; }
+  get poseSeconds() {
+    const {firstPoseNs, lastPoseNs} = this.owner ?? {};
+    return firstPoseNs === undefined || lastPoseNs === undefined ? 0 : (lastPoseNs - firstPoseNs) / 1e9;
   }
   // Only saved, tracked marks count. The controller still verifies the measured poses.
   surveyIssue(revision: number, position?: SurveyMarker['position_m']): string | undefined {
@@ -226,8 +271,10 @@ export class Mapping {
     if (home !== this.selected) {
       this.detail = '';
       this.uploadsPaused = false;
+      this.results.clear();
       this.survey.length = 0;
     }
+    if (this.owner) this.owner.surveyInput = undefined;
     this.ready = false;
     this.pairingRejected = false;
     this.status = null;
@@ -277,6 +324,7 @@ export class Mapping {
     ++this.startFence;
     this.opened = undefined;
     this.status = null;
+    this.results.clear();
     this.previews.clear();
     this.uploadProblems.clear();
     this.statusDetail = new PairingRejected().message;
@@ -308,7 +356,7 @@ export class Mapping {
         throw new Error('Allow camera access in this phone’s settings, then start the mapping pass again.');
       check();
       const pass = await this.spool.start(home, this.coordinator);
-      this.owner = {home, id: pass.capture_id, generation};
+      this.owner = {home, id: pass.capture_id, generation, trackedFrames: 0};
       this.requestedMarker = undefined;
       this.survey.length = 0;
       this.tracked = this.metric = null;
@@ -352,6 +400,7 @@ export class Mapping {
       await pending;
     } while (pending !== this.frameWork);
     this.active = null;
+    if (this.owner) this.owner.surveyInput = undefined;
     this.shutdownError = '';
     try {
       await this.spool.finish(id, this.owner?.generation === this.generation ? 'finished' : 'interrupted');
@@ -437,6 +486,7 @@ export class Mapping {
         } finally {
           if (current()) {
             this.opened = undefined;
+            owner.surveyInput = undefined;
             this.active = null;
           }
         }
@@ -532,6 +582,19 @@ export class Mapping {
           if (!this.ready) return;
           this.tracked = tracked;
           this.metric = metadata.metric_depth === true && depth.byteLength > 0;
+          const owner = this.owner;
+          if (owner && owner.id === event.capture_id) {
+            if (metadata.source === 'android_camerax' || metadata.source === 'ios_avfoundation') owner.rgbOnly = true;
+            else if (tracked || metadata.source === 'android_arcore' || metadata.source === 'ios_arkit') owner.rgbOnly = false;
+            if (tracked) {
+              owner.trackedFrames++;
+              const time = event.timestamp_ns;
+              if (typeof time === 'number' && Number.isFinite(time) && time >= 0) {
+                owner.firstPoseNs = Math.min(owner.firstPoseNs ?? time, time);
+                owner.lastPoseNs = Math.max(owner.lastPoseNs ?? time, time);
+              }
+            }
+          }
           if (marker) {
             this.surveyWaiting = false;
             if (tracked) {
@@ -699,7 +762,7 @@ export class Mapping {
       if (!frame) break;
       for (const [index, descriptor] of frame.chunks.entries()) {
         if (!valid()) return;
-        const chunk = await this.spool.readChunk(p, frame, index);
+        const chunk = await this.spool.readChunkEncoded(p, frame, index);
         if (!valid()) return;
         await this.send(
           home,
@@ -739,6 +802,7 @@ export class Mapping {
     }
   }
   private async complete(p: PassSummary, valid: () => boolean, digest?: string): Promise<void> {
+    const generation = this.generation;
     const result = await this.send(p.home_id, p.capture_id, 'finish', {
       capture_id: p.capture_id,
       final_sequence: p.next_sequence,
@@ -763,10 +827,25 @@ export class Mapping {
     const detail = completionDetail(result);
     await this.spool.removePass(p);
     this.uploadProblems.delete(p.capture_id);
-    if (valid()) {
+    // Pausing uploads can leave a valid final receipt in flight. Keep it for this visit only.
+    const pausedHere = this.uploadsPaused && this.available && !this.pairingRejected && !this.disposed &&
+      generation === this.generation && this.selected === p.home_id;
+    if (valid() || pausedHere) {
+      const reconstruction = result.reconstruction === undefined ? undefined : object(result.reconstruction);
+      const qualified = reconstruction?.qualified_frames;
+      const evidence = typeof qualified === 'number' && Number.isSafeInteger(qualified) && qualified >= 0 &&
+        qualified <= p.next_sequence
+        ? `${qualified} of ${p.next_sequence} ${p.next_sequence === 1 ? 'frame' : 'frames'} qualified` : undefined;
+      this.results.set(p.capture_id, {detail, committed: reconstruction?.decision === 'commit', evidence});
+      if (this.results.size > 5) {
+        // A burst of stale siblings must not hide the latest successful map.
+        const rows = [...this.results];
+        const keepFirst = rows[0]?.[1].committed && !rows.slice(1).some(([,row]) => row.committed);
+        const oldest = rows[keepFirst ? 1 : 0];
+        if (oldest) this.results.delete(oldest[0]);
+      }
       this.previews.delete(p.capture_id);
       if (!this.active) this.detail = detail;
-      const reconstruction = result.reconstruction === undefined ? undefined : object(result.reconstruction);
       if (reconstruction?.decision === 'commit') {
         const worldRevision = integer(reconstruction.world_revision);
         if (this.status && this.status.worldRevision < worldRevision) {
@@ -844,13 +923,13 @@ export class Mapping {
     suffix: string,
     body: Json | undefined,
     current: () => boolean,
-    bytes?: Uint8Array,
+    chunk?: EncodedChunk,
     headers: Record<string, string> = {},
   ): Promise<Json> {
     return this.captureRequest(home, `/${encodeURIComponent(capture)}/${suffix}`, {
-      method: bytes ? 'PUT' : 'POST',
-      headers: {'content-type': bytes ? 'application/octet-stream' : 'application/json', ...headers},
-      body: bytes ?? JSON.stringify(body),
+      method: chunk ? 'PUT' : 'POST',
+      headers: {'content-type': chunk ? 'application/octet-stream' : 'application/json', ...headers},
+      body: chunk ?? JSON.stringify(body),
     }, current);
   }
   private async captureRequest(
@@ -889,10 +968,14 @@ export class Mapping {
       throw new PairingRejected();
     }
   }
-  async background(): Promise<void> {
+  background(): Promise<void> {
+    return this.stopAndSave();
+  }
+  async stopAndSave(expectedId?: string): Promise<void> {
     const generation = this.generation;
     try {
-      await this.finish(false);
+      if (expectedId === undefined) await this.finish(false);
+      else await this.finish(false, expectedId);
     } catch {
       if (generation !== this.generation) return;
       this.detail = this.active ? unconfirmedStop : stoppedWithoutSave;

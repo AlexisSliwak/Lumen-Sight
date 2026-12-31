@@ -2,6 +2,8 @@ import { boolean, choice, integer, list, object, string } from "./validation";
 import type { ActivationReason, ZoneTransition } from "../../shared/contracts";
 import { cameraIssue } from "../../shared/camera-health";
 import { autoReturns, isOverrideUntil } from "../../shared/light-overrides";
+import { parseOccupancyCorrections } from "../../shared/occupancy";
+import { fromWire } from "../../shared/wire";
 function observed(value: unknown): number | null {
   if (value === undefined || value === null || value === 0) return null;
   const timestamp = typeof value === "string" ? Date.parse(value) : value;
@@ -69,6 +71,7 @@ export function parseHome(value: unknown) {
   const v = object(value);
   return {
     id: string(v.home_id ?? v.id),
+    ...(v.household_id == null ? {} : {householdId: string(v.household_id)}),
     name: string(v.name),
     role: choice(v.role, ["owner", "manager", "viewer"]),
     lifecycle: choice(v.lifecycle, modes),
@@ -85,8 +88,11 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
     throw new Error("Runtime summary belongs to another property.");
   const zones = zoneReports(v.zones, homeId, knownNames);
   const edgeId = edge.id ?? edge.edge_id;
+  const corrections = parseOccupancyCorrections(fromWire(v.occupancy_corrections));
+  const pairingExpiresAt = observed(edge.pairing_expires_at);
   return {
     homeId,
+    ...(corrections.length ? {corrections} : {}),
     // Keep current reports even when no fixture references the zone. Cached names alone are not readings.
     ...(zones.reports.size ? {zoneReports: zones.reports} : {}),
     ...(zones.names && {zoneNames: zones.names}),
@@ -102,6 +108,7 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
       state: string(edge.state ?? edge.diagnostic ?? "unknown"),
       observedAt: observed(edge.last_seen ?? edge.last_seen_at ?? edge.observed_at_unix_ms),
       ...(edge.lease_expires_at == null ? {} : { expiresAt: observed(edge.lease_expires_at) }),
+      ...(pairingExpiresAt === null ? {} : { pairingExpiresAt }),
     },
     cameras: list(v.cameras).map((item) => {
       const c = scoped(item, homeId);
@@ -194,7 +201,10 @@ export function observeFreshness(runtime: Runtime, now: number): {runtime: Runti
   const stale = expiry !== null && (expiry <= now || expiry > now + 120_000);
   const contact = edge.online || edge.state === "degraded";
   const disconnected = stale && contact;
+  const pairing = edge.state === "pairing" ? edge.pairingExpiresAt : undefined;
+  const offerExpired = pairing !== undefined && pairing <= now;
   let nextAt = expiry !== null && !stale && contact ? expiry : undefined;
+  if (pairing !== undefined && !offerExpired) nextAt = pairing;
   let changed = false;
   const cameras = runtime.cameras.map(camera => {
     const frame = camera.observedAt;
@@ -212,10 +222,12 @@ export function observeFreshness(runtime: Runtime, now: number): {runtime: Runti
     changed = true;
     return {...camera, cloudActive, frameStale};
   });
-  if (!disconnected && !changed) return {runtime, nextAt};
+  if (!disconnected && !changed && !offerExpired) return {runtime, nextAt};
+  const status = {...edge};
+  delete status.pairingExpiresAt;
   return {runtime: {
     ...runtime,
-    ...(disconnected ? {edge: {...edge, online: false, state: "expired"}} : {}),
+    ...(disconnected || offerExpired ? {edge: {...status, online: false, state: offerExpired ? "unpaired" : "expired"}} : {}),
     ...(changed ? {cameras} : {}),
   }, nextAt};
 }

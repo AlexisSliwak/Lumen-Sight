@@ -19,9 +19,10 @@ import {
   View,
 } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { occupancyCorrectionProblem, parseOccupancyCount } from "../../shared/occupancy";
+import { correctionDescription, occupancyCorrectionProblem, parseOccupancyCount } from "../../shared/occupancy";
+import type { OccupancyCorrection } from "../../shared/contracts";
 import { returnDescription } from "../../shared/light-overrides";
-import { LightControls, ResumeOverrides } from "./LightControls";
+import { LightControls, ResumeOverrides, RetireSelection } from "./LightControls";
 import { canConfigure, Controller, pinnedLight, propertyNeedsRefresh, samePropertyReview, type LightPin, type State } from "./controller";
 import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
@@ -86,6 +87,9 @@ function CoordinatorSettings({controller, disabled, reset, draft, setAddress}: {
 
 function edgeLabel(edge: Runtime["edge"]): string {
   if (edge.state === "expired") return "Controller contact expired";
+  if (edge.state === "unpaired") return "No controller paired";
+  if (edge.state === "pairing" && edge.pairingExpiresAt)
+    return "Pairing open until " + new Date(edge.pairingExpiresAt).toLocaleTimeString();
   if (!edge.online && edge.state !== "degraded")
     return edge.state === "offline" ? "Edge offline" : "Controller unconfirmed";
   if (edge.expiresAt == null) return "Lease unconfirmed";
@@ -141,7 +145,9 @@ export function Application({ controller }: { controller: Controller }) {
   const groups = useZoneGroups(!panel && (exploringZones || zone) ? state.runtime : null);
   const group = zone ? groups.get(zone) : undefined;
   const [preferences] = useState(() => new PhoneSettings(controller.api.credentials));
-  function openPanel(next: typeof panel) {
+  const [join, setJoin] = useState(false);
+  function openPanel(next: typeof panel, startWithJoin = false) {
+    setJoin(startWithJoin);
     setPassword("");
     setCode("");
     if (next === "update") preferences.dismiss();
@@ -238,10 +244,11 @@ export function Application({ controller }: { controller: Controller }) {
         {panel === "passes" ? (
           <SavedPasses controller={controller} busy={state.busy || state.signOutPending} close={() => openPanel("settings")}/>
         ) : panel ? (
-          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <ScrollView key={panel} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <Text style={styles.title} accessibilityRole="header">{panel === "update" ? "Software update" : "Settings"}</Text>
             {panel === "settings" && state.session === "ready" &&
-              <AccountPanel key={state.home?.id + "/" + state.home?.role} controller={controller} busy={state.busy}
+              <AccountPanel controller={controller} busy={state.busy} propertyAccess={state.home && state.home.id + "/" + state.home.role}
+                startWithJoin={join}
                 reviewSaved={() => openPanel("passes")}/>}
             {panel === "settings" && coordinator}
             {panel === "settings" && <Button title="Saved mapping passes" tone="quiet" disabled={state.busy}
@@ -251,6 +258,7 @@ export function Application({ controller }: { controller: Controller }) {
           </ScrollView>
         ) : state.session === "signedOut" ? (
           <ScrollView
+            key={state.session}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.content}
           >
@@ -273,6 +281,16 @@ export function Application({ controller }: { controller: Controller }) {
                 void controller.login(email, submitted);
               }}
             />
+            <Text style={styles.label} accessibilityRole="header">Invited to a household?</Text>
+            <Text style={styles.note}>
+              Verify the HTTPS address with the Owner and sign in with the invited email.
+              For a new account, open Studio on the same server, choose Account → Create owner account and verify your authenticator.
+              This creates a separate household.
+            </Text>
+            <Text style={styles.note}>
+              After sign-in, choose Accept invitation in Properties or Settings → Load account details.
+              A phone pairing code is only for local mapping.
+            </Text>
             {state.signOutPending && (
               <Button
                 title="Retry sign out"
@@ -284,7 +302,7 @@ export function Application({ controller }: { controller: Controller }) {
             )}
           </ScrollView>
         ) : state.session === "totp" ? (
-          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <ScrollView key={state.session} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <Text style={styles.title}>Two-factor verification</Text>
             <Text style={styles.note}>Use your authenticator or enter a one-time recovery code with its hyphens.</Text>
             <Field
@@ -312,6 +330,7 @@ export function Application({ controller }: { controller: Controller }) {
         ) : !state.home ? (
           <View style={styles.fill}>
             <PropertyList homes={state.homes} busy={state.busy} loaded={state.homesLoaded}
+              join={() => openPanel("settings", true)}
               select={home => void controller.select(home)}/>
             <Button
               title="Refresh properties"
@@ -475,7 +494,7 @@ export function Application({ controller }: { controller: Controller }) {
                       </View>
                     </View> : configure && state.runtime && <ResumeOverrides controller={controller} name={state.home.name}
                       runtime={state.runtime} disabled={disabled || stale}/>}
-                    empty={!zone ? "No managed lights in this snapshot." : group ? "No lights linked by ID in this snapshot." :
+                    empty={!zone ? "No lights selected. Choose Home Assistant lights in Studio." : group ? "No lights linked by ID in this snapshot." :
                       "This zone is no longer in the snapshot."}
                     renderItem={({ item }) => (
                       <View style={styles.card}>
@@ -505,12 +524,12 @@ export function Application({ controller }: { controller: Controller }) {
                         {configure && <>
                           <LightControls controller={controller} item={item} disabled={disabled}
                             key={JSON.stringify([item.id, item.entity, item.overrideId, state.runtime?.configRevision])}/>
+                          {item.managed === false && state.runtime && state.home?.role === "owner" &&
+                            <RetireSelection controller={controller} item={item} runtime={state.runtime}
+                              home={state.home.name} disabled={disabled || stale}/>}
                           <Button
-                            title={
-                              item.classification === "indoor"
-                                ? "Classify as outside"
-                                : "Classify as indoor"
-                            }
+                            title={item.classification === "indoor" ? "Classify as outside" : "Classify as indoor"}
+                            accessibilityLabel={`Classify as ${item.classification === "indoor" ? "outside" : "indoor"} for ${item.name} · ${item.entity ?? item.id}`}
                             disabled={disabled || item.managed === false}
                             tone="quiet"
                             onPress={() => {
@@ -529,7 +548,7 @@ export function Application({ controller }: { controller: Controller }) {
                                 Allow inferred outdoor occupancy
                               </Text>
                               <Switch
-                                accessibilityLabel={`Allow inferred outdoor occupancy for ${item.name}`}
+                                accessibilityLabel={`Allow inferred outdoor occupancy for ${item.name} · ${item.entity ?? item.id}`}
                                 disabled={
                                   disabled || item.managed === false ||
                                   (!item.inferred && state.home?.role !== "owner")
@@ -579,11 +598,8 @@ export function Application({ controller }: { controller: Controller }) {
                           Last health report {observation(item.healthAt ?? null)}
                         </Text>
                         {state.home?.role === "owner" && <Button
-                          title={
-                            item.cloudEnabled
-                              ? "Disable cloud inference"
-                              : "Enable cloud inference"
-                          }
+                          title={item.cloudEnabled ? "Disable cloud inference" : "Enable cloud inference"}
+                          accessibilityLabel={`${item.cloudEnabled ? "Disable" : "Enable"} cloud inference for ${item.name} · ${item.id}`}
                           disabled={disabled}
                           onPress={() => {
                             void controller.confirm(
@@ -641,11 +657,16 @@ function PeopleList({runtime, focus, controller, readOnly, disabled, pins, edits
     const section = runtime.sections.find(item => item.id === editing);
     if (!section || occupancyCorrectionProblem(section.coverage, section.inferred)) setEditing(undefined);
   }, [editing, runtime.sections]);
+  const latest = new Map<string, OccupancyCorrection>();
+  for (const result of runtime.corrections ?? []) {
+    if (result.worldRevision === runtime.worldRevision) latest.set(result.sectionId, result);
+  }
   return <DeviceList entries={runtime.sections} focus={focus} flag={sectionFlag} search="Search sections"
     edits={edits} editsOnly={editsOnly} editing={editing}
     empty="No occupancy sections in this snapshot."
     renderItem={({item}) => <Occupancy
       section={item} readOnly={readOnly} disabled={disabled}
+      correction={latest.get(item.id)}
       pins={pins} queued={edits.get(item.id)?.queuedFrom !== undefined}
       value={edits.get(item.id)?.text ?? String(item.count)}
       onEditing={active => setEditing(current => active ? item.id : current === item.id ? undefined : current)}
@@ -670,6 +691,7 @@ function PeopleList({runtime, focus, controller, readOnly, disabled, pins, edits
 
 function Occupancy({
   section,
+  correction,
   pins,
   queued,
   value,
@@ -680,6 +702,7 @@ function Occupancy({
   save,
 }: {
   section: Runtime["sections"][number];
+  correction?: OccupancyCorrection;
   pins: Pins;
   queued: boolean;
   value: string;
@@ -716,7 +739,10 @@ function Occupancy({
         Inferred occupancy {inferred == null ? "unknown" : inferred ? "enabled" : "disabled"}
       </Text>
       {!readOnly && problem && <Text style={styles.note}>{problem}</Text>}
-      {value !== String(count) && <Text style={styles.note}>{queued
+      {correction && <Text style={correction.status === "rejected" ? styles.highlight : styles.note}>
+        Latest request · {correctionDescription(correction)}
+      </Text>}
+      {value !== String(count) && (!correction || !queued) && <Text style={styles.note}>{queued
         ? "Correction queued. Check the next reported count before trying again."
         : "This edit stays on this phone while the property is open."}</Text>}
       {!readOnly && problem && value !== String(count) &&

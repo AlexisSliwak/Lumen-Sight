@@ -1083,6 +1083,7 @@ struct CommandLine {
     bool graphicsInfo{};
     bool smokeTest{};
     bool workspaceSmokeTest{};
+    bool startupSmokeTest{};
     bool runtimeSmokeTest{};
     bool sightSmokeTest{};
     bool managedSaveSmokeTest{};
@@ -1128,8 +1129,9 @@ CommandLine parseCommandLine(int argc, char** argv) {
             result.graphicsInfo = true;
         } else if (argument == "--smoke-test") {
             result.smokeTest = true;
-        } else if (argument == "--workspace-smoke-test") {
+        } else if (argument == "--workspace-smoke-test" || argument == "--startup-smoke-test") {
             result.workspaceSmokeTest = true;
+            result.startupSmokeTest = argument == "--startup-smoke-test";
         } else if (argument == "--runtime-smoke-test" || argument == "--sight-smoke-test") {
             result.runtimeSmokeTest = true;
             result.sightSmokeTest = argument == "--sight-smoke-test";
@@ -1412,7 +1414,8 @@ lumen::EditorCameraHealth decodeCameraHealth(std::string_view value) {
     if (value == "auth_error") {
         return lumen::EditorCameraHealth::AuthenticationError;
     }
-    return lumen::EditorCameraHealth::Offline;
+    return value == "offline" ? lumen::EditorCameraHealth::Offline
+                              : lumen::EditorCameraHealth::Unknown;
 }
 
 lumen::LightState decodeZoneTransition(std::string_view value) {
@@ -1539,8 +1542,7 @@ decodeRuntimeSnapshot(
         if (camera.id.empty()) continue;
         camera.displayName =
             jsonString(value, {"name", "display_name", "displayName"});
-        camera.health = decodeCameraHealth(
-            jsonString(value, {"state"}, "offline"));
+        camera.health = decodeCameraHealth(jsonString(value, {"state"}));
         camera.calibrated =
             jsonBool(value, {"calibrated"});
         if (const JsonValue* error = jsonField(
@@ -1626,6 +1628,7 @@ decodeRuntimeSnapshot(
         if (light.id.empty()) continue;
         light.displayName =
             jsonString(value, {"display_name", "displayName", "name"});
+        light.entityId = jsonString(value, {"entity_id", "entityId"});
         light.desiredOn =
             jsonBool(value, {"desired_on", "desiredOn"});
         light.reported = decodeReportedLight(jsonString(
@@ -3720,6 +3723,8 @@ struct OutlinerCache {
     std::size_t cameras{};
     std::size_t people{};
     bool hasHiddenPerson{};
+    std::optional<bool> hasScanCells;
+    bool hasSightBlocker{};
     std::vector<std::string> editablePeople;
     std::size_t paths{};
     bool looping{};
@@ -3732,6 +3737,16 @@ struct OutlinerCache {
     bool hasHidden{};
     std::string query;
     std::vector<ExplorerMatch> matches;
+
+    [[nodiscard]] bool needsScanReview() {
+        if (!world || hasSightBlocker) return false;
+        if (!hasScanCells) {
+            hasScanCells = std::any_of(world->voxels.begin(), world->voxels.end(), [](const auto& cell) {
+                return cell.second.provenance == lumen::Provenance::Reconstructed;
+            });
+        }
+        return *hasScanCells;
+    }
 };
 
 class EditorShell {
@@ -3854,7 +3869,7 @@ public:
         }
         if (commandLine_.workspaceSmokeTest) {
             workspace_ = std::make_unique<lumen::DesktopWorkspace>();
-            workspace_->checkInstallation();
+            workspace_->checkInstallation(commandLine_.startupSmokeTest);
             const auto deadline = SDL_GetTicks() + 15000;
             bool presented = false;
             do {
@@ -4953,6 +4968,15 @@ private:
 #endif
 
     void drawEditor() {
+        if (workspace_ && commandLine_.interactive()) {
+            bool ready = showWorkspace_ && !application_.dirty() && !publishing_ && !reviewing_.valid();
+            {
+                std::lock_guard lock(dialog_.mutex);
+                ready = ready && dialog_.operation == DialogOperation::None;
+            }
+            // Keep the normal save/discard guard even after the updater acknowledges the request.
+            if (workspace_->requestUpdateClose(ready)) requestClose_ = true;
+        }
         if (showWorkspace_) {
             if (!workspace_) workspace_ = std::make_unique<lumen::DesktopWorkspace>();
             viewportVisible_ = viewportFocused_ = viewportHovered_ = false;
@@ -5046,7 +5070,8 @@ private:
                     application_.managed()
                         ? "Publish Home" : "Save",
                     kSaveShortcut, false,
-                    !application_.managed() || (canAuthor && !publishing_))) {
+                    !application_.managed()
+                        || (canAuthor && application_.dirty() && !publishing_ && !reviewing_.valid()))) {
                 requestSave(false);
             }
             if (ImGui::MenuItem(application_.managed() ? "Export Local Draft..." : "Save As...",
@@ -5149,10 +5174,7 @@ private:
             ImGui::EndMenu();
         }
         const auto project = application_.layoutName();
-        const std::string state = application_.readOnly()
-            ? "Read only" : application_.dirty()
-            ? "Unsaved changes" : "Rev " + std::to_string(
-                application_.snapshot().revision);
+        const std::string state = application_.layoutStatus();
         const float right = ImGui::GetWindowWidth() - 16.0F * dpiScale_;
         const float stateX = right - ImGui::CalcTextSize(state.c_str()).x;
         const float projectX = stateX - size * 1.5F
@@ -7490,6 +7512,10 @@ private:
         if (outlinerCache_.world == current.world) {
             return;
         }
+        if (!outlinerCache_.world || !current.world->voxels.sharesStorageWith(outlinerCache_.world->voxels)) {
+            outlinerCache_.hasScanCells.reset();
+        }
+        outlinerCache_.hasSightBlocker = false;
         outlinerCache_.cameras = 0;
         outlinerCache_.people = 0;
         outlinerCache_.hasHiddenPerson = false;
@@ -7504,6 +7530,7 @@ private:
             current.world->entities.size()
             + current.world->surfaces.size());
         for (const auto& [id, entity] : current.world->entities) {
+            if (entity.active && lumen::sightMaterial(entity.kind)) outlinerCache_.hasSightBlocker = true;
             if (entity.active && entity.kind == lumen::EntityKind::Camera) {
                 ++outlinerCache_.cameras;
             }
@@ -7524,7 +7551,7 @@ private:
             outlinerCache_.objectIds.push_back(id);
         }
         for (const auto& [id, surface] : current.world->surfaces) {
-            static_cast<void>(surface);
+            if (surface.active && !surface.vertices.empty()) outlinerCache_.hasSightBlocker = true;
             outlinerCache_.objectIds.push_back(id);
         }
         auto& ids = outlinerCache_.objectIds;
@@ -8286,6 +8313,50 @@ private:
         return open;
     }
 
+    void drawPropertyLightChoices(const lumen::LightFixture& fixture) {
+        if (!application_.managed()) return;
+        const auto choices = application_.propertyLightsFor(fixture.id);
+        if (!choices) {
+            ImGui::TextWrapped("Reconnect to the current property and local writer to verify this binding.");
+            return;
+        }
+        if (const auto runtime = application_.liveRuntime();
+            std::any_of(runtime->lights.begin(), runtime->lights.end(),
+                [&](const auto& light) { return light.id == fixture.id; })) {
+            ImGui::TextWrapped("The fixture ID also links this record to a selected light. "
+                "To retire or replace it, delete this record and review its zone mappings.");
+        }
+        if (!fixture.entityBindingId.empty() && std::none_of(choices->begin(), choices->end(),
+                [&](const auto& light) { return light.entityId == fixture.entityBindingId; })) {
+            ImGui::TextWrapped("This binding does not uniquely match a selected light. "
+                "Check the HA entity and other fixture records.");
+        }
+        if (choices->empty()) {
+            ImGui::TextWrapped("No available property lights. Select a light in Lights or check existing bindings.");
+            return;
+        }
+        if (!ImGui::TreeNode("Selected property light")) return;
+        ImGui::TextWrapped("Binding changes only this model. Review its zones before enabling Managed.");
+        for (const auto& light : *choices) {
+            ImGui::PushID(light.id.c_str());
+            ImGui::PushID(light.entityId.c_str());
+            ImGui::Separator();
+            ImGui::TextWrapped("%s  |  %s", light.displayName.c_str(), light.entityId.c_str());
+            ImGui::TextWrapped("Fixture ID %s", light.id.c_str());
+            if (fixture.entityBindingId == light.entityId) {
+                ImGui::TextDisabled("Bound to this record");
+            } else if (ImGui::Button("Bind this light")) {
+                applyManagedSchemaEdit([&] {
+                    application_.bindPropertyLight(fixture.id, light);
+                    notification_ = "Light bound in this model. Review its zones and Managed setting.";
+                });
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
+
     void drawManagedHomeSchema() {
         const lumen::WorldSnapshot snapshot =
             application_.snapshot();
@@ -8739,13 +8810,12 @@ private:
         }
 
         ImGui::SeparatorText("Explicit Lights");
-        ImGui::TextDisabled(
-            "Fixtures are created only from a Home Assistant picker "
-            "binding. Cameras never create lights or zones.");
+        ImGui::TextWrapped(
+            "Select devices in Lights first. Bind each record to its HA entity, such as light.hall. "
+            "Changing the binding clears Managed.");
         if (ImGui::Button("+ Light Fixture Record")) {
             lumen::LightFixture fixture;
-            fixture.id = nextManagedId(
-                "fixture", snapshot.world->lightFixtures);
+            fixture.id = application_.nextLightFixtureId();
             fixture.displayName = "Unassigned Light";
             applyManagedSchemaEdit([&] {
                 application_.session()
@@ -8768,9 +8838,11 @@ private:
                         fixture.displayName)) {
                     commit();
                 }
+                drawPropertyLightChoices(fixture);
                 if (inputManagedText(
                         "HA entity binding ID",
                         fixture.entityBindingId)) {
+                    fixture.managed = false;
                     commit();
                 }
                 int location =
@@ -9043,6 +9115,15 @@ private:
         lumen::EditorSession& editor = application_.session();
         const lumen::EditorStatus& status = editor.status();
         const bool readOnly = application_.readOnly();
+        if (application_.managed()) {
+            refreshOutlinerCache(application_.snapshot());
+            if (outlinerCache_.needsScanReview()) {
+                ImGui::TextWrapped("The scan grid is a reference. Its cells do not block live sight. "
+                    "Add missing walls with Add > Shape > Wall, then choose File > Publish Home. "
+                    "In Shadow, check a blocked and a clear path in Live Home > Show local sight lines.");
+                ImGui::Separator();
+            }
+        }
         if (status.selection) {
             ImGui::TextWrapped("%s", status.selection->c_str());
             if (ImGui::Button("Focus (F)")) focusSelection();
@@ -9193,6 +9274,9 @@ private:
                     static_cast<int>(labels.size()))) {
                 editor.setComponentPreset(
                     static_cast<lumen::ComponentPreset>(selected));
+            }
+            if (status.componentPreset == lumen::ComponentPreset::Window) {
+                ImGui::TextWrapped("Windows let sight through. Leave an opening in the wall for each window.");
             }
             ImGui::TextDisabled(
                 "Drag in the viewport to size the footprint.");
@@ -9993,10 +10077,13 @@ private:
             static_cast<unsigned long long>(runtime->eventSequence),
             static_cast<unsigned long long>(runtime->worldRevision),
             static_cast<unsigned long long>(runtime->configRevision));
-        ImGui::Text(
-            "Edge %s  |  Cloud %s",
-            runtime->edgeReachable ? "online" : "offline",
-            runtime->cloudReachable ? "online" : "offline");
+        const bool current = application_.runtimeCurrent();
+        const char* reading = current ? "" : "Last known  |  ";
+        ImGui::TextWrapped("Edge %s  |  Cloud %s",
+            current ? "online" : "unconfirmed", runtime->cloudReachable ? "online" : "offline");
+        if (!current) {
+            ImGui::TextWrapped("Showing last known readings until a fresh controller report arrives.");
+        }
         if (ImGui::Checkbox("Show local sight lines", &showSight_) && !showSight_) {
             application_.setLocalSight(std::nullopt);
         }
@@ -10015,7 +10102,8 @@ private:
             }
             ImGui::TextDisabled("Foreground only. Anonymous rays expire after 5 seconds.");
         }
-        ImGui::TextWrapped("Controller %s  |  %s %s  |  %s",
+        ImGui::PushTextWrapPos(0.0F);
+        ImGui::TextWrapped("%sController %s  |  %s %s  |  %s", reading,
             runtime->appliedLifecycle.empty() ? "unconfirmed" : runtime->appliedLifecycle.c_str(),
             runtime->source == lumen::EditorRuntimeSource::LocalEdge ? "Local" : "Requested",
             runtime->lifecycle.c_str(),
@@ -10031,6 +10119,8 @@ private:
             }
             const auto health = [](lumen::EditorCameraHealth value) {
                 switch (value) {
+                case lumen::EditorCameraHealth::Unknown:
+                    return "unknown";
                 case lumen::EditorCameraHealth::Discovering:
                     return "discovering";
                 case lumen::EditorCameraHealth::Connecting:
@@ -10044,33 +10134,32 @@ private:
                 case lumen::EditorCameraHealth::AuthenticationError:
                     return "auth error";
                 }
-                return "offline";
+                return "unknown";
             };
             for (const auto& camera : runtime->cameras) {
-                ImGui::BulletText(
-                    "%s  |  %s  |  %s",
+                ImGui::TextWrapped(
+                    "%s%s  |  %s  |  %s", reading,
                     camera.displayName.empty()
                         ? camera.id.c_str()
                         : camera.displayName.c_str(),
                     health(camera.health),
                     camera.calibrated
                         ? "calibrated" : "uncalibrated");
-                if (camera.reprojectionErrorPixels) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled(
-                        "%.2f px", *camera.reprojectionErrorPixels);
-                }
                 ImGui::Indent();
-                ImGui::TextWrapped("Cloud permission %s  |  Cloud processing %s",
+                if (!camera.displayName.empty()) ImGui::TextDisabled("Camera ID %s", camera.id.c_str());
+                if (camera.reprojectionErrorPixels) {
+                    ImGui::TextDisabled("%sReprojection error %.2f px", reading, *camera.reprojectionErrorPixels);
+                }
+                ImGui::TextWrapped("%sCloud permission %s  |  Cloud processing %s", reading,
                     !camera.cloudInferenceEnabled ? "unknown"
                         : *camera.cloudInferenceEnabled ? "on" : "off",
                     !camera.cloudInferenceActive ? "unknown"
                         : *camera.cloudInferenceActive ? "active" : "inactive");
-                ImGui::TextWrapped("Last frame %s  |  Eye fit %s",
+                ImGui::TextWrapped("%sLast frame %s  |  Eye fit %s", reading,
                     camera.lastFrameAt.empty() ? "unknown" : camera.lastFrameAt.c_str(),
                     !camera.eyeCalibrated ? "unknown" : *camera.eyeCalibrated ? "yes" : "no");
                 if (!camera.calibrationStatus.empty()) {
-                    ImGui::TextWrapped("Calibration %s  %s",
+                    ImGui::TextWrapped("%sCalibration %s  %s", reading,
                         camera.calibrationStatus.c_str(), camera.calibrationError.c_str());
                 }
                 ImGui::Unindent();
@@ -10088,21 +10177,21 @@ private:
                 auto coverage = section.coverage;
                 const auto found = world->sections.find(section.id);
                 if (!coverage && found != world->sections.end()) coverage = found->second.coverage;
-                ImGui::BulletText("%s  |  %s  |  %zu people",
+                ImGui::TextWrapped("%s%s  |  %s  |  %zu people", reading,
                     section.displayName.empty() ? section.id.c_str() : section.displayName.c_str(),
                     coverage ? lumen::toString(*coverage).c_str() : "unknown coverage",
                     section.occupancyCount);
                 ImGui::Indent();
                 if (section.uncertainCount) {
-                    ImGui::TextDisabled("%zu uncertain", *section.uncertainCount);
+                    ImGui::TextDisabled("%s%zu uncertain", reading, *section.uncertainCount);
                 }
                 if (section.coverageUncertain.value_or(false)) {
-                    ImGui::TextColored(ImVec4(1.0F, 0.68F, 0.37F, 1.0F), "Coverage uncertain");
+                    ImGui::TextColored(ImVec4(1.0F, 0.68F, 0.37F, 1.0F), "%sCoverage uncertain", reading);
                 } else if (section.uncertain.value_or(false) && section.uncertainCount.value_or(0) == 0) {
-                    ImGui::TextColored(ImVec4(1.0F, 0.68F, 0.37F, 1.0F), "Occupancy uncertain");
+                    ImGui::TextColored(ImVec4(1.0F, 0.68F, 0.37F, 1.0F), "%sOccupancy uncertain", reading);
                 }
                 if (section.inferredOccupancyEnabled) {
-                    ImGui::TextDisabled("Portal inference %s",
+                    ImGui::TextDisabled("%sPortal inference %s", reading,
                         *section.inferredOccupancyEnabled ? "enabled" : "disabled");
                 }
                 ImGui::Unindent();
@@ -10121,8 +10210,8 @@ private:
                     if (index != 0) reasons << ", ";
                     reasons << lumen::toString(zone.reasons[index]);
                 }
-                ImGui::BulletText(
-                    "%s  |  %s  |  %s",
+                ImGui::TextWrapped(
+                    "%s%s  |  %s  |  %s", reading,
                     zone.id.c_str(),
                     lumen::toString(zone.transition).c_str(),
                     reasons.str().empty()
@@ -10138,22 +10227,24 @@ private:
             }
             for (const auto& light : runtime->lights) {
                 ImGui::PushID(light.id.c_str());
-                ImGui::BulletText(
-                    "%s", light.displayName.empty()
+                ImGui::TextWrapped(
+                    "%s%s", reading, light.displayName.empty()
                         ? light.id.c_str() : light.displayName.c_str());
                 ImGui::Indent();
-                ImGui::Text(
-                    "desired %s  |  reported %s",
+                ImGui::TextWrapped("Fixture ID %s  |  HA entity %s", light.id.c_str(),
+                    light.entityId.empty() ? "unknown" : light.entityId.c_str());
+                ImGui::TextWrapped(
+                    "%sdesired %s  |  reported %s", reading,
                     light.desiredOn ? "on" : "off",
                     lumen::toString(light.reported).c_str());
-                ImGui::Text(
-                    "mode %s  |  %s",
+                ImGui::TextWrapped(
+                    "%smode %s  |  %s", reading,
                     lumen::toString(light.overrideMode).c_str(),
                     light.connected ? "connected" : "disconnected");
                 if (light.lastReason
                     != lumen::ActivationReason::None) {
                     ImGui::TextDisabled(
-                        "reason %s",
+                        "%sreason %s", reading,
                         lumen::toString(light.lastReason).c_str());
                 }
                 if (!light.observedAt.empty()) {
@@ -10165,6 +10256,7 @@ private:
             }
         }
 
+        ImGui::PopTextWrapPos();
         ImGui::End();
     }
 
@@ -10641,6 +10733,12 @@ private:
 
     [[nodiscard]] bool beginPublication(bool closeWhenSaved = false) {
         if (publishing_ || reviewing_.valid()) return false;
+        if (application_.managed() && !application_.dirty()) {
+            notification_ = application_.readOnly()
+                ? "No changes to publish in this draft. Check Live Home for the current property status."
+                : "No changes to publish. This layout is already saved.";
+            return false;
+        }
         const auto& target = application_.managedTarget();
         if (!target || !managedWorld_) {
             showError("Could not publish home", "The managed world session is not initialized.");
@@ -11078,8 +11176,26 @@ private:
     }
 
     [[nodiscard]] bool runManagedSaveSmokeTest() {
-        if (!managedWorld_) return false;
+        if (!managedWorld_ || !application_.managedTarget()
+            || application_.managedTarget()->homeId != "native-edge-world-home"
+            || application_.snapshot().world->id != "verified-layout-from-local-writer") {
+            std::fputs("Managed save smoke requires the isolated writer fixture.\n", stderr);
+            return false;
+        }
         const auto base = managedWorld_->worldRevision;
+        const auto cleanSave = [&] {
+            notification_.clear();
+            requestSave(false);
+            return !publishing_ && !application_.dirty()
+                && notification_.starts_with("No changes to publish");
+        };
+        if (!cleanSave()) return false;
+        static_cast<void>(application_.store().apply({
+            "fixture edit", "test", 0, {lumen::SetLabelEdit{"writer-check", "reviewed"}},
+        }));
+        application_.undo();
+        if (!cleanSave()) return false;
+        application_.redo();
         // Exercise Save and Close, including duplicate shortcut suppression.
         if (!beginPublication(true) || beginPublication()) return false;
         const auto deadline = SDL_GetTicks() + 15'000;
@@ -11098,6 +11214,7 @@ private:
             }
             return false;
         }
+        if (!cleanSave()) return false;
         std::printf(
             "Managed world save smoke test passed "
             "(home=%s revision=%llu frames=%u)\n",
@@ -11378,7 +11495,7 @@ private:
                 "coverage":"partial","coverage_uncertain":false,"inferred_occupancy_enabled":true},
                 {"section_id":"room","count":0,"coverage_uncertain":true,"confidence":"uncertain"},
                 {"section_id":"entry","count":3,"confidence":"uncertain"}],
-            "lights":[{"id":"wall","observed_at":1710000000123}]
+            "lights":[{"id":"wall","entity_id":"light.hall","observed_at":1710000000123}]
         })", "home");
         if (!local->tracks.empty() || local->appliedLifecycle != "shadow" || local->appliedConfigRevision != 4
             || local->cameras.size() != 1 || local->cameras.front().cloudInferenceEnabled != true
@@ -11387,7 +11504,8 @@ private:
             || local->cameras.front().healthObservedAtUnixMs != 1'710'000'001'002
             || local->cameras.front().reprojectionErrorPixels != 0.2
             || local->cameras.front().lastFrameAt != "2024-03-09T16:00:00.123Z"
-            || local->lights.size() != 1 || local->lights.front().observedAt != local->cameras.front().lastFrameAt
+            || local->lights.size() != 1 || local->lights.front().entityId != "light.hall"
+            || local->lights.front().observedAt != local->cameras.front().lastFrameAt
             || local->sections.size() != 3 || local->sections.front().uncertainCount != 1
             || local->sections.front().coverage != lumen::SectionCoverage::Partial
             || local->sections[1].coverageUncertain != true || local->sections[1].uncertainCount
@@ -11397,11 +11515,13 @@ private:
         }
         const auto hosted = decodeRuntimeSnapshot(R"({
             "home_id":"home","edge":{"state":"online","lease_expires_at":"2024-03-09T16:01:00Z"},
+            "lights":[{"id":"desk","entityId":"light.desk","homeId":"home"}],
             "cameras":[{"id":"iris","cloud_inference_enabled":true,"cloud_inference_active":false,
                 "last_health_at":"2024-03-09T16:00:01.002Z","last_frame_at":"2024-03-09T16:00:00.123Z"},
                 {"id":"offline","last_health_at":"2024-02-31T16:00:00Z"}]
         })", "home");
         if (hosted->leaseExpiresAtUnixMs != 1'710'000'060'000 || hosted->cameras.size() != 2
+            || hosted->lights.size() != 1 || hosted->lights.front().entityId != "light.desk"
             || hosted->cameras.front().healthObservedAtUnixMs != local->cameras.front().healthObservedAtUnixMs
             || hosted->cameras.front().lastFrameAt != local->cameras.front().lastFrameAt
             || hosted->cameras.front().cloudInferenceActive != local->cameras.front().cloudInferenceActive
@@ -11447,6 +11567,36 @@ private:
             std::fputs("Managed world accepted an ambiguous or absent revision\n", stderr);
             return false;
         }
+        auto scan = std::make_shared<lumen::SpatialWorld>();
+        const auto needsWalls = [&] {
+            refreshOutlinerCache({0, scan});
+            return outlinerCache_.needsScanReview();
+        };
+        if (needsWalls()) return false;
+        scan = std::make_shared<lumen::SpatialWorld>(*scan);
+        lumen::VoxelCell cell;
+        cell.occupancy = 1.0F;
+        scan->voxels.emplace(lumen::addressFor({1, 1, 1}).key, cell);
+        if (!needsWalls()) {
+            std::fputs("A scanned grid needs a cue for reviewed obstructions.\n", stderr);
+            return false;
+        }
+        scan = std::make_shared<lumen::SpatialWorld>(*scan);
+        scan->entities["window"].kind = lumen::EntityKind::Window;
+        scan->entities["inactive-wall"].active = false;
+        if (!needsWalls()) return false;
+        scan = std::make_shared<lumen::SpatialWorld>(*scan);
+        auto& wall = scan->surfaces["wall"];
+        wall.vertices = {{1, 0, 0}, {1, 0, 1}, {1, 2, 1}};
+        wall.normal = {1, 0, 0};
+        if (needsWalls()) return false;
+        scan = std::make_shared<lumen::SpatialWorld>(*scan);
+        scan->surfaces.clear();
+        if (!needsWalls()) return false;
+        scan = std::make_shared<lumen::SpatialWorld>(*scan);
+        scan->entities["wall"].editorType = "wall";
+        if (needsWalls()) return false;
+
         // Revisions repeat across undo branches and project loads. Exercise
         // the real shell cache with two different snapshots at revision zero.
         auto first = std::make_shared<lumen::SpatialWorld>();
@@ -11593,6 +11743,16 @@ private:
             if (application_.dirty() || std::filesystem::exists(saved)) return false;
             const auto destination = recoveryRoot_ / "shortcuts.lumenworld";
             if (!application_.saveProjectAs(destination)) return false;
+            application_.attachManagedHome({"home", "https://example.test"}, 0);
+            if (application_.ingestRuntimeSnapshot(local) != lumen::EditorRuntimeIngestResult::Applied) return false;
+            application_.setLocalWriterReachable(true);
+            notification_.clear();
+            handleShortcut(SDLK_S, primary);
+            if (publishing_ || application_.dirty() || !notification_.starts_with("No changes to publish")) {
+                std::fputs("Clean property shortcut did not acknowledge a no-op save.\n", stderr);
+                return false;
+            }
+            application_.detachManagedHome();
             static_cast<void>(application_.store().apply({
                 "save-as", "test", 0, {lumen::SetLabelEdit{"shortcut", "saved"}},
             }));

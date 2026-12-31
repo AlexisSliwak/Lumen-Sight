@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {lstat, mkdir, readdir, rename, rmdir, unlink, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, open, readdir, rename, rmdir, unlink, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 /** Atomically publish an owned directory. A later process can reclaim it
@@ -40,10 +40,10 @@ export async function acquireDirectory(lock: string, waitMs: number, busyMessage
     // Only the contender that removes its unique marker may remove the
     // directory. Never recursively remove a lock another writer may own.
     try {
-      await removeLockEntry(() => unlink(join(directory, marker)));
-      await removeLockEntry(() => rmdir(directory));
+      await retrySharingViolation(() => unlink(join(directory, marker)));
+      await retrySharingViolation(() => rmdir(directory));
     } catch (error) {
-      if (directory === staging && errnoCode(error) === 'ENOENT') await removeLockEntry(() => rmdir(staging));
+      if (directory === staging && errnoCode(error) === 'ENOENT') await retrySharingViolation(() => rmdir(staging));
       else if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errnoCode(error) ?? '')) throw error;
     }
   }
@@ -53,17 +53,29 @@ function lockSharingViolation(code: string | undefined): boolean {
   return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
 }
 
-// Windows can keep an empty directory busy while another process inspects
-// it. Retry only the unique marker or a non-recursive rmdir. The protected
-// operation may already have committed and must never run a second time.
-async function removeLockEntry(remove: () => Promise<void>): Promise<void> {
+/** The caller holds the lock across staging, replacement and cleanup. */
+export async function writeLockedFile(path: string, contents: string) {
+  const temporary = path + '.' + randomUUID() + '.tmp';
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    await file.writeFile(contents).finally(() => file.close());
+    await retrySharingViolation(() => rename(temporary, path));
+  } catch (error) {
+    await retrySharingViolation(() => unlink(temporary)).catch(() => {});
+    throw error;
+  }
+}
+
+// Windows readers can briefly block a rename or removal. Retry only the
+// single file operation while the caller still owns its marker.
+export async function retrySharingViolation(operation: () => Promise<void>, retries = 3, waitMs = 25): Promise<void> {
   for (let attempt = 0; ; ++attempt) {
     try {
-      await remove();
+      await operation();
       return;
     } catch (error) {
-      if (!lockSharingViolation(errnoCode(error)) || attempt >= 3) throw error;
-      await new Promise(resolve => setTimeout(resolve, 25));
+      if (!lockSharingViolation(errnoCode(error)) || attempt >= retries) throw error;
+      await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
 }

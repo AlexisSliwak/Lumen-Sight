@@ -1094,6 +1094,14 @@ void testVoxelRecordOrderAndSpelling() {
         return result;
     };
     accepts(canonical, "canonical records must round-trip");
+    constexpr std::size_t chunk = 256U * 1024U;
+    for (const auto split : {std::size_t{0}, std::size_t{1}, lines.front().size() - 1U,
+                              lines.front().size()}) {
+        accepts(std::string(chunk - split, ' ') + canonical,
+                "records split at a buffer boundary must round-trip");
+    }
+    accepts(std::string(5U * chunk, ' ') + canonical,
+            "a noncanonical line larger than the streaming buffer must still load");
     accepts(canonical.substr(0, canonical.size() - 1), "the last line break is optional");
     auto shuffled = lines;
     std::reverse(shuffled.begin(), shuffled.end());
@@ -1101,6 +1109,8 @@ void testVoxelRecordOrderAndSpelling() {
     shuffled = lines;
     std::swap(shuffled[400], shuffled[700]);
     accepts(join(shuffled), "records out of order after a sorted prefix must load");
+    accepts(std::string(chunk - 32U, ' ') + join(shuffled),
+            "legacy order after a split record must not drop the ordered prefix");
     // Any spelling that a stream reads is valid, wherever it starts.
     for (const std::size_t position : {std::size_t{0}, std::size_t{450}, lines.size() - 1}) {
         auto spelled = lines;
@@ -4592,14 +4602,16 @@ void test3dGreedyVoxelObstaclesAndDdaRayParity() {
         std::ofstream out(dir / "chunks" / "voxels.lvx", std::ios::binary | std::ios::trunc);
         out << "not-a-valid-voxel-record\n";
     }
-    bool gotChecksumError = false;
-    try {
-        static_cast<void>(lumen::WorldProjectStore::loadWithoutVoxels(dir));
-    } catch (const std::exception& error) {
-        gotChecksumError = std::string(error.what()).find("Checksum mismatch") != std::string::npos;
+    for (const bool keepVoxels : {true, false}) {
+        bool gotChecksumError = false;
+        try {
+            static_cast<void>(keepVoxels ? lumen::WorldProjectStore::load(dir)
+                                         : lumen::WorldProjectStore::loadWithoutVoxels(dir));
+        } catch (const std::exception& error) {
+            gotChecksumError = std::string(error.what()).find("Checksum mismatch") != std::string::npos;
+        }
+        require(gotChecksumError, "both voxel readers must report checksum errors before parse errors");
     }
-    require(gotChecksumError,
-            "streaming loadWithoutVoxels must report checksum mismatch before record parse errors");
     std::filesystem::remove_all(dir, ec);
 }
 

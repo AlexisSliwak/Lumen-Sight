@@ -24,6 +24,12 @@ test('idle PostgreSQL and Redis connection errors are handled without process ex
       assert.doesNotThrow(() => connection.emit('error', new Error('connection lost')));
     }
     assert.equal(errors.length, 4);
+    const reasons: (string | undefined)[] = [];
+    const stop = events.onAccessChange(reason => reasons.push(reason));
+    subscriber.emit('ready');
+    stop();
+    subscriber.emit('ready');
+    assert.deepEqual(reasons, ['reconnected']);
     assert.equal(await events.ready(), false);
     assert.equal(await limiter.ready(), false);
   } finally {

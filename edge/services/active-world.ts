@@ -1,6 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {cp, mkdir, rename, rm} from 'node:fs/promises';
 import {resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import type {ActiveWorldConfiguration} from './world-configuration.js';
 
 export function worldHomeKey(homeId: string): string {
@@ -41,6 +42,20 @@ export async function prepareActiveWorld(
   return await prepareWorldReplacement(target, sourcePath);
 }
 
+async function renameWorld(source: string, target: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(source, target);
+      return;
+    } catch (error) {
+      // Windows readers can briefly lock a newly copied world. Keep the swap atomic.
+      if (process.platform !== 'win32' || attempt >= 5 || !(error instanceof Error) ||
+          !('code' in error) || !['EPERM', 'EACCES', 'EBUSY'].includes(String(error.code))) throw error;
+      await delay(10 * 2 ** attempt);
+    }
+  }
+}
+
 /** Prepare replacement at an existing adapter-owned world path. */
 export async function prepareWorldReplacement(
   targetPath: string,
@@ -66,17 +81,17 @@ export async function prepareWorldReplacement(
       preserveTimestamps: false,
     });
     try {
-      await rename(target, backup);
+      await renameWorld(target, backup);
       replaced = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     try {
-      await rename(staging, target);
+      await renameWorld(staging, target);
     } catch (error) {
       if (replaced) {
         try {
-          await rename(backup, target);
+          await renameWorld(backup, target);
         } catch {
           preserveBackup = true;
           throw new Error(
@@ -100,7 +115,7 @@ export async function prepareWorldReplacement(
       rollback: async () => {
         if (settled) return;
         await rm(target, {recursive: true, force: true});
-        if (replaced) await rename(backup, target);
+        if (replaced) await renameWorld(backup, target);
         settled = true;
       },
     };

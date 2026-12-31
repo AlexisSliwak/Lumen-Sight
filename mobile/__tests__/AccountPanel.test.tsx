@@ -5,7 +5,7 @@ jest.mock('react-native-safe-area-context', () => ({
 import React from 'react';
 import {Alert, Dimensions, Text} from 'react-native';
 import {act, create, type ReactTestRenderer} from 'react-test-renderer';
-import {sessionReview, type AccountOverview, type AccountSession} from '../../shared/account';
+import {sessionReview, type AccountOverview, type AccountSession, type HouseholdAccess} from '../../shared/account';
 import {Application} from '../src/App';
 import {Controller} from '../src/controller';
 import {ApiError} from '../src/api';
@@ -65,6 +65,220 @@ async function fixture(sessions: AccountSession[]) {
 }
 
 afterEach(() => { jest.restoreAllMocks(); });
+
+const household = {id:'house-south', name:'Family', role:'owner', outcome:'transfer',
+  properties:[{id:'p',name:'Nursery',paired:false}]} as const;
+const email = 'guest@example.test';
+
+async function householdFixture() {
+  const f = await fixture([current]);
+  await f.press('Back to account');
+  const account: AccountOverview = {...overview([current]), households:[
+    household, {...household,id:'house-north',role:'manager',outcome:'leave'},
+  ]};
+  f.read.mockResolvedValue(account);
+  await f.press('Refresh account');
+  const enterField = (accessibilityLabel:string, text:string) => act(async () => {
+    f.view.root.findByProps({accessibilityLabel}).props.onChangeText(text);
+  });
+  return {...f, account, enterField};
+}
+
+test.each(['viewer','manager'] as const)('the %s invitation review binds the role, normalized recipient and every property', async role => {
+  const f = await householdFixture();
+  try {
+    expect(f.text()).not.toMatch(/Invite member to Family · house-north|Manage access to Family · house-north/);
+    await f.press('Invite member to Family · house-south');
+    expect(f.button('Viewer').props.accessibilityState.selected).toBe(true);
+    expect(f.text()).toContain('current and future properties');
+    expect(f.text()).toContain('Nursery · p');
+    expect(f.text()).toContain('existing role');
+    const label = role === 'viewer' ? 'Viewer' : 'Manager';
+    if (role === 'manager') {
+      await f.press('Manager');
+      expect(f.text()).toContain('correct occupancy');
+    }
+    await f.enterField('Member email','  Guest@Example.TEST  ');
+    const expiry = new Date(Date.now() + 50000).toISOString();
+    const send = jest.spyOn(f.controller.api,'invite').mockResolvedValue({invitationCode:'one-time',invitationId:'offer',
+      householdId:household.id,email,role,expiresAt:expiry});
+    await f.press('Create ' + label + ' invitation');
+    const prompt = f.dialog.mock.lastCall?.[1] ?? '';
+    for (const part of ['Family · house-south',email,label,'current and future properties']) expect(prompt).toContain(part);
+    expect(send).not.toHaveBeenCalled();
+    await f.choose(1);
+    expect(send).toHaveBeenCalledWith(household.id,email,role,expect.anything());
+    expect(f.text()).toContain('one-time');
+    expect(f.text()).toContain(new Date(expiry).toLocaleString());
+    expect(f.text()).not.toContain('next seven days');
+    await f.press('Back to account');
+    expect(f.text()).not.toContain('one-time');
+  } finally { await f.close(); }
+});
+
+test('a changed role cancels a pending invitation confirmation and an open code disappears at its deadline', async () => {
+  const f = await householdFixture();
+  jest.useFakeTimers();
+  try {
+    await f.press('Invite member to Family · house-south');
+    const expiresAt = new Date(Date.now()+1500).toISOString();
+    const issue = jest.spyOn(f.controller.api,'invite').mockResolvedValue({
+      householdId:household.id, invitationId:'invitation', invitationCode:'private-code', role:'manager', email,expiresAt,
+    });
+    await f.enterField('Member email',email);
+    await f.press('Create Viewer invitation');
+    await f.press('Manager');
+    await f.choose(1);
+    expect(issue).not.toHaveBeenCalled();
+    await f.press('Create Manager invitation');
+    await f.choose(1);
+    await act(async () => { jest.advanceTimersByTime(1499); });
+    expect(f.text()).toContain('private-code');
+    await act(async () => { jest.advanceTimersByTime(1); });
+    expect(f.text()).not.toContain('private-code');
+    expect(f.text()).toContain('expired');
+    expect(f.button('Create Manager invitation').props.disabled).toBe(false);
+    expect(issue).toHaveBeenCalledTimes(1);
+    issue.mockResolvedValueOnce({householdId:household.id, invitationId:'another', invitationCode:'replacement',
+      role:'manager', email, expiresAt:new Date(Date.now()+60000).toISOString()});
+    await f.press('Create Manager invitation');
+    await f.choose(1);
+    expect(f.text()).toContain('replacement');
+    expect(f.text()).not.toContain('expired');
+    expect(issue).toHaveBeenCalledTimes(2);
+  } finally { await f.close(); jest.useRealTimers(); }
+});
+
+function roster(): HouseholdAccess {
+  const expiresAt = new Date(Date.now()+60000).toISOString();
+  return {householdId:household.id,name:household.name,review:'review-one',
+    members:[{userId:'private-account',email:'user@example.test',role:'owner'},
+      {userId:'member',email,role:'manager'}],
+    invitations:[{invitationId:'first',email,role:'viewer',expiresAt},
+      {invitationId:'other',email:'elsewhere@example.test',role:'manager',expiresAt},
+      {invitationId:'second',email,role:'owner',expiresAt}]};
+}
+
+test.each(['issue','roster'] as const)('a confirmed loss of Owner access during %s clears obsolete controls', async path => {
+  const f = await householdFixture();
+  const rejected = ApiError.response(403,'{"error":{"code":"forbidden"}}');
+  jest.spyOn(f.controller.api,'householdAccess').mockRejectedValue(rejected);
+  jest.spyOn(f.controller.api,'invite').mockRejectedValue(rejected);
+  try {
+    if (path === 'issue') {
+      await f.press('Invite member to Family · house-south');
+      await f.enterField('Member email',email);
+      await f.press('Create Viewer invitation');
+      await f.choose(1);
+    } else await f.press('Manage access to Family · house-south');
+    expect(f.text()).toContain('Load account details');
+    expect(f.text()).not.toMatch(/Create Viewer invitation|Refresh access|Invite Owner to Family/);
+    expect(f.controller.getSnapshot().session).toBe('ready');
+  } finally { await f.close(); }
+});
+
+test('a repeat invitation keeps its actual role visible and preserves receipt cleanup advice', async () => {
+  const f = await householdFixture();
+  const refresh = jest.spyOn(f.controller,'refresh');
+  jest.spyOn(f.controller.api,'acceptInvitation').mockImplementation(async (_code, action) => {
+    if (!action) throw new Error('Missing account scope');
+    action.delivered = async () => { throw new Error('Unlock storage to finish confirmation.'); };
+    return {householdId:'house-north', role:'manager'};
+  });
+  try {
+    await f.press('Accept invitation');
+    await f.enterField('One-time invitation','temporary');
+    await f.press('Join household');
+    await f.choose(1);
+    expect(f.text()).toContain('Invitation accepted');
+    expect(f.text()).toContain('Manager in Family · house-north');
+    expect(f.text()).toContain('Your role stayed the same');
+    expect(f.text()).toContain('Unlock storage to finish confirmation');
+    expect(refresh).not.toHaveBeenCalled();
+  } finally { await f.close(); }
+});
+
+test('roster removal reviews every matching offer and local phone access, then separates the receipt from a failed refresh', async () => {
+  const f = await householdFixture();
+  const directory = roster();
+  try {
+    const load = jest.spyOn(f.controller.api,'householdAccess').mockResolvedValueOnce(directory)
+      .mockRejectedValueOnce(new Error('private transport details'));
+    const remove = jest.spyOn(f.controller.api,'removeMember').mockResolvedValue();
+    await f.press('Manage access to Family · house-south');
+    expect(load).toHaveBeenCalledWith(household.id,expect.anything());
+    expect(f.text()).toContain('guest@example.test');
+    expect(f.text()).not.toContain('review-one');
+    expect(f.view.root.findAllByProps({accessibilityLabel:'Remove user@example.test'})).toHaveLength(0);
+    await f.press('Remove guest@example.test');
+    const prompt = f.dialog.mock.lastCall?.[1] ?? '';
+    for (const item of ['Family · house-south','Manager','guest@example.test','first','second','Viewer','Owner','Paired phones'])
+      expect(prompt).toContain(item);
+    expect(prompt).not.toContain('elsewhere@example.test');
+    await f.choose(0);
+    expect(remove).not.toHaveBeenCalled();
+    await f.press('Remove guest@example.test');
+    await f.choose(1);
+    expect(remove).toHaveBeenCalledWith(household.id,'member',directory.review,expect.anything());
+    expect(f.text()).toContain('Membership removed');
+    expect(f.text()).not.toContain('private transport details');
+    expect(f.view.root.findAllByProps({accessibilityLabel:'Remove guest@example.test'})).toHaveLength(0);
+    expect(f.button('Refresh access').props.disabled).toBe(false);
+  } finally { await f.close(); }
+});
+
+test('withdrawal is scoped to one pending offer and an older review cannot run after refresh or navigation', async () => {
+  const f = await householdFixture();
+  const initial = roster();
+  try {
+    const load = jest.spyOn(f.controller.api,'householdAccess').mockResolvedValueOnce(initial)
+      .mockResolvedValue({...initial,review:'review-two'});
+    const withdraw = jest.spyOn(f.controller.api,'withdrawInvitation').mockResolvedValue();
+    const title = 'Withdraw invitation for guest@example.test · Viewer · first';
+    await f.press('Manage access to Family · house-south');
+    await f.press(title);
+    expect(f.dialog.mock.lastCall?.[1]).toContain('first');
+    await f.press('Refresh access');
+    await f.choose(1);
+    expect(withdraw).not.toHaveBeenCalled();
+    await f.press(title);
+    await f.press('Back to account');
+    await f.choose(1);
+    expect(withdraw).not.toHaveBeenCalled();
+    await f.press('Manage access to Family · house-south');
+    await f.press(title);
+    load.mockResolvedValueOnce({...initial, review:'review-three',invitations:initial.invitations.slice(1)});
+    await f.choose(1);
+    expect(withdraw).toHaveBeenCalledWith(household.id,'first','review-two',expect.anything());
+    expect(f.text()).toContain('Invitation withdrawn');
+    expect(f.view.root.findAllByProps({accessibilityLabel:title})).toHaveLength(0);
+    expect(f.button('Withdraw invitation for guest@example.test · Owner · second').props.disabled).toBe(false);
+  } finally { await f.close(); }
+});
+
+test('the roster requires another review after an offer expires or a concurrent change is reported', async () => {
+  const f = await householdFixture();
+  jest.useFakeTimers();
+  try {
+    const initial = roster();
+    const load = jest.spyOn(f.controller.api,'householdAccess').mockResolvedValue(initial);
+    const remove = jest.spyOn(f.controller.api,'removeMember').mockRejectedValue(
+      ApiError.response(409, '{"error":{"code":"household_changed"}}'));
+    await f.press('Manage access to Family · house-south');
+    await f.press('Remove guest@example.test');
+    await act(async () => { jest.advanceTimersByTime(60000); });
+    await f.choose(1);
+    expect(remove).not.toHaveBeenCalled();
+    expect(f.text()).toContain('expired');
+    load.mockResolvedValueOnce({...initial,review:'next',invitations:[]});
+    await f.press('Refresh access');
+    await f.press('Remove guest@example.test');
+    await f.choose(1);
+    expect(remove).toHaveBeenCalledWith(household.id,'member','next',expect.anything());
+    expect(f.text()).toContain('Refresh access');
+    expect(f.view.root.findAllByProps({accessibilityLabel:'Remove guest@example.test'})).toHaveLength(0);
+  } finally { await f.close(); jest.useRealTimers(); }
+});
 
 test('same-time sign-ins have distinct visible and spoken choices, including the exact confirmation on compact screens', async () => {
   jest.spyOn(Dimensions,'get').mockReturnValue({width:320,height:640,fontScale:1.5,scale:1});

@@ -83,6 +83,9 @@ internal class CapturePlugin(
     private var pendingArInstall: PendingArInstall? = null
     private var pendingArStart: CaptureStartCompletion? = null
 
+    val busyForUpdate: Boolean
+        get() = captureId != null || stoppingArCore || pendingArInstall != null || pendingArStart != null || permissionResult != null
+
     fun invoke(call: PlatformCall, result: PlatformResult) {
         when (call.method) {
             "acknowledgeFrame" -> {

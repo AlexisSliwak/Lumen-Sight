@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
-import {acquireDirectory} from './directory-lock.js';
+import {acquireDirectory, writeLockedFile} from './directory-lock.js';
 import {
   defaults, exportPreferences, importPreferences, maximumPreferenceBytes, preferenceFormat, preferences, savedPreferences, type Preferences,
 } from '../../shared/preferences.js';
@@ -33,11 +33,11 @@ function write(path: string, contents: string): void {
   }
 }
 
-async function lockedPreferences<T>(directory: string, edit: (file: string) => T) {
+async function lockedPreferences(directory: string, edit: (file: string) => void | Promise<void>) {
   mkdirSync(directory, {recursive: true, mode: 0o700});
   const file = join(directory, 'preferences.json');
   const release = await acquireDirectory(file + '.lock', 3000, 'Settings are busy in another window. Try again.');
-  try { return edit(file); }
+  try { await edit(file); }
   finally { await release(); }
 }
 
@@ -103,26 +103,34 @@ export function loadPreferences(directory: string) {
   }
 }
 
-export function savePreferences(directory: string, value: Preferences, choices: UpdateChoices = answered): void {
+function preferenceContents(value: Preferences, choices: UpdateChoices) {
   // Store local permissions atomically with the settings they qualify. Portable
   // exports never transfer permission to download files to another computer.
   const studio = {askForUpdates: !value.automaticChecks && choices.askForUpdates,
     automaticDownloads: value.automaticChecks && choices.automaticDownloads};
-  write(join(directory, 'preferences.json'), studio.askForUpdates || studio.automaticDownloads
+  return studio.askForUpdates || studio.automaticDownloads
     ? JSON.stringify({format: preferenceFormat, preferences: preferences(value), studio}) + '\n'
-    : exportPreferences(value));
+    : exportPreferences(value);
+}
+
+export function savePreferences(directory: string, value: Preferences, choices: UpdateChoices = answered): void {
+  write(join(directory, 'preferences.json'), preferenceContents(value, choices));
 }
 
 type Saved = ReturnType<typeof loadPreferences>;
 
 export async function editPreferences(directory: string, edit: (saved: Saved) => UpdateChoices & {value: Preferences}) {
-  await lockedPreferences(directory, file => {
+  await lockedPreferences(directory, async file => {
     const saved = loadPreferences(directory);
     if (saved.warning && isEditorFile(file) && !existsSync(join(directory, 'editor', 'preferences.json'))) {
       throw new Error('Could not move editor preferences. Check folder permissions and reopen LumenSight.');
     }
     const next = edit(saved);
-    savePreferences(directory, next.value, next);
+    try {
+      await writeLockedFile(file, preferenceContents(next.value, next));
+    } catch {
+      throw new Error('Could not save preferences. Check free space and access to your settings folder, then retry.');
+    }
   });
 }
 

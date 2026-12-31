@@ -9,7 +9,7 @@ import {Spool} from '../src/spool';
 import {edgeKeys} from '../src/pairing';
 import {flush, memoryCredentials, nativeFixture, response} from './helpers';
 import {watch} from '../src/live';
-import type {Home, Runtime} from '../src/models';
+import {parseHome, type Home, type Runtime} from '../src/models';
 import type {Platform} from '../src/platform';
 const home: Home = {
   id: 'home-a',
@@ -176,6 +176,73 @@ test('direct occupancy corrections reject known incompatible policies and defer 
   await c.dispose();
 });
 
+test('retirement never sends without ownership, a fresh Shadow receipt and an unused fixture', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  const light = {...managedLight, mode: 'auto' as const, managed: false};
+  const ready: Runtime = {...runtime, edge: {...runtime.edge, id:'edge', expiresAt: Date.now() + 60_000},
+    lifecycleStatus:'applied', applied:'shadow', appliedRevision:runtime.configRevision, lights:[light]};
+  for (const report of [ready, {...ready, appliedRevision: 3}, {...ready, applied:'active' as const},
+    {...ready, lights:[{...light, zones:[{id:'zone', name:'Zone'}]}]}, {...ready, lights:[managedLight]},
+    {...ready, lights:[{...light, mode:'forced_off' as const}]}, {...ready, edge:{...ready.edge, online:false}}]) {
+    jest.mocked(c.api.runtime).mockResolvedValueOnce(report);
+    await c.select(report === ready ? {...home, role:'manager'} : home);
+    jest.mocked(watch).mock.lastCall?.[3]('Live');
+    await c.command('retire', light.id, {});
+    expect(submit).not.toHaveBeenCalled();
+  }
+  await c.dispose();
+});
+
+test('a rejected correction keeps a retryable draft while another correction has the same count', async () => {
+  const c = setup();
+  const section = {id: 'room', name: 'Study', count: 3, uncertain: false, outdoor: false};
+  const initial = {...runtime, sections: [section]};
+  const id = 'a'.repeat(43);
+  const correction = {correctionId: id, sectionId: 'room', requestedCount: 5, worldRevision: 3};
+  const queued = {...initial, eventSequence: 12, corrections: [{...correction, status: 'queued' as const}]};
+  const rejected = {...queued, eventSequence: 13, corrections: [
+    {...correction, status: 'rejected' as const},
+    {...correction, correctionId: 'b'.repeat(43), status: 'applied' as const},
+  ]};
+  jest.mocked(c.api.runtime).mockResolvedValueOnce(initial).mockResolvedValueOnce(queued);
+  jest.spyOn(c.api, 'mutation').mockResolvedValue({correction_id: id});
+  await c.select(home);
+  c.editCount(home.id, section.id, '5');
+  await c.command('occupancy', section.id, {count: 5});
+  expect(c.getSnapshot().commandStatus).toMatch(/Queued/);
+  jest.mocked(watch).mock.lastCall?.[2](rejected);
+  expect(c.getSnapshot().commandStatus).toMatch(/rejected.*5/i);
+  expect(c.getSnapshot().countEdits.get('room')).toEqual({text: '5'});
+  expect(c.getSnapshot().runtime?.sections[0]?.count).toBe(3);
+  c.editCount(home.id, section.id, '6');
+  jest.mocked(watch).mock.lastCall?.[2]({...rejected, eventSequence: 14});
+  expect(c.getSnapshot().countEdits.get('room')).toEqual({text: '6'});
+  await c.dispose();
+});
+
+test('a correction result before HTTP acceptance survives a failed follow-up without claiming a new observation', async () => {
+  const c = setup();
+  const section = {id: 'room', name: 'Study', count: 3, uncertain: false, outdoor: false};
+  const initial = {...runtime, sections: [section]};
+  const correctionId = 'c'.repeat(43);
+  jest.mocked(c.api.runtime).mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error('offline'));
+  jest.spyOn(c.api, 'mutation').mockImplementation(async () => {
+    jest.mocked(watch).mock.lastCall?.[2]({...initial, eventSequence: 12, corrections: [
+      {correctionId, sectionId: section.id, worldRevision: 3, requestedCount: 4, status: 'applied'},
+    ]});
+    return {correction_id: correctionId};
+  });
+  await c.select(home);
+  c.editCount(home.id, section.id, '4');
+  await c.command('occupancy', section.id, {count: 4});
+  expect(c.getSnapshot().commandStatus).toMatch(/applied.*4/i);
+  expect(c.getSnapshot().countEdits.size).toBe(0);
+  expect(c.getSnapshot().runtime?.sections[0]?.count).toBe(3);
+  expect(c.getSnapshot().needsRefresh).toBe(true);
+  await c.dispose();
+});
+
 test('a queued correction leaves reported occupancy alone and never includes a configuration revision', async () => {
   const c = setup();
   const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
@@ -246,6 +313,26 @@ test.each(['refresh', 'live'] as const)('confirmed property loss via %s removes 
   expect(c.getSnapshot().error).toMatch(/access|available/i);
   expect(c.mapping.select).toHaveBeenLastCalledWith(null);
   expect(await c.api.credentials.read('lumen_selected_home_id')).toBeNull();
+});
+
+test.each(['forbidden','home_not_found'] as const)('a %s runtime response removes only affected rows and preserves local grants', async code => {
+  const c = setup();
+  const row = (id:string, household_id:string) => parseHome({id,household_id,name:'Same name',role:'manager',lifecycle:'shadow'});
+  const selected = row(home.id,'house-a'), sibling = row('b','house-a'), other = row('c','house-b');
+  const keys = await edgeKeys(nativeFixture().native,selected.id);
+  await c.api.credentials.write(keys.token,'local-grant');
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([selected,sibling,other]);
+  await c.login('user','test');
+  await c.select(selected);
+  const status = code === 'forbidden' ? 403 : 404;
+  jest.mocked(watch).mock.lastCall?.[4]?.(ApiError.response(status,JSON.stringify({error:{code}})));
+  await flush();
+  expect(c.getSnapshot().homes).toEqual(status === 403 ? [other] : [sibling,other]);
+  expect(c.getSnapshot().home).toBeNull();
+  expect(c.mapping.select).toHaveBeenLastCalledWith(null);
+  expect(await c.api.credentials.read(keys.token)).toBe('local-grant');
+  await c.dispose();
 });
 
 test('the last validated view survives a temporary outage and generic proxy denial', async () => {
@@ -1036,14 +1123,15 @@ test.each(['issue', 'accept'] as const)('an undisplayed invitation %s receipt is
   const accepted = jest.fn();
   const keys: string[] = [];
   const reply = action === 'issue'
-    ? response({invitation_code:'synthetic',email:'a@example.test',role:'owner'},201)
+    ? response({invitation_code:'synthetic',email:'a@example.test',role:'owner',
+      household_id:'household',invitation_id:'issued',expires_at:new Date(Date.now()+60000).toISOString()},201)
     : response({household_id:'household',role:'owner'});
   const c = await accountController(async (_url,init) => {
     keys.push(String(init.headers?.['idempotency-key']));
     return keys.length === 1 ? pending.promise : reply;
   });
   const invite = () => c.accountAction(async (api, context) => {
-    if (action === 'issue') return api.inviteOwner('household','a@example.test',context);
+    if (action === 'issue') return api.invite('household','a@example.test','owner',context);
     await api.acceptInvitation('exact-code',context);
     return 'joined';
   }, accepted);
@@ -1059,7 +1147,7 @@ test.each(['issue', 'accept'] as const)('an undisplayed invitation %s receipt is
   expect(keys).toEqual(['request-1']);
   await invite();
   expect(keys).toEqual(['request-1','request-1']);
-  expect(accepted).toHaveBeenCalledWith(action === 'issue' ? 'synthetic' : 'joined');
+  expect(accepted).toHaveBeenCalledWith(action === 'issue' ? expect.objectContaining({invitationCode:'synthetic'}) : 'joined');
   await invite();
   expect(keys).toEqual(['request-1','request-1','request-2']);
   await c.dispose();
@@ -1098,7 +1186,8 @@ test('a private invitation cannot outlive a role downgrade, and a restored Owner
   const pending = deferred<Response>();
   const accepted = jest.fn();
   const keys: string[] = [];
-  const reply = response({invitation_code:'synthetic',email:'guest@example.test',role:'owner'},201);
+  const reply = response({invitation_code:'synthetic',email:'guest@example.test',role:'owner',
+      household_id:'home',invitation_id:'issued',expires_at:new Date(Date.now()+60000).toISOString()},201);
   const c = await accountController(async (_url,init) => {
     keys.push(String(init.headers?.['idempotency-key']));
     return keys.length === 1 ? pending.promise : reply;
@@ -1108,7 +1197,7 @@ test('a private invitation cannot outlive a role downgrade, and a restored Owner
   await c.select(home);
   const stream = jest.mocked(watch).mock.lastCall?.[2];
   if (!stream) throw new Error('Missing live callback');
-  const send = () => c.accountAction((api, context) => api.inviteOwner('home','guest@example.test',context), accepted);
+  const send = () => c.accountAction((api, context) => api.invite('home','guest@example.test','owner',context), accepted);
   const first = send();
   await flush();
   await flush();
@@ -1119,7 +1208,7 @@ test('a private invitation cannot outlive a role downgrade, and a restored Owner
   expect(accepted).not.toHaveBeenCalled();
   stream({...runtime,eventSequence:13,home});
   await send();
-  expect(accepted).toHaveBeenCalledWith('synthetic');
+  expect(accepted).toHaveBeenCalledWith(expect.objectContaining({invitationCode:'synthetic',householdId:'home'}));
   expect(keys).toEqual(['request-1','request-1']);
   await c.dispose();
 });

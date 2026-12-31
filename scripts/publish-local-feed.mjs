@@ -15,7 +15,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dataFormats, runningNotes } from "../shared/releases.ts";
+import { dataFormats, localFeedMaximumBytes, runningNotes } from "../shared/releases.ts";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageMetadata = JSON.parse(
@@ -214,6 +214,34 @@ async function publish(options) {
 
   await mkdir(feed, { recursive: true });
   const existingManifest = await readExistingManifest(feed);
+  const release = {
+    version,
+    desktopFormat: dataFormats.desktop,
+    notes: runningNotes,
+    artifacts: artifacts.map(
+      ({ platform, arch, kind, filename, size, sha256: hash }) => ({
+        platform,
+        arch,
+        kind,
+        path: `artifacts/${version}/${filename}`,
+        size,
+        sha256: hash,
+      }),
+    ),
+  };
+  const releases = existingManifest.releases
+    .filter((candidate) => candidate.version !== version)
+    .concat(release)
+    .sort((left, right) => compareVersions(right.version, left.version));
+  const manifest = `${JSON.stringify(
+    { schemaVersion: 1, releases },
+    null,
+    2,
+  )}\n`;
+  if (Buffer.byteLength(manifest) > localFeedMaximumBytes) {
+    throw new Error("The update manifest would exceed 1 MiB. Publish to a fresh feed with the required channels and platforms.");
+  }
+
   const stagingRoot = join(feed, `.publish-${randomUUID()}`);
   const stagedArtifacts = join(stagingRoot, "artifacts", version);
   const finalArtifacts = join(feed, "artifacts", version);
@@ -238,19 +266,8 @@ async function publish(options) {
       const existingRelease = existingManifest.releases.find(
         (release) => release.version === version,
       );
-      const sameRelease =
-        !existingRelease
-        || JSON.stringify(existingRelease.artifacts)
-          === JSON.stringify(
-            artifacts.map(({ platform, arch, kind, filename, size, sha256: hash }) => ({
-              platform,
-              arch,
-              kind,
-              path: `artifacts/${version}/${filename}`,
-              size,
-              sha256: hash,
-            })),
-          );
+      const sameRelease = !existingRelease ||
+        JSON.stringify(existingRelease.artifacts) === JSON.stringify(release.artifacts);
       if (!sameRelease) {
         throw new Error(
           `Feed already contains version ${version} with different artifacts.`,
@@ -280,30 +297,6 @@ async function publish(options) {
       }
     }
 
-    const release = {
-      version,
-      desktopFormat: dataFormats.desktop,
-      notes: runningNotes,
-      artifacts: artifacts.map(
-        ({ platform, arch, kind, filename, size, sha256: hash }) => ({
-          platform,
-          arch,
-          kind,
-          path: `artifacts/${version}/${filename}`,
-          size,
-          sha256: hash,
-        }),
-      ),
-    };
-    const releases = existingManifest.releases
-      .filter((candidate) => candidate.version !== version)
-      .concat(release)
-      .sort((left, right) => compareVersions(right.version, left.version));
-    const manifest = `${JSON.stringify(
-      { schemaVersion: 1, releases },
-      null,
-      2,
-    )}\n`;
     const stagedManifest = join(feed, `.manifest-${randomUUID()}.json`);
     await writeFile(stagedManifest, manifest, {
       encoding: "utf8",

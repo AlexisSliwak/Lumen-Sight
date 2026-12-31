@@ -35,20 +35,18 @@ workflow produces unsigned or ad hoc signed desktop builds. Keep operating
 system protections enabled. If your policy requires a trusted publisher,
 use a build approved by your administrator.
 
-Launch **LumenSight** or **LumenSight Nightly**. Linux needs a graphical
-desktop with the Chromium sandbox and an unlocked Secret Service keyring
-with `secret-tool` for sign-in. See [Running locally](running-locally.md).
-Older releases may offer only the optional portable ZIP or tar.gz. Extract
-those copies into separate, empty directories and keep each tree together.
-The Studio installer already includes the model editor and the offline guide.
+Launch **LumenSight**. The window title identifies Nightly builds. Both
+channels use the same installed Studio shortcut. Linux needs a desktop with
+the Chromium sandbox and an unlocked Secret Service keyring with
+`secret-tool` for sign-in. See [Running locally](running-locally.md).
+The installer includes the editor and offline guide.
 
-For the standalone editor, use **Editor only** on either channel. The
-installer name omits `Desktop`. Installing a different editor channel
-replaces the previous standalone editor. In **Workspace → Settings**, use
-**Check now** to check GitHub Releases, then review the version and package
-before downloading and opening it. **Updates and alerts** controls the
-channel, checks and background downloads independently of Studio. An editor
-started from Studio uses Studio’s version and directs you to **Application**.
+For a standalone editor, choose **Editor only**. Its package name omits
+`Desktop`. Use **Workspace → Settings → Check now**. Choose **Updates and
+alerts** to change the channel, checks or downloads independently of Studio.
+An editor started from Studio uses Studio’s **Application** controls.
+A verified download can retire an older unopened package for that channel.
+Downloads with no receipt or modified contents are left alone.
 
 For a trusted local editor feed, place `manifest.json` and the matching
 `artifacts/<version>/` tree together. Set `LUMEN_UPDATE_SOURCE` to the
@@ -57,6 +55,15 @@ Windows uses `%ProgramData%\LumenSight\UpdateFeed`, macOS uses
 `/Library/Application Support/LumenSight/UpdateFeed` and Linux uses
 `/var/lib/lumensight/update-feed`. The editor uses the configured feed
 even when a check fails. Restrict write access to trusted administrators.
+For **Update and Restart**, keep both the running and requested releases
+in the feed, including packages for the installed OS and CPU. If the
+recovery version is missing, ask the administrator to restore it before
+retrying.
+
+The publisher checks the 1 MiB manifest limit before promoting a new version.
+When a feed is full, publish the supported versions to a fresh directory,
+verify the required channels and platforms, then point clients at the new
+directory. Keep the previous feed available until the switch is complete.
 
 ## Update from the app
 
@@ -87,18 +94,38 @@ transfers and verified installers intact.
    separate permission on this computer and automatic checks. Turn it off or
    use **Cancel update** to stop a download. Import keeps this computer’s
    permissions for checks and downloads. Reset turns both off.
-   A portable copy is available under
-   **Offline and portable options** after a successful compatible check.
-4. Choose **Later** to leave the verified package under **Application** across
-   restarts. Use **Open installer** or **Show file** when ready. Studio checks
-   the selected tag, commit, OS, CPU, sizes, file hashes and format metadata.
-   It rechecks the stored package before opening it. Follow the system prompts,
-   close the app when asked and reopen the installed channel to verify the
-   running version. Installation and restart remain under your control.
-5. If the operating system refuses the package, keep your current copy.
-   Check platform, disk space and publisher requirements. If the package has
-   changed, check again and download a fresh verified copy. Repair an interrupted
-   installation with your system installer and a known compatible package.
+   The standalone editor shows the package type on the download button.
+4. Choose **Later** to keep the verified download across restarts. Find it
+   again in **Application** or the editor’s **Settings**. Save your work.
+   Close Light study and the bundled editor before restarting Studio.
+   Choose **Update and Restart**. Keep the app open while it rechecks the
+   reviewed release and prepares a verified copy of the running version.
+   If either release is unavailable, check the connection or local feed
+   and try again. An offline receipt alone cannot start installation.
+5. Confirm when you’re ready. The updater starts after confirmation and
+   checks the installation again. Approve the system prompt if asked.
+   Windows uses Windows Installer, macOS uses Installer and Linux uses `pkexec` with
+   `dpkg` or `rpm`. Keep OS protections enabled. After replacement the
+   updater checks startup in a temporary profile and reopens the same path.
+   If startup fails, it tries to restore the original version. The system may
+   ask for approval again. Check the running version and result on return.
+   The startup check works with a locked keyring. On Debian the updater also
+   checks that the package finished configuration. If the installed files
+   cannot be identified, it stops and keeps the recovery package. Check the
+   version and verify the package before repairing the installation.
+
+For a system install, look under `studio-restart/attempt-*/<version>/` or
+`editor-restart/attempt-*/<version>/` in the application cache. The cache
+defaults to `%LOCALAPPDATA%\LumenSight\Lumen\Cache` on Windows,
+`~/Library/Caches/io.lumensight.lumen` on macOS and
+`${XDG_CACHE_HOME:-~/.cache}/lumensight` on Linux. A successful update
+removes its matching postponed download. A failed attempt keeps it for retry.
+
+Portable Studio updates its existing folder. It compares the folder with the
+original published archive before closing. Keep projects outside the app.
+If extra files block the switch, move your own files to a safe location and
+retry. Keep a retained `.lumensight-update-*` recovery folder until you
+have checked your files and the working version.
 
 Checks omit your account credentials. Private releases require signing in
 through the browser under **Releases** or **GitHub Releases**. In Studio,
@@ -106,23 +133,22 @@ through the browser under **Releases** or **GitHub Releases**. In Studio,
 files together without network access. Compare the displayed commit
 independently. Verification only reveals the file. It never opens the package.
 
-On phones, use the configured store or **Download Android installer** for a
-directly distributed, publisher-signed build. Verify the displayed SHA-256.
-Android requires the same signer and a newer version code for a direct
-update. When blocked on a return to Stable, wait for the next compatible
-release. Removing the app can erase saved passes. Source builds provide
-**Download phone source** for the selected tag. See [mobile delivery](mobile.md#settings-and-updates).
+On phones, use the configured store. On direct publisher-signed Android
+builds, choose **Download update**, then **Later** or **Install update**.
+Approve installation in Android. Android requires the same signer and a newer
+version code. Wait for the next compatible build if a return to Stable is
+blocked. Removing the app can erase saved passes. Source builds provide
+**Download phone source** for the selected tag. See [phone updates](mobile.md#settings-and-updates).
 No client update deploys a service or restarts a property controller.
 
 ## Remove a desktop installation
 
 Close Studio and its editor. In Windows **Installed apps**, remove the
-selected Studio channel and architecture. On macOS move that channel’s app
-from Applications to the Trash. On Ubuntu or Debian use `sudo apt remove
-lumensight-studio`. On Fedora use `sudo dnf remove lumensight-studio`.
-Substitute `lumensight-studio-nightly` for the preview channel. To remove
-a portable copy, remove only its extracted app directory after checking
-that you saved no projects inside it.
+installed Studio architecture. On macOS move **LumenSight** from Applications
+to the Trash. On Ubuntu or Debian use `sudo apt remove lumensight-studio`.
+On Fedora use `sudo dnf remove lumensight-studio`. These names apply to
+both channels. To remove a portable copy, remove only its extracted app
+directory after checking that you saved no projects inside it.
 
 To remove the standalone editor, uninstall **LumenSight** on Windows, move
 **LumenSight Editor** from Applications to the Trash on macOS or remove the
@@ -168,14 +194,15 @@ on their verified version.
 ## Verify installers without publishing
 
 On a disposable branch, run **Actions → Build production installers** with
-signing off. This builds Stable and two test Nightlies. The checks install
-both Studio channels, reject a damaged upgrade, verify the working version
-and preferences, upgrade, then remove each channel separately. Ubuntu runs
+signing off. This builds Stable and two test Nightlies. Follow one shortcut
+from Stable to Nightly, through a damaged upgrade and a working upgrade,
+then back to Stable. Verify the running version and retained preferences
+before removal and check that the shortcut is gone afterward. Ubuntu runs
 the graphical Studio checks. The Fedora container checks the installed
 runtime, linked libraries and native editor. On macOS, both installers use one
 required Runtime component and target their named bundle in `/Applications`.
-A portable or moved copy stays in place. Launch the installed copy to use an
-upgrade. The check expands each package and rejects bundle relocation rules.
+System packages leave portable copies in place. The check expands each
+package and rejects bundle relocation rules.
 The unsigned check installs a legacy editor fixture,
 then verifies the new receipt, removal of the original launchers and retention
 of files owned by the previous package. It also compares the installed Keychain

@@ -800,16 +800,8 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial, bool includeVoxels)
                 id, bounds, ZoneCategory::Task, 0, 8000,
                 {}, {}, false,
             });
-        } else if (entity.kind != EntityKind::Person
-                   && entity.kind != EntityKind::Window) {
-            world.obstacles.emplace(id, Obstacle{
-                id,
-                bounds,
-                entity.kind == EntityKind::Mirror
-                    ? Material::Mirror : Material::Solid,
-                entity.dynamic,
-                true,
-            });
+        } else if (const auto material = sightMaterial(entity.kind)) {
+            world.obstacles.emplace(id, Obstacle{id, bounds, *material, entity.dynamic, true});
         }
     }
     for (const auto& [id, surface] : spatial.surfaces) {

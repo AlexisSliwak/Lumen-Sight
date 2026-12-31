@@ -24,8 +24,6 @@ namespace {
 using lumen::Aabb;
 using lumen::AutomationMode;
 using lumen::Camera;
-using lumen::EntityKind;
-using lumen::Material;
 using lumen::Observation;
 using lumen::OccupancyCheckpoint;
 using lumen::OccupancyToken;
@@ -117,23 +115,15 @@ World engineWorld(const SpatialWorld& spatial) {
         world.obstacles.emplace(id, std::move(obstacle));
     }
     for (const auto& [id, entity] : spatial.entities) {
-        if (!entity.active
-            || entity.kind == EntityKind::Person
-            || entity.kind == EntityKind::Camera
-            || entity.kind == EntityKind::LightZone) {
-            continue;
-        }
+        if (!entity.active) continue;
+        const auto material = lumen::sightMaterial(entity.kind);
+        if (!material && entity.kind != lumen::EntityKind::Window) continue;
         const Aabb entityBounds = entity.currentBounds();
         includePoint(bounds, hasBounds, entityBounds.min);
         includePoint(bounds, hasBounds, entityBounds.max);
-        world.obstacles.emplace(id, lumen::Obstacle{
-            id,
-            entityBounds,
-            entity.kind == EntityKind::Mirror
-                ? Material::Mirror : Material::Solid,
-            entity.dynamic,
-            entity.active,
-        });
+        if (material) {
+            world.obstacles.emplace(id, lumen::Obstacle{id, entityBounds, *material, entity.dynamic, true});
+        }
     }
     if (hasBounds) {
         const double margin = std::max(

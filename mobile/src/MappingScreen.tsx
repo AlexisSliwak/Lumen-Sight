@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { canConfigure, type Controller, type Property } from "./controller";
 import type { Runtime } from "./models";
+import { captureMinimum, minimumFrames, minimumSpanSeconds } from "./mapping-contract";
 import { MappingPreview } from "./MappingPreview";
 import { MappingSurvey } from "./MappingSurvey";
 import { SavedPassList } from "./SavedPassList";
@@ -84,6 +85,30 @@ export function MappingScreen({controller, home, runtime, disabled}: {
   const surveyWarning = capturing && revision !== undefined ? mapping.surveyIssue(revision) : undefined;
   const locked = disabled || !available;
   const depth = mapping.capabilities?.depth_mode;
+  const results = allowed && !capturing ? mapping.recentResults(home.id) : [];
+  const poseAdvice = mapping.rgbOnly
+    ? "RGB alone cannot build a map. Complete AR setup if offered, or use a phone with pose tracking."
+    : depth === "pose_only" && status?.fallback === false
+      ? "Use a phone with metric depth or configure the optional depth model on the controller."
+      : "";
+  const short = mapping.trackedFrames < minimumFrames || mapping.poseSeconds < minimumSpanSeconds;
+  const missingSurvey = required && (mapping.surveyCount !== 3 || revision === undefined || !!surveyWarning);
+  const finish = () => {
+    const id = mapping.active;
+    // A pending coordinator request must not leave deletion as the only way to stop.
+    const stop = () => id && controller.getSnapshot().busy ? mapping.stopAndSave(id) : controller.capture("finish");
+    if (!missingSurvey && !poseAdvice && !short) return void stop();
+    const message = [
+      poseAdvice,
+      missingSurvey && (surveyWarning ?? "The controller needs all three surveyed positions to merge this pass."),
+      short && captureMinimum,
+      "Choose Cancel to keep recording or Confirm to stop now.",
+    ].filter(Boolean).join("\n\n");
+    void controller.confirm(
+      () => confirm(missingSurvey ? "Finish without a usable survey?" : "Finish this pass early?", message),
+      stop, true,
+    );
+  };
   useEffect(() => {
     if (allowed && available) void mapping.checkCapabilities(home.id);
   }, [allowed, available, home.id, mapping, runtime?.worldRevision, capturing, passes.length]);
@@ -92,10 +117,11 @@ export function MappingScreen({controller, home, runtime, disabled}: {
     <View style={styles.card}>
       <Text accessibilityRole="header" style={styles.kicker}>DEVICE &amp; CONTROLLER</Text>
       <Text style={styles.label}>
-        {String(mapping.capabilities?.reason ?? "Camera capabilities have not been checked.")}
+        {capturing && mapping.rgbOnly ? "The active camera is recording RGB without pose tracking."
+          : String(mapping.capabilities?.reason ?? "Camera capabilities have not been checked.")}
       </Text>
       <Text style={styles.label}>
-        Device depth · {depth === "metric" ? "Metric" : depth === "pose_only"
+        Device depth · {capturing && mapping.rgbOnly ? "Unavailable" : depth === "metric" ? "Metric" : depth === "pose_only"
           ? "Pose only" : depth === "unavailable" ? "Unavailable" : "Unchecked"}
       </Text>
       <Text style={styles.label}>
@@ -104,11 +130,9 @@ export function MappingScreen({controller, home, runtime, disabled}: {
       {status && !status.activeLease && (
         <Text style={styles.highlight}>Controller lease inactive. Publication must wait.</Text>
       )}
-      {depth === "pose_only" && status?.fallback === false && (
-        <Text style={styles.highlight}>
-          Use a phone with metric depth or configure the optional depth model on the controller.
-        </Text>
-      )}
+      {!capturing && !!poseAdvice && <Text style={styles.highlight}>{poseAdvice}</Text>}
+      {depth === "checking" && !mapping.rgbOnly &&
+        <Text style={styles.note}>Complete AR setup if prompted. Tracking is checked when recording starts.</Text>}
       {revision !== undefined && (
         <Text style={styles.label}>
           {mapping.status && !status ? "Last known world" : "World"} {revision} · {required ? "Three surveyed positions required" : "First pass establishes the origin"}
@@ -153,7 +177,13 @@ export function MappingScreen({controller, home, runtime, disabled}: {
             Pose {mapping.tracked === null ? "waiting" : mapping.tracked ? "tracked" : "unavailable"} ·{" "}
             {mapping.metric === null ? "Waiting for depth" : mapping.metric ? "Metric frame" : "No metric frame"}
           </Text>
-          {mapping.tracked === false && <Text style={styles.note}>Hold still with textured surfaces in view to recover tracking.</Text>}
+          <Text style={styles.label}>
+            {`${mapping.trackedFrames} tracked over ${Math.floor(mapping.poseSeconds * 10) / 10} s`}
+          </Text>
+          <Text style={styles.note}>{captureMinimum} It checks frame quality after upload.</Text>
+          {!!poseAdvice && <Text style={styles.highlight} accessibilityLiveRegion="polite">{poseAdvice}</Text>}
+          {mapping.tracked === false && !mapping.rgbOnly &&
+            <Text style={styles.note}>Hold still with textured surfaces in view to recover tracking.</Text>}
         </View>
       ) : (
         <>
@@ -170,17 +200,8 @@ export function MappingScreen({controller, home, runtime, disabled}: {
           onPress={() => { void controller.capture("start"); }} />
       )}
       {allowed && <View style={styles.row}>
-        <Button title="Finish this pass" tone={capturing ? "primary" : "quiet"} disabled={locked || !capturing}
-          onPress={() => {
-            if (required && (mapping.surveyCount !== 3 || revision === undefined || surveyWarning)) {
-              void controller.confirm(
-                () => confirm("Finish without a usable survey?",
-                  surveyWarning ??
-                  "The controller cannot merge this pass. Continue capturing to mark all three positions."),
-                () => controller.capture("finish"), true,
-              );
-            } else void controller.capture("finish");
-          }} />
+        <Button title="Finish this pass" tone={capturing ? "primary" : "quiet"} disabled={!available || !capturing}
+          onPress={finish} />
         <Button title="Cancel and delete pass" tone="danger" disabled={!capturing}
           onPress={() => {
             void controller.confirm(
@@ -193,7 +214,18 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         <MappingSurvey key={mapping.active + "/" + revision}
           controller={controller} revision={revision} disabled={locked} />
       )}
-      {!!mapping.detail && <Text accessibilityLiveRegion="polite" style={styles.label}>{mapping.detail}</Text>}
+      {!!mapping.detail && !results.some(([,result]) => result.detail === mapping.detail) &&
+        <Text accessibilityLiveRegion="polite" style={styles.label}>{mapping.detail}</Text>}
+      {results.length > 0 && <View style={styles.card}>
+        <Text accessibilityRole="header" style={styles.kicker}>RECENT PASS RESULTS</Text>
+        {results.map(([id,{detail,evidence}]) => <View key={id}>
+          <Text style={styles.note} selectable>Pass {id}</Text>
+          {!!evidence && <Text style={styles.note}>{evidence}</Text>}
+          <Text style={styles.label} accessibilityLiveRegion="polite">{detail}</Text>
+          <Button title="Dismiss result" tone="quiet" accessibilityLabel={"Dismiss result for pass " + id}
+            onPress={() => mapping.dismissResult(home.id,id)} />
+        </View>)}
+      </View>}
       <Text style={styles.label}>
         Encrypted pending frames: {passes.reduce((total, pass) => total + pass.pending_frames, 0)}
       </Text>
@@ -272,6 +304,8 @@ export function MappingScreen({controller, home, runtime, disabled}: {
                 <Text style={styles.note}>
                   This pass stays on your phone until you choose. Upload the recorded frames for review or start a new pass.
                 </Text>
+                {pass.next_sequence < minimumFrames &&
+                  <Text style={styles.highlight}>This pass is too short to build a map. {captureMinimum}</Text>}
                 <Button title="Finish and upload" disabled={uploadDisabled}
                   onPress={() => { void controller.resolvePass(id, "finish"); }} />
               </>

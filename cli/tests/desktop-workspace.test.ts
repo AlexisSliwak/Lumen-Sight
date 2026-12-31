@@ -132,8 +132,8 @@ for (const cleanupFails of [false, true]) test(cleanupFails
         return response;
       }});
     const family = workspace.selected.householdId;
-    await assert.rejects(client().inviteOwner(family, credentials.email), /unconfirmed/);
-    const invitation = await client().inviteOwner(family, credentials.email);
+    await assert.rejects(client().inviteMember(family, credentials.email, 'owner'), /unconfirmed/);
+    const {invitationCode: invitation} = await client().inviteMember(family, credentials.email, 'owner');
     await assert.rejects(client().acceptInvitation(invitation), /unconfirmed/);
     await client().acceptInvitation(invitation);
     assert.deepEqual(replies, ['false', 'true', 'false', 'true']);

@@ -19,11 +19,12 @@ function matches(entry: Reading, match: ReturnType<typeof matchWords>, issue?: F
   return match([entry.name, entry.id, entry.entity, issue?.reason, entry.zones?.map(zoneName).join(' ')].join(' '));
 }
 
-export function PropertyList({homes, busy, loaded, select}: {
+export function PropertyList({homes, busy, loaded, select, join}: {
   homes: Property[];
   busy: boolean;
   loaded: boolean;
   select: (home: Property) => void;
+  join: () => void;
 }) {
   const [term, setTerm] = useState('');
   const query = term.trim();
@@ -47,10 +48,16 @@ export function PropertyList({homes, busy, loaded, select}: {
         {`${visible.length} of ${homes.length} properties`}
       </Text>}
     </View>}
-    ListEmptyComponent={<Text style={styles.label}>
-      {busy ? 'Loading properties…' : !loaded ? 'Property list unavailable. Check the connection and refresh.' :
-        !homes.length ? 'No properties are available.' : 'No matching properties.'}
-    </Text>}
+    ListEmptyComponent={<View>
+      <Text style={styles.label}>
+        {busy ? 'Loading properties…' : !loaded ? 'Property list unavailable. Check the connection and refresh.' :
+          !homes.length ? 'No properties are available.' : 'No matching properties.'}
+      </Text>
+      {!busy && loaded && !homes.length && !query && <>
+        <Text style={styles.note}>Join a household with an invitation from its Owner, or add a property in Studio.</Text>
+        <Button title="Accept invitation" onPress={join}/>
+      </>}
+    </View>}
     renderItem={({item}) => <Button
       title={`${item.name} · ${item.role} · last check ${item.edgeOnline ? 'online' : 'offline'} · ${item.id}`}
       disabled={busy} onPress={() => select(item)}/>}

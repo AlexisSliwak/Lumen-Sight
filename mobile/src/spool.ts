@@ -1,7 +1,8 @@
 import {Buffer} from 'buffer';
 import {
   checkedBase64,
-  decodeWithEncoding,
+  decode,
+  type EncodedChunk,
   encode,
   hashEncoded,
   randomId,
@@ -515,11 +516,18 @@ export class Spool {
       }
     });
   }
-  readChunk(
+  async readChunk(
     pass: Pick<Pass, 'capture_id'>,
     frame: Frame,
     index: number,
   ): Promise<Uint8Array> {
+    return decode((await this.readChunkEncoded(pass, frame, index)).base64);
+  }
+  readChunkEncoded(
+    pass: Pick<Pass, 'capture_id'>,
+    frame: Frame,
+    index: number,
+  ): Promise<EncodedChunk> {
     return this.serial.run(async () => {
       if (frame.cipher_version !== 'device-aes-gcm-v1')
         throw new Error('Unsupported capture encryption.');
@@ -528,7 +536,7 @@ export class Spool {
       const sealed = await this.readEncoded(ROOT + c.file);
       if (!sealed || (await hashEncoded(this.native, sealed)) !== c.sealed_sha256)
         throw new CaptureIntegrityError('Encrypted capture integrity failure.');
-      const {encoded, bytes} = decodeWithEncoding(
+      const base64 = checkedBase64(
         await this.native.invoke('crypto.decrypt', {
           input: sealed,
           associated_data: encode(
@@ -536,12 +544,15 @@ export class Spool {
           ),
         }),
       );
+      // The HTTP bridge accepts this same canonical encoding. Check its
+      // decoded length without allocating and re-encoding an entire chunk.
+      const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
       if (
-        bytes.length !== c.plain_bytes ||
-        (await hashEncoded(this.native, encoded)) !== c.plain_sha256
+        base64.length / 4 * 3 - padding !== c.plain_bytes ||
+        (await hashEncoded(this.native, base64)) !== c.plain_sha256
       )
         throw new CaptureIntegrityError('Capture integrity failure.');
-      return bytes;
+      return {base64};
     });
   }
   acknowledge(

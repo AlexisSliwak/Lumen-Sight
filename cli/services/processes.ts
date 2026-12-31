@@ -259,6 +259,8 @@ export class ApplicationProcesses {
       options.editorStartupGraceMilliseconds ?? 750;
   }
 
+  get editorOpen() { return this.#children.size !== 0; }
+
   launchEditor(args: readonly string[] = []): Promise<void> {
     return new Promise((resolveLaunch, rejectLaunch) => {
       const child = this.#spawnProcess(this.#editorPath, args, {

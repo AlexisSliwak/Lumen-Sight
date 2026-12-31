@@ -537,6 +537,8 @@ private:
 // Compile once per snapshot. Adjacent occupied cells within a chunk merge into
 // axis-aligned cuboids only when their material matches; unobserved gaps remain clear.
 [[nodiscard]] std::vector<Obstacle> occupiedVoxelObstacles(const SpatialWorld& world);
+// Optical material for camera and eye rays. Editing and picking still include glass.
+[[nodiscard]] std::optional<Material> sightMaterial(EntityKind kind);
 [[nodiscard]] Obstacle obstacleForSurface(const SurfacePrimitive& surface);
 [[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
 [[nodiscard]] bool validateManagedConfiguration(

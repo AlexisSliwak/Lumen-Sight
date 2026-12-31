@@ -170,9 +170,9 @@ Compose starts PostgreSQL 17, Redis 8, Silo object storage and the control
 plane. It also creates the bucket. Check readiness on port 8787.
 
 ```text
-http://localhost:8787/healthz
-http://localhost:8787/readyz
-http://localhost:8787/api/v2/openapi.json
+http://127.0.0.1:8787/healthz
+http://127.0.0.1:8787/readyz
+http://127.0.0.1:8787/api/v2/openapi.json
 ```
 
 All credentials in `server/docker-compose.yml` are development-only. Do not
@@ -212,8 +212,11 @@ docker compose -f server/docker-compose.yml \
 
 ### Railway
 
-`server/railway.json` selects `server/Dockerfile`, `/readyz`, and bounded
-restart behavior.
+Use the repository root as the build context. `server/railway.json` selects
+`server/Dockerfile`, `/readyz`, and bounded restart behavior. The dependency
+stage fills the pnpm store. The production stage uses that store with
+`--offline --frozen-lockfile` because Railway rejects network flags on
+Dockerfile build steps.
 
 Provision:
 
@@ -446,6 +449,42 @@ under the persistent edge data volume. Only set `LUMEN_WORLD_PATH` together
 with `LUMEN_EDGE_HOME_ID` when explicitly seeding a standalone/development
 edge with an operator-provided project.
 
+### Standalone seed and emergency pause
+
+For a standalone test, use a separate Compose project with an empty data
+volume and a free local port. Clear the pairing code, expected property
+ID and cloud credentials. Set `LUMEN_EDGE_HOME_ID` to the project home
+ID and `LUMEN_WORLD_PATH` to the path **inside** the container. Mount the
+complete schema-v3 directory read-only. For example, set the container
+path to `/seed/home.lumenworld` and add the following service volume
+in a private Compose override.
+
+```yaml
+services:
+  edge:
+    volumes:
+      - /srv/lumen/example.lumenworld:/seed/home.lumenworld:ro
+```
+
+Keep the base data, model and TLS mounts. Pass both files using the
+usual `-f edge/compose.yaml -f /path/to/seed-override.yaml` options and
+a distinct project name. The initial seed must validate before a local
+Shadow home is created. Keep the seed available across restarts until
+there is a saved local revision. A saved revision takes precedence.
+A managed claim or a released identity needs a different data directory.
+
+For emergency control, set `LUMEN_EDGE_ACTIVE_LEASE=false` and recreate
+the edge service. The controller drops its persisted lease and refuses
+new grants for the life of the process, including after reconnects.
+Lights can stay on. This does not stop camera capture. To restore normal
+operation, remove the setting, recreate the service and wait for a valid
+coordinator lease. Verify applied mode and fixture reports before
+activation. Leave the value empty for normal operation. Only explicit
+simulation accepts `true`. Values are case-sensitive. A misspelling stops
+startup so the controller cannot silently ignore an emergency stop.
+
+### Managed publication and replacement
+
 Managed editor saves use the protected per-home local binding. The edge
 validates and activates the staged project, advances the expected revision,
 persists its offline-outbox archive, and then calls
@@ -462,6 +501,11 @@ edge-signed release attestation to the control plane with an optimistic
 revision, and removes the local binding only after cloud revocation succeeds.
 The control plane refuses a replacement pairing while the old lease remains
 claimed, preventing two property agents from acting as the writer.
+If the coordinator did not confirm release, retry the same release with
+the old controller reachable. A confirmed release ends lighting authority
+and cloud publication. Local camera capture can continue. Stop the old
+controller separately in **Services** or stop the specific edge Compose
+service on its host, then verify it has stopped. Preserve the data volume.
 
 The Compose file uses host networking because ONVIF multicast discovery does
 not work reliably through an ordinary Docker bridge. Restrict the host
@@ -489,11 +533,16 @@ the same host and port. Use either:
 The certificate must contain the DNS name or IP used by the phone and be
 trusted by Android/iOS. Never disable certificate verification in the app.
 
-Use **Property edge → Bind local edge**. Enter the trusted local HTTPS address and administrator token. The desktop app verifies cloud authorization and the local home before storing the binding in protected session storage. Choose **Pair a phone**.
+Use **Controller → Bind local edge**. Enter the trusted local HTTPS address
+and administrator token. The desktop verifies authorization and the local
+home before storing the binding in protected session storage. The desktop
+default `https://127.0.0.1:7341`, localhost and wildcard addresses cannot
+be used to pair a separate phone. Bind the exact origin reachable by
+both devices, then choose **Pair a phone** for a fresh code.
 
 The output includes the advertised endpoint, one-time code, expiry, and edge
-fingerprint. The operator enters the endpoint and code in **Map -> Pair Local
-Edge** and compares the fingerprint. The phone proves Ed25519 key possession
+fingerprint. The operator enters the endpoint and code in **Map → Local pairing → Pair local
+edge** and compares the fingerprint. The phone proves Ed25519 key possession
 and receives a capture-only token for that home.
 
 The underlying authenticated route is

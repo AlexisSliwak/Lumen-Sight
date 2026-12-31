@@ -128,7 +128,11 @@ export interface EdgeStatus {
   observedAtUnixMs: number;
   diagnostic: string;
   /** Absent on older senders. A live socket alone never renews this deadline. */
-  leaseExpiresAtUnixMs?: number | undefined;
+  leaseExpiresAtUnixMs?:
+    | number
+    | undefined;
+  /** Last unclaimed offer, never authority to control a property. */
+  pairingExpiresAtUnixMs?: number | undefined;
 }
 
 export interface CameraStatus {
@@ -196,6 +200,15 @@ export interface LightRuntimeState {
   wallSwitchReturn?: string | undefined;
 }
 
+/** Coordinator receipts are separate from controller observations. */
+export interface OccupancyCorrection {
+  correctionId: string;
+  sectionId: string;
+  requestedCount: number;
+  worldRevision: number;
+  status: string;
+}
+
 export interface RuntimeSnapshot {
   homeId: string;
   worldRevision: number;
@@ -212,6 +225,7 @@ export interface RuntimeSnapshot {
   lifecycleStatus?: string | undefined;
   appliedConfigRevision?: number | undefined;
   lifecycleError?: string | undefined;
+  occupancyCorrections: OccupancyCorrection[];
 }
 
 export interface RuntimeEvent {
@@ -880,6 +894,7 @@ function createBaseEdgeStatus(): EdgeStatus {
     observedAtUnixMs: 0,
     diagnostic: "",
     leaseExpiresAtUnixMs: undefined,
+    pairingExpiresAtUnixMs: undefined,
   };
 }
 
@@ -908,6 +923,9 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
     }
     if (message.leaseExpiresAtUnixMs !== undefined) {
       writer.uint32(64).sint64(message.leaseExpiresAtUnixMs);
+    }
+    if (message.pairingExpiresAtUnixMs !== undefined) {
+      writer.uint32(72).sint64(message.pairingExpiresAtUnixMs);
     }
     return writer;
   },
@@ -983,6 +1001,14 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
           message.leaseExpiresAtUnixMs = longToNumber(reader.sint64());
           continue;
         }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.pairingExpiresAtUnixMs = longToNumber(reader.sint64());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1005,6 +1031,7 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
     message.observedAtUnixMs = object.observedAtUnixMs ?? 0;
     message.diagnostic = object.diagnostic ?? "";
     message.leaseExpiresAtUnixMs = object.leaseExpiresAtUnixMs ?? undefined;
+    message.pairingExpiresAtUnixMs = object.pairingExpiresAtUnixMs ?? undefined;
     return message;
   },
 };
@@ -1755,6 +1782,100 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
   },
 };
 
+function createBaseOccupancyCorrection(): OccupancyCorrection {
+  return { correctionId: "", sectionId: "", requestedCount: 0, worldRevision: 0, status: "" };
+}
+
+export const OccupancyCorrection: MessageFns<OccupancyCorrection> = {
+  encode(message: OccupancyCorrection, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.correctionId !== "") {
+      writer.uint32(10).string(message.correctionId);
+    }
+    if (message.sectionId !== "") {
+      writer.uint32(18).string(message.sectionId);
+    }
+    if (message.requestedCount !== 0) {
+      writer.uint32(24).uint32(message.requestedCount);
+    }
+    if (message.worldRevision !== 0) {
+      writer.uint32(32).uint64(message.worldRevision);
+    }
+    if (message.status !== "") {
+      writer.uint32(42).string(message.status);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): OccupancyCorrection {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseOccupancyCorrection();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.correctionId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.sectionId = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.requestedCount = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.worldRevision = longToNumber(reader.uint64());
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.status = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  create(base?: DeepPartial<OccupancyCorrection>): OccupancyCorrection {
+    return OccupancyCorrection.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<OccupancyCorrection>): OccupancyCorrection {
+    const message = createBaseOccupancyCorrection();
+    message.correctionId = object.correctionId ?? "";
+    message.sectionId = object.sectionId ?? "";
+    message.requestedCount = object.requestedCount ?? 0;
+    message.worldRevision = object.worldRevision ?? 0;
+    message.status = object.status ?? "";
+    return message;
+  },
+};
+
 function createBaseRuntimeSnapshot(): RuntimeSnapshot {
   return {
     homeId: "",
@@ -1771,6 +1892,7 @@ function createBaseRuntimeSnapshot(): RuntimeSnapshot {
     lifecycleStatus: undefined,
     appliedConfigRevision: undefined,
     lifecycleError: undefined,
+    occupancyCorrections: [],
   };
 }
 
@@ -1817,6 +1939,9 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
     }
     if (message.lifecycleError !== undefined) {
       writer.uint32(114).string(message.lifecycleError);
+    }
+    for (const v of message.occupancyCorrections) {
+      OccupancyCorrection.encode(v!, writer.uint32(122).fork()).join();
     }
     return writer;
   },
@@ -1940,6 +2065,14 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
           message.lifecycleError = reader.string();
           continue;
         }
+        case 15: {
+          if (tag !== 122) {
+            break;
+          }
+
+          message.occupancyCorrections.push(OccupancyCorrection.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1970,6 +2103,7 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
     message.lifecycleStatus = object.lifecycleStatus ?? undefined;
     message.appliedConfigRevision = object.appliedConfigRevision ?? undefined;
     message.lifecycleError = object.lifecycleError ?? undefined;
+    message.occupancyCorrections = object.occupancyCorrections?.map((e) => OccupancyCorrection.fromPartial(e)) || [];
     return message;
   },
 };

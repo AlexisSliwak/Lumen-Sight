@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {applyRecords, droppedRows, recordChanges, type RecordsPatch} from '../control-records.js';
+import {applyRecords, droppedRows, recordChanges, replacedCommand, type RecordsPatch} from '../control-records.js';
 import {
   appendAudit, appendEdgeCommand, appendReceipt, ControlRepository, emptyControlState,
-  findEdgeCommand, findReceipt, hasPendingEdgeCommand, MemoryEventBus, MemoryStatePersistence,
+  edgeCommandPayloadDigest, findEdgeCommand, findReceipt, firstPendingEdgeCommand, hasPendingEdgeCommand,
+  MemoryEventBus, MemoryStatePersistence, updatePendingEdgeCommand,
   readOnlyCollection,
   type AuditRecord, type ControlState, type EdgeCommandRecord, type HomeRecord, type IdempotencyRecord,
 } from '../store.js';
@@ -45,6 +46,110 @@ function seeded(rows: number): ControlState {
     idempotency: Array.from({length: rows}, (_, index) => receipt(index)),
   };
 }
+
+function pendingCommand(key: string, writer = 'a'): EdgeCommandRecord {
+  return {edgeId: 'edge-' + writer, homeId: 'home-' + writer, idempotencyKey: key,
+    expectedConfigRevision: 1, dispatchStarted: false,
+    command: {action: 'light.hold', payload: {id: 'light-' + key}},
+    createdAt: stamp, completedAt: null, result: null};
+}
+
+test('reserving and completing a command keeps immutable retries, exact patches and queue order', async () => {
+  const state = seeded(0);
+  state.edgeCommands.push(pendingCommand('first', 'b'), pendingCommand('first'), pendingCommand('second'));
+  const {persistence, repository} = await open(state);
+  const dispatch = (edge = 'edge-a') => repository.edgeDispatch([edge], 1).get(edge)?.commands[0];
+  const before = dispatch();
+  assert.equal(before?.dispatchStarted, false);
+  await repository.mutateEdge('edge-a', draft => {
+    assert.equal(findEdgeCommand(draft, 'edge-b', 'first'), undefined);
+    assert.equal(firstPendingEdgeCommand(draft, 'edge-b', 'home-b'), undefined);
+  });
+  await repository.mutateEdge('edge-a', draft => {
+    const first = firstPendingEdgeCommand(draft, 'edge-a', 'home-a');
+    assert.ok(first);
+    assert.equal(first.idempotencyKey, 'first');
+    updatePendingEdgeCommand(draft, first, {dispatchStarted: true});
+  });
+  const reserved = persistence.last;
+  replay(reserved);
+  assert.deepEqual(reserved.patch.entries.map(r => [r.collection, r.ordinal]), [['edgeCommands', 2]]);
+  assert.equal(droppedRows(reserved.next.edgeCommands, reserved.prior.edgeCommands), undefined);
+  assert.equal(reserved.prior.edgeCommands[2]?.dispatchStarted, false);
+  assert.equal(dispatch()?.dispatchStarted, true);
+  assert.equal(dispatch('edge-b')?.dispatchStarted, false);
+  await repository.mutateEdge('edge-a', draft => {
+    const first = findEdgeCommand(draft, 'edge-a', 'first');
+    assert.ok(first?.dispatchStarted);
+    updatePendingEdgeCommand(draft, first, {completedAt: later, result: {ok: false, message: 'rejected'}});
+  });
+  const settled = persistence.last;
+  replay(settled);
+  assert.deepEqual(settled.patch.entries.map(r => [r.collection, r.ordinal]), [['edgeCommands', 2]]);
+  assert.equal(replacedCommand(settled.next.edgeCommands, settled.prior.edgeCommands), 2);
+  assert.equal(replacedCommand(settled.next.edgeCommands, reserved.prior.edgeCommands), undefined);
+  assert.equal(droppedRows(settled.next.edgeCommands, settled.prior.edgeCommands), undefined);
+  assert.deepEqual(settled.prior.edgeCommands[2]?.command.payload, {id: 'light-first'});
+  assert.equal(settled.prior.edgeCommands[2]?.completedAt, null);
+  assert.deepEqual(settled.next.edgeCommands[2]?.result, {ok: false});
+  assert.equal(settled.next.edgeCommands[2]?.command.payload, null);
+  assert.equal(dispatch()?.idempotencyKey, 'second');
+  assert.equal(dispatch('edge-b')?.idempotencyKey, 'first');
+  await repository.mutateCommand('home-a', draft => {
+    const first = findEdgeCommand(draft, 'edge-a', 'first');
+    assert.equal(first?.completedAt, later);
+    assert.equal(first?.payloadDigest, edgeCommandPayloadDigest({id: 'light-first'}));
+    appendEdgeCommand(draft, pendingCommand('third'));
+  });
+  replay(persistence.last);
+  assert.equal(dispatch()?.idempotencyKey, 'second');
+});
+
+test('mixed queue edits fall back to the scoped list and keep other writers intact', async () => {
+  const state = seeded(0);
+  state.edgeCommands.push(pendingCommand('same'), pendingCommand('same', 'b'), pendingCommand('tail'));
+  const {persistence, repository} = await open(state);
+  const foreign = persistence.last.next.edgeCommands[2];
+  assert.ok(foreign);
+  await assert.rejects(repository.mutateEdge('edge-a', draft => {
+    updatePendingEdgeCommand(draft, foreign, {dispatchStarted: true});
+  }), /current property queue/);
+  await repository.mutateEdge('edge-a', draft => {
+    const head = findEdgeCommand(draft, 'edge-a', 'same');
+    assert.ok(head);
+    updatePendingEdgeCommand(draft, head, {dispatchStarted: true});
+    const staged = findEdgeCommand(draft, 'edge-a', 'same');
+    assert.ok(staged?.dispatchStarted);
+    assert.equal(head.dispatchStarted, false);
+    updatePendingEdgeCommand(draft, staged, {completedAt: later, result: {ok: true}});
+    assert.equal(firstPendingEdgeCommand(draft, 'edge-a', 'home-a')?.idempotencyKey, 'tail');
+    draft.edgeCommands.splice(2, 0, pendingCommand('repair'));
+  });
+  replay(persistence.last);
+  const {prior, next} = persistence.last;
+  assert.equal(replacedCommand(next.edgeCommands, prior.edgeCommands), undefined);
+  assert.deepEqual(next.edgeCommands.map(row => row.idempotencyKey), ['command', 'same', 'same', 'repair', 'tail']);
+  assert.equal(next.edgeCommands[2], foreign);
+  assert.equal(repository.edgeDispatch(['edge-a'], 1).get('edge-a')?.commands[0]?.idempotencyKey, 'repair');
+});
+
+test('duplicate keys preserve the first receipt and a rejection commits no speculative changes', async () => {
+  const state = seeded(0);
+  state.edgeCommands.push(pendingCommand('command'), pendingCommand('later'));
+  const {persistence, repository} = await open(state);
+  const last = persistence.last;
+  await assert.rejects(repository.mutateEdge('edge-a', draft => {
+    const earlier = findEdgeCommand(draft, 'edge-a', 'command');
+    assert.equal(earlier?.completedAt, stamp);
+    const pending = firstPendingEdgeCommand(draft, 'edge-a', 'home-a');
+    assert.ok(pending && pending !== earlier);
+    updatePendingEdgeCommand(draft, pending, {dispatchStarted: true});
+    assert.equal(draft.edgeCommands[1]?.dispatchStarted, true);
+    throw new Error('discard this attempt');
+  }), /discard this attempt/);
+  assert.equal(persistence.last, last);
+  assert.equal(repository.edgeDispatch(['edge-a'], 1).get('edge-a')?.commands[0]?.dispatchStarted, false);
+});
 
 interface Commit {readonly prior: ControlState; readonly next: ControlState; readonly patch: RecordsPatch}
 

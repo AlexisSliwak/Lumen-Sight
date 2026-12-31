@@ -8,13 +8,15 @@ interface EncodedFrame {
   snapshotPayload?: Uint8Array;
 }
 
-// The binary contract omits viewer-specific home metadata. Only lease
-// and camera freshness can change without a new immutable home record.
+// The binary contract omits viewer-specific home metadata. Device health,
+// leases and pairing offers can expire without changing the stored home.
 function sameEvidence(prior: RuntimeSnapshot, current: RuntimeSnapshot): boolean {
   return prior.homeId === current.homeId && prior.eventSequence === current.eventSequence &&
     prior.worldRevision === current.worldRevision && prior.configRevision === current.configRevision &&
     prior.lights === current.lights && prior.zones === current.zones && prior.occupancy === current.occupancy &&
-    prior.edge.state === current.edge.state && prior.cameras.length === current.cameras.length &&
+    prior.occupancyCorrections === current.occupancyCorrections &&
+    prior.edge.state === current.edge.state && prior.edge.pairingExpiresAt === current.edge.pairingExpiresAt &&
+    prior.cameras.length === current.cameras.length &&
     current.cameras.every((camera, i) =>
       camera.cloudInferenceActive === prior.cameras[i]?.cloudInferenceActive);
 }

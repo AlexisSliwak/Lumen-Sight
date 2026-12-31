@@ -529,7 +529,8 @@ Supported keys:
 | `editor_snap_axes` | Enabled snap axes in canonical order, such as `xz` or `xyz` |
 | `editor_vertex` | Exact vertex position: `id:index:x,y,z` |
 | `editor_action` | Last transform decision: `transformed`, `rotated`, `scaled`, `snapped`, `cancelled`, or `rejected` |
-| `zone_visual` | Editor viewport state treatment: `zone:off`, `zone:pending_on`, `zone:on`, or `zone:pending_off` |
+| `zone_visual` | Simulation zone display state `zone:off`, `zone:pending_on`, `zone:on` or `zone:pending_off` |
+| `editor_zone_visual` | The same state names for a zone in the authored editor frame, for example `desk:on` |
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 
@@ -585,6 +586,8 @@ A synthetic scenario never dispatches a hardware command.
   and eye origins, posture fields, uncertainty and conflicting cameras.
 - `scenarios/20_sight_apertures.sim` tests a concave wall, a 50 mm slot and
   an adjustable 64-edge screen that blocks and restores the sightline.
+  The authored editor checks cover sight through a closed window and the
+  blocking effect of an overlapping solid wall.
   `scenarios/21_sight_uncertainty.sim` checks sensor loss, recovery and
   exact off deadlines. `scenarios/22_zone_posture.sim` checks the timers
   for several people with clear, blocked and uncertain sightlines.

@@ -208,6 +208,47 @@ test('a calibration lost during processing is reported separately from a stream 
   assert.equal(value.current()?.healthIssue, 'calibration_missing');
 });
 
+for (const result of ['success', 'failure', 'replacement'] as const) {
+  test(`the first cloud attempt needs a confirmed response from the current source (${result})`, async t => {
+    const value = await fixture(t, true);
+    const pending = deferred<readonly PoseDetection[]>();
+    value.infer(async () => {throw new Error('Local model unavailable');});
+    const worker = t.mock.method(value.cloudInference, 'infer', async () => await pending.promise);
+    await value.send(200);
+    assert.equal(worker.mock.callCount(), 1);
+    assert.equal(value.current()?.state, 'degraded');
+    assert.equal(value.current()?.healthIssue, 'inference_failed');
+    assert.equal(value.current()?.cloudFallbackActive, false);
+    if (result === 'replacement') {
+      const previous = value.current();
+      assert.ok(previous);
+      value.store.upsertCamera({...previous, secretRef: 'replacement'});
+    }
+    if (result === 'failure') pending.reject(new Error('Worker unavailable'));
+    else pending.resolve([]);
+    await settle();
+    assert.equal(value.current()?.cloudFallbackActive, result === 'success');
+    if (result === 'failure') assert.equal(value.current()?.healthIssue, 'cloud_failed');
+    if (result === 'replacement') assert.equal(value.current()?.secretRef, 'replacement');
+  });
+}
+
+test('revoking a previously confirmed worker result clears it before the next reply', async t => {
+  const value = await fixture(t, true);
+  value.infer(async () => {throw new Error('Local model unavailable');});
+  await value.send(200);
+  assert.equal(value.current()?.cloudFallbackActive, true);
+  const pending = deferred<readonly PoseDetection[]>();
+  const worker = t.mock.method(value.cloudInference, 'infer', async () => await pending.promise);
+  await value.send(400);
+  assert.equal(worker.mock.callCount(), 1);
+  await value.runtime.setCameraCloudFallback('home', 'camera', false, 'revoke-confirmed-worker', 0);
+  assert.equal(value.current()?.cloudFallbackActive, false);
+  pending.resolve([]);
+  await settle();
+  assert.equal(value.current()?.cloudFallbackActive, false);
+});
+
 test('cloud processing failure clears active fallback and reports its own cause', async t => {
   const value = await fixture(t, true);
   value.infer(async () => {throw new Error('local unavailable');});
@@ -286,7 +327,7 @@ for (const restore of [false, true]) {
     });
     await value.send(200);
     const signal = await requested.promise;
-    assert.equal(value.current()?.cloudFallbackActive, true);
+    assert.equal(value.current()?.cloudFallbackActive, false, 'consent and an in-flight request do not prove processing');
     await value.runtime.setCameraCloudFallback('home', 'camera', false, 'revoke-cloud', 0);
     assert.equal(signal.aborted, true);
     if (restore) await value.runtime.setCameraCloudFallback('home', 'camera', true, 'approve-again', 1);

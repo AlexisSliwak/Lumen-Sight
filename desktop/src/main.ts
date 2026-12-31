@@ -7,6 +7,7 @@ import {clearPlacements, loadPlacement, restorePlacement, savePlacement} from '.
 import {feedbackUrl, releasesUrl} from '../../shared/releases';
 import {SettingsDesk} from './settings-desk';
 import {checkPairingExpiry} from './controller-setup';
+import type {HomeLiveSubscription} from '../../dist/cli/services/home-live-stream.js';
 import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioSnapshot, StudioState} from './contracts';
 import {ServiceDesk} from './services';
 
@@ -15,7 +16,7 @@ const nightly = /^\d+\.\d+\.\d+-nightly\.\d{12}\.\d+$/u.test(version);
 const productName = nightly ? 'LumenSight Nightly' : 'LumenSight';
 const icon = join(__dirname, nightly ? 'icon-nightly.png' : 'icon-stable.png');
 app.setName(productName);
-if (process.platform === 'win32') app.setAppUserModelId(nightly ? 'io.lumensight.studio.nightly' : 'io.lumensight.studio');
+if (process.platform === 'win32') app.setAppUserModelId('io.lumensight.studio');
 // The editor and its private services inherit the same release channel.
 process.env.LUMEN_STUDIO_VERSION = version;
 if (nightly) {
@@ -168,7 +169,7 @@ async function saveJson(win: BrowserWindow, name: string, contents: string): Pro
 
 async function start() {
   if (process.platform === 'darwin') app.dock?.setIcon(icon);
-  const {createDesktopRuntime, decodeDesktopRequest} = await import('../../dist/cli/desktop-service.js');
+  const {createDesktopRuntime, decodeDesktopRequest, temporaryReadFailure} = await import('../../dist/cli/desktop-service.js');
   await Promise.all([serve(session.fromPartition('study'), true), serve(session.fromPartition('studio'), false)]);
   const runtime = await createDesktopRuntime(undefined, {
     saveJson: (name, archive) => saveJson(win, name, archive),
@@ -177,14 +178,19 @@ async function start() {
   if (version !== runtime.version) throw new Error('Desktop and engine versions disagree.');
   const {workspace} = runtime;
   const win = windowFor(false);
+  let activeChanges = 0;
   const settings = new SettingsDesk(win, nightly ? dirname(runtime.paths.config) : runtime.paths.config,
     runtime.paths.cache, version, (name, contents) => saveJson(win, name, contents), () => {
       clearPlacements(app.getPath('userData'));
       resetWindow(win);
       resetWindow(study);
+    }, () => {
+      if (runtime.editorOpen) throw new Error('Save your layouts and close the editor before restarting Studio.');
+      if (study && !study.isDestroyed()) throw new Error('Close Light study when you’re finished with it, then retry.');
+      if (activeChanges) throw new Error('Wait for the current workspace or service change to finish, then retry.');
     });
   const desk = new ServiceDesk(win, runtime.paths.config, version);
-  let subscription: {stop(): void} | undefined;
+  let subscription: HomeLiveSubscription | undefined;
   let activeHome = '';
   let connection: HomeLiveConnectionState = 'stopped';
   let last: RuntimeSnapshot | undefined;
@@ -223,6 +229,7 @@ async function start() {
     subscription = runtime.property(home).streamHome(home, snapshot, {
       onSnapshot(next) {
         if (home !== activeHome) return;
+        if (last?.edge.id !== next.edge.id || last.home.role !== next.home.role) monitor = undefined;
         last = next;
         latest ??= setTimeout(() => {
           latest = undefined;
@@ -244,7 +251,13 @@ async function start() {
           event.senderFrame.url !== base) return {ok:false, message:'Open the desktop studio to continue.'};
       // Reading the last published settings is safe while another window holds the write lock.
       const readSettings = channel === 'settings' && values[0] === 'read';
+      if (pending && (channel === 'plan' || channel === 'sight')) {
+        return {ok:true, value:{temporarilyUnavailable:'Waiting for the previous controller read.'}};
+      }
       if (pending && !readSettings) return {ok:false, message:'Wait for the current request to finish.'};
+      if (settings.restarting && !readSettings) return {ok:false, message:'Studio is restarting.'};
+      const changing = ['workspace', 'pause', 'restore', 'operate', 'railway', 'edge-setup', 'edge-rebind', 'open'].includes(channel);
+      if (changing) ++activeChanges;
       if (!readSettings) pending = true;
       const home = activeHome;
       const watched = subscription;
@@ -252,10 +265,16 @@ async function start() {
       // operator-facing failures as values and reject only inside the preload.
       try { return {ok:true, value:await handler(...values)}; }
       catch (error) {
+        if ((channel === 'plan' || channel === 'sight') && temporaryReadFailure(error)) {
+          return {ok:true, value:{temporarilyUnavailable:error.message}};
+        }
         if (subscription === watched) checkAccess(home, error);
         return {ok:false, message:error instanceof Error ? error.message : 'Could not complete the request.'};
       }
-      finally { if (!readSettings) pending = false; }
+      finally {
+        if (!readSettings) pending = false;
+        if (changing) --activeChanges;
+      }
     });
   }
   handle('settings', (action, value) => settings.request(action, value));
@@ -274,13 +293,19 @@ async function start() {
     try {
       const page = await workspace.request(key, home, target, fields);
       const snapshot = workspace.lastSnapshot;
+      if (key === 'bind' || key === 'release') monitor = undefined;
       if (!page.signedIn && wasSignedIn) desk.forgetRailway();
       if (!page.home || page.home !== activeHome) stop();
       if (snapshot && (snapshot !== prior || !subscription)) {
         // A live event may arrive while the overview HTTP response is in flight.
         if (!last || last.homeId !== snapshot.homeId ||
             (snapshot.eventSequence >= last.eventSequence && snapshot.configRevision >= last.configRevision &&
-             snapshot.worldRevision >= last.worldRevision)) watch(snapshot);
+             snapshot.worldRevision >= last.worldRevision)) {
+          const refreshed = key === 'select' || key === 'create' || key === 'start'
+            ? undefined : subscription?.refreshAtCursor?.(snapshot);
+          if (refreshed) last = refreshed;
+          else watch(snapshot);
+        }
       }
       return {version, page, connection, ...(last && page.home === last.homeId ? roomState(last) : {})};
     } catch (error) {
@@ -297,9 +322,11 @@ async function start() {
     if (!testing && !win.isVisible()) throw new Error('Return to the room to resume live sight.');
     if (!monitor || monitor.home !== home || performance.now() >= monitor.expires) {
       const watched = subscription;
+      const writer = last?.edge.id;
       const read = await client.openSightMonitor(home);
       // An Owner may have signed out or switched rooms during the capability check.
-      if (!watched || watched !== subscription || activeHome !== home) throw new Error('Reopen the sight monitor.');
+      if (!watched || watched !== subscription || activeHome !== home || !writer || last?.edge.id !== writer ||
+          last.home.role !== 'owner') throw new Error('Reopen the sight monitor.');
       monitor = {home, expires: performance.now() + 55_000, read};
     }
     const current = monitor;
@@ -369,6 +396,7 @@ async function start() {
       bind: async (endpoint: string, token: string) => {
         if (runtime.property(home, true) !== client) throw new Error('The account changed. Reconnect the controller.');
         await client.connectLocalEdge(home, endpoint, token);
+        if (activeHome === home) monitor = undefined;
       },
     };
   }

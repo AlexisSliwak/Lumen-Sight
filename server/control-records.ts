@@ -94,6 +94,21 @@ export function appendedFrom(next: readonly object[]): readonly object[] | undef
   return known?.dropped === 0 ? known.prior.deref() : undefined;
 }
 
+// A single command can change in place without moving any ordinal. This is
+// separate from append lineage, which proves every retained row is unchanged.
+const replacements = new WeakMap<readonly object[], {prior: WeakRef<readonly object[]>; index: number}>();
+
+export function recordCommandReplacement(
+  next: ControlState['edgeCommands'], prior: ControlState['edgeCommands'], index: number,
+): void {
+  replacements.set(next, {prior: new WeakRef(prior), index});
+}
+
+export function replacedCommand(next: readonly object[], prior: readonly object[]): number | undefined {
+  const change = replacements.get(next);
+  return change?.prior.deref() === prior ? change.index : undefined;
+}
+
 function journal(value: string): value is Journal {
   return value === 'audit' || value === 'idempotency';
 }
@@ -142,8 +157,10 @@ export function recordChanges(base: ControlState, state: ControlState): RecordsP
     }
     if (next.length < prior.length) patch.trim.push({collection, owner: '', first: 0, end: next.length});
     if (collection === 'homes') continue;
-    const start = droppedRows(next, prior) === 0 && next.length >= prior.length ? prior.length : 0;
-    for (let ordinal = start; ordinal < next.length; ++ordinal) {
+    const replacement = collection === 'edgeCommands' ? replacedCommand(next, prior) : undefined;
+    const start = replacement ?? (droppedRows(next, prior) === 0 ? prior.length : 0);
+    const end = replacement === undefined ? next.length : replacement + 1;
+    for (let ordinal = start; ordinal < end; ++ordinal) {
       const body = next[ordinal];
       if (body !== undefined && changed(prior[ordinal], body)) {
         patch.entries.push({collection, owner: '', ordinal, body});

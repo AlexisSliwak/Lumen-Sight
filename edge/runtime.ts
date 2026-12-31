@@ -48,6 +48,7 @@ export interface RuntimeOptions {
   readonly cloud?: CloudLink;
   readonly ffmpegPath?: string;
   readonly pairedHomeId?: string;
+  readonly leaseDisabled?: boolean;
 }
 
 export interface HomeAssistantPort {
@@ -244,6 +245,7 @@ export class EdgeRuntime {
   readonly #cameraFrames = new Map<string, number>();
   readonly #cloudRequests = new Map<string, {camera: EdgeCamera; controller: AbortController}>();
   readonly #awaitingDemand = new Set<string>();
+  readonly #recoveringAuto = new Map<string, Set<string>>();
   readonly #idleCheckpoints = new Map<string, IdleCheckpoint>();
   #stableFrame: StableFrame | undefined;
   // A pending-off zone can sustain a lamp, but cannot initiate a physical ON.
@@ -262,6 +264,7 @@ export class EdgeRuntime {
   readonly #liveObservations = new Map<string, symbol>();
   #cloudConnected = false;
   #outboxWakePending = false;
+  readonly #leaseDisabled: boolean;
   #activeLease = false;
   #core: CoreControlPort | undefined;
   #stopped = false;
@@ -275,6 +278,8 @@ export class EdgeRuntime {
     this.#homeAssistant = options.homeAssistant;
     this.#cloud = options.cloud;
     this.#store.bindAuthority(this.#edgeId);
+    this.#leaseDisabled = options.leaseDisabled === true;
+    if (this.#leaseDisabled && !this.authorityReleased) this.#store.setActiveLease(false);
     this.#activeLease = !this.authorityReleased && options.store.activeLease();
     for (const home of this.listHomes()) this.#awaitingDemand.add(home.id);
     this.#cloud?.on('connected', () => {
@@ -333,6 +338,7 @@ export class EdgeRuntime {
     this.#confirmation = undefined;
     this.#commandAttempts.clear();
     this.#pendingCommands.clear();
+    this.#recoveringAuto.clear();
   }
 
   get authorityGeneration(): number {
@@ -363,7 +369,7 @@ export class EdgeRuntime {
   }
 
   setActiveLease(active: boolean): void {
-    if (this.authorityReleased || (active && this.#stopped)) return;
+    if (this.authorityReleased || (active && (this.#stopped || this.#leaseDisabled))) return;
     this.#store.setActiveLease(active);
     if (active !== this.#activeLease) {
       for (const home of this.listHomes()) this.#awaitingDemand.add(home.id);
@@ -1567,7 +1573,7 @@ export class EdgeRuntime {
       this.#idleCheckpoints.set(homeId, idle);
     }
     this.#updateSight(homeId, worldRevision, demands);
-    if (dispatch) this.#dispatchZoneDemand(homeId, updated);
+    if (dispatch) this.#dispatchZoneDemand(homeId, updated, freshEvidence);
     if (freshEvidence && this.#holds.size) this.#releaseEmptyRooms(homeId, occupancy, demands);
   }
 
@@ -1586,14 +1592,15 @@ export class EdgeRuntime {
   ): Promise<readonly EdgeLight[]> {
     this.#requiredHome(homeId);
     const frame = this.#store.transaction(() => this.#stageZoneDemand(homeId, demands, true));
-    this.#dispatchZoneDemand(homeId, frame);
+    this.#dispatchZoneDemand(homeId, frame, true);
     return frame.lights;
   }
 
   #dispatchZoneDemand(homeId: string, {lights, heldOnly}: {
     lights: readonly EdgeLight[]; heldOnly: ReadonlySet<string>;
-  }): void {
+  }, freshEvidence: boolean): void {
     // Install the physical gate only after the entire SQLite frame committed.
+    if (freshEvidence) this.#recoveringAuto.delete(homeId);
     this.#heldOnly.set(homeId, heldOnly);
     if (this.#stopped || !this.#activeLease || (!lights.length && !this.#awaitingDemand.has(homeId))) return;
     if (this.#requiredHome(homeId).lifecycle !== 'active') return;
@@ -1633,6 +1640,7 @@ export class EdgeRuntime {
     const updated: EdgeLight[] = [];
     const heldOnly = new Set<string>();
     const priorHolds = this.#heldOnly.get(homeId);
+    const recovering = this.#recoveringAuto.get(homeId);
     const reconcile = this.#awaitingDemand.has(homeId) && this.#activeLease &&
       !this.#stopped && this.#requiredHome(homeId).lifecycle === 'active';
     for (const previous of this.#store.lights(homeId)) {
@@ -1641,7 +1649,7 @@ export class EdgeRuntime {
         if (reconcile) updated.push(previous);
         continue;
       }
-      if (!freshEvidence && previous.lastReason === 'resume_auto') continue;
+      if (!freshEvidence && (previous.lastReason === 'resume_auto' || recovering?.has(previous.id))) continue;
       let desiredOn = false;
       let live = false;
       let reason = 'no_active_zone';
@@ -1660,7 +1668,7 @@ export class EdgeRuntime {
       }
       if (desiredOn && !live) heldOnly.add(previous.id);
       if (desiredOn === previous.desiredOn && reason === previous.lastReason) {
-        if (reconcile || (live && priorHolds?.has(previous.id))) updated.push(previous);
+        if (reconcile || recovering?.has(previous.id) || (live && priorHolds?.has(previous.id))) updated.push(previous);
         continue;
       }
       const light: EdgeLight = {
@@ -1739,7 +1747,7 @@ export class EdgeRuntime {
     this.#liveObservations.set(state.entityId, observation);
     try {
       await this.#applyLightState(state, () => generation === this.#haGeneration &&
-        this.#liveObservations.get(state.entityId) === observation);
+        this.#liveObservations.get(state.entityId) === observation, 'live');
     } finally {
       if (this.#liveObservations.get(state.entityId) === observation) {
         this.#liveObservations.delete(state.entityId);
@@ -1747,7 +1755,9 @@ export class EdgeRuntime {
     }
   }
 
-  async #applyLightState(state: HaLightState, current: () => boolean, readback = false): Promise<void> {
+  async #applyLightState(
+    state: HaLightState, current: () => boolean, source: 'catalog' | 'live' | 'readback' = 'catalog',
+  ): Promise<void> {
     for (const home of this.listHomes()) {
       if (this.#stopped || !current()) return;
       const light = this.#store.lightByEntity(home.id, state.entityId);
@@ -1795,7 +1805,7 @@ export class EdgeRuntime {
         // ON/OFF/ON can all precede the first ON event. Count superseded
         // transitions without queuing reports. An authoritative readback can
         // settle the target even when HA coalesced the intervening events.
-        if (atTarget && pending.awaitingReport && (readback || pending.superseded < 2)) {
+        if (atTarget && pending.awaitingReport && (source === 'readback' || pending.superseded < 2)) {
           this.#clearRetry(state.entityId);
         } else {
           pending.superseded -= 1;
@@ -1805,6 +1815,20 @@ export class EdgeRuntime {
       } else if (external) {
         this.#clearRetry(state.entityId);
         this.#trackHold(updated);
+      }
+      if (!known) this.#recoveringAuto.get(home.id)?.delete(updated.id);
+      if (source === 'live' && updated.managed && known && actualOn !== updated.desiredOn &&
+          (light.reportedState === 'unavailable' || light.reportedState === 'unknown') &&
+          !pending && !this.#retryTimers.has(state.entityId)) {
+        // A single lamp can rejoin while HA stays online. Wait for new Auto
+        // evidence, but a current explicit hold needs no camera observations.
+        if (updated.overrideMode === 'auto') {
+          const recovering = this.#recoveringAuto.get(home.id) ?? new Set<string>();
+          recovering.add(updated.id);
+          this.#recoveringAuto.set(home.id, recovering);
+        } else if (updated.overrideMode === 'forced_on' || updated.overrideMode === 'forced_off') {
+          void this.#sendDesiredIfActive(home.id, updated.id).catch(reportRuntimeFailure);
+        }
       }
       if (updated.managed) {
         await this.#core?.reported(
@@ -2047,7 +2071,8 @@ export class EdgeRuntime {
       light.overrideMode === 'external_override' ||
       (typeof light.overrideUntil === 'number' && light.overrideUntil <= Date.now()) ||
       (light.overrideMode === 'auto' &&
-        (this.#awaitingDemand.has(homeId) || light.lastReason === 'resume_auto' ||
+        (this.#awaitingDemand.has(homeId) || this.#recoveringAuto.get(homeId)?.has(lightId) ||
+          light.lastReason === 'resume_auto' ||
           (light.desiredOn && this.#heldOnly.get(homeId)?.has(lightId))))
     ) {
       return;
@@ -2140,7 +2165,7 @@ export class EdgeRuntime {
       if (generation === this.#haGeneration && !batch.touched.has(light.entityId) &&
           state?.connected && (state.reportedState === (light.desiredOn ? 'on' : 'off') ||
             this.#pendingCommands.get(light.entityId)?.superseded)) {
-        await this.#applyLightState(state, ownsDeadline, true).catch(reportRuntimeFailure);
+        await this.#applyLightState(state, ownsDeadline, 'readback').catch(reportRuntimeFailure);
         if (!ownsDeadline()) return;
       }
     }

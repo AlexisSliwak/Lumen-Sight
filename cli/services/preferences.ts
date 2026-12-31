@@ -1,5 +1,4 @@
-import {randomUUID} from 'node:crypto';
-import {mkdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, stat} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {
   channelName, checkInterval, defaults, maximumPreferenceBytes, preferences, savedPreferences,
@@ -8,7 +7,9 @@ import {
 import {runningChannel} from '../../shared/releases.js';
 import {updateIdentity, type UpdateService, type UpdateState} from './update-service.js';
 import {updateStatusText} from './diagnostics.js';
-import {acquireDirectory} from './directory-lock.js';
+import type {PreparedRestart} from './managed-update.js';
+import type {UpdateCandidate} from './update-source.js';
+import {acquireDirectory, writeLockedFile} from './directory-lock.js';
 
 interface Saved {
   readonly value: Preferences;
@@ -48,6 +49,10 @@ interface Options {
   readonly source: string;
   readonly version: string;
   readonly updater: (channel: Channel) => Pick<UpdateService, 'check' | 'install'>;
+  readonly restore?: (channel: Channel, signal: AbortSignal) => Promise<UpdateState | undefined>;
+  readonly prepareRestart?: (candidate: UpdateCandidate, path: string, signal: AbortSignal,
+    progress: (percent: number) => void) => Promise<PreparedRestart>;
+  readonly result?: () => Promise<{status: string} | undefined>;
   readonly interval?: number;
 }
 
@@ -64,6 +69,9 @@ export class DesktopPreferences {
   #progress = '';
   #state: UpdateState | undefined;
   #warning = '';
+  #dismissedWarning = '';
+  #result = '';
+  #prepared: PreparedRestart | undefined;
 
   constructor(options: Options) {
     this.#file = join(options.config, 'preferences.json');
@@ -72,7 +80,7 @@ export class DesktopPreferences {
 
   get downloads() { return this.#saved.downloads; }
   get editKey() { return editKey(this.#saved); }
-  get busy() { return !!this.#request; }
+  get busy() { return !!this.#request || !!this.#prepared; }
   get value() { return this.#saved.value; }
   get state() { return this.#state; }
   get source() { return this.#options.source; }
@@ -85,14 +93,16 @@ export class DesktopPreferences {
   }
   get status() {
     return this.#progress || this.#warning || (this.#checking ? 'Checking for updates…' :
-      this.#state ? updateStatusText(this.#state) : 'No check this session.');
+      this.#state ? updateStatusText(this.#state) : this.#result || 'No check this session.');
   }
 
   get summary() {
     const offer = this.#state;
     const notice = this.value.updateNotifications && offer?.status === 'available' &&
       offer.version !== this.#saved.dismissed ? 'Update available · ' + channelName(this.value.channel) + ' v' + offer.version : '';
-    return {running: this.running, ask: !this.#saved.answered, notice, warning: this.#warning,
+    return {running: this.running, ask: !this.#saved.answered, notice,
+      warning: this.#warning === this.#dismissedWarning ? '' : this.#warning,
+      restartReady: !!this.#prepared, outcome: this.#result,
       source: this.source, checking: this.busy, automatic: this.value.automaticChecks,
       connectionAlerts: this.value.connectionNotifications, automationAlerts: this.value.automationNotifications};
   }
@@ -100,8 +110,26 @@ export class DesktopPreferences {
   async launch() {
     try { this.#saved = await load(this.#file); }
     catch { this.#saved = fresh; this.#warning = damaged; }
+    this.#result = (await this.#options.result?.())?.status ?? '';
     this.#schedule();
     if (this.value.automaticChecks) void this.check(true);
+    else this.#restore();
+  }
+
+  #restore() {
+    if (!this.#options.restore || this.busy || this.#warning) return;
+    const request = this.#request = new AbortController();
+    this.#progress = 'Verifying postponed update…';
+    void this.#options.restore(this.value.channel, request.signal).then(state => {
+      if (!request.signal.aborted) this.#state = state;
+    }).catch(() => {
+      if (!request.signal.aborted) this.#warning = 'Could not verify the postponed installer. Check for updates and download it again.';
+    }).finally(() => {
+      if (this.#request === request) {
+        this.#request = undefined;
+        this.#progress = '';
+      }
+    });
   }
 
   #schedule() {
@@ -120,6 +148,8 @@ export class DesktopPreferences {
   cancel() {
     ++this.#generation;
     this.#checking = false;
+    this.#prepared?.cancel();
+    this.#prepared = undefined;
     this.#request?.abort();
     this.#request = undefined;
     this.#progress = '';
@@ -150,7 +180,29 @@ export class DesktopPreferences {
 
   async reset() { await this.#update(() => ({...fresh, answered: true}), true); }
 
+  async finishRestart(safe: boolean): Promise<boolean> {
+    const restart = this.#prepared;
+    if (!restart) return false;
+    this.#prepared = undefined;
+    try {
+      const saved = await load(this.#file);
+      if (!safe || saved.value.channel !== this.value.channel) {
+        this.#warning = 'Update postponed. Save your layout, finish any open forms and return to Settings to restart.';
+        restart.cancel();
+        return false;
+      }
+      await restart.apply();
+      return true;
+    } catch {
+      restart.cancel();
+      this.#warning = 'Could not restart. Your editor is still running. Review the selected release and try again.';
+      return false;
+    }
+  }
+
   async dismiss() {
+    if (this.#result) { this.#result = ''; return; }
+    this.#dismissedWarning = this.#warning;
     const offer = this.#state;
     const channel = this.value.channel;
     if (offer?.status === 'available') {
@@ -160,7 +212,6 @@ export class DesktopPreferences {
   }
 
   async #update(change: (current: Saved) => Saved | undefined, reset = false) {
-    const temp = this.#file + '.' + randomUUID() + '.tmp';
     let release;
     try {
       await mkdir(dirname(this.#file), {recursive: true, mode: 0o700});
@@ -170,14 +221,10 @@ export class DesktopPreferences {
         throw error;
       });
       const next = change(current);
-      if (next) {
-        await writeFile(temp, JSON.stringify(next), {flag: 'wx', mode: 0o600});
-        await rename(temp, this.#file);
-      }
+      if (next) await writeLockedFile(this.#file, JSON.stringify(next));
       this.#apply(next ?? current, reset);
       return !!next;
     } catch {
-      await rm(temp, {force: true}).catch(() => {});
       throw new Error(saveError);
     } finally {
       await release?.();
@@ -187,7 +234,8 @@ export class DesktopPreferences {
   #apply(next: Saved, reset: boolean) {
     const previous = this.#saved;
     this.#saved = next;
-    this.#warning = '';
+    // Dismissing a banner must leave its instructions available in Settings.
+    if (reset || editKey(previous) !== editKey(next)) this.#warning = '';
     const changedChannel = reset || previous.value.channel !== next.value.channel;
     const changedChecks = previous.value.automaticChecks !== next.value.automaticChecks;
     if (changedChannel) {
@@ -199,6 +247,7 @@ export class DesktopPreferences {
     if (changedChannel || changedChecks) {
       this.#schedule();
       if (next.value.automaticChecks) void this.check(true);
+      else if (changedChannel && !reset) this.#restore();
     }
     if (next.downloads && !previous.downloads) this.#prefetch();
   }
@@ -207,6 +256,7 @@ export class DesktopPreferences {
     if (this.busy || (automatic && !this.value.automaticChecks)) return;
     const request = this.#request = new AbortController();
     this.#automatic = automatic;
+    this.#dismissedWarning = '';
     const generation = this.#generation;
     this.#checking = true;
     try {
@@ -220,6 +270,11 @@ export class DesktopPreferences {
       const channel = this.value.channel;
       const state = await this.#options.updater(channel).check(request.signal);
       if (generation !== this.#generation) return;
+      // A receipt may keep Later visible offline. Installation still requires
+      // the source to confirm the reviewed release and its compatibility.
+      const pending = state.status === 'unavailable' ?
+        await this.#options.restore?.(channel, request.signal).catch(() => undefined) : undefined;
+      if (generation !== this.#generation) return;
       const saved = await load(this.#file);
       if (generation !== this.#generation) return;
       this.#saved = saved;
@@ -227,8 +282,8 @@ export class DesktopPreferences {
         this.#state = undefined;
         return;
       }
-      this.#state = state;
-      this.#warning = '';
+      this.#state = pending ?? state;
+      this.#warning = pending ? 'Saved update available. Check your connection to verify it again before restarting.' : '';
     } catch {
       if (generation === this.#generation) {
         this.#state = undefined;
@@ -275,6 +330,9 @@ export class DesktopPreferences {
 
   async #transfer(offer: Extract<UpdateState, {status: 'available'}>, open: boolean,
     automatic: boolean, controller: AbortController) {
+    this.#warning = '';
+    this.#dismissedWarning = '';
+    this.#result = '';
     const channel = this.value.channel;
     const permitted = async () => {
       const saved = await load(this.#file);
@@ -288,7 +346,19 @@ export class DesktopPreferences {
       });
     }, 1000);
     try {
+      const prepare = this.#options.prepareRestart;
       const result = await this.#options.updater(channel).install({
+        ...(prepare && open ? {prepareRestart: async (candidate, path) => {
+          this.#progress = 'Preparing a verified recovery package…';
+          const restart = await prepare(candidate, path, controller.signal, percent => {
+            if (this.#request === controller) this.#progress = 'Recovery package · ' + percent + '%';
+          });
+          if (!await permitted().catch(() => false) || this.#request !== controller) {
+            restart.cancel();
+            throw new Error('The update was postponed. Review your preferences before restarting.');
+          }
+          this.#prepared = restart;
+        }} : {}),
         signal: controller.signal,
         reviewed: updateIdentity(offer.candidate),
         requireCached: open,
@@ -297,7 +367,13 @@ export class DesktopPreferences {
           if (controller === this.#request) this.#progress = updateStatusText(state);
         },
       });
-      if (controller === this.#request) this.#state = result;
+      if (controller === this.#request) {
+        if (this.#prepared) this.#state = offer;
+        else if (open && result.status === 'unavailable') {
+          this.#state = offer;
+          this.#warning = 'Could not recheck this release. Check the connection to your update source and retry.';
+        } else this.#state = result;
+      }
     } finally {
       clearInterval(watch);
     }

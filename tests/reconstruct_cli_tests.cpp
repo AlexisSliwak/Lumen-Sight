@@ -438,6 +438,49 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "Extra empty depth must not invalidate sufficient evidence with stable poses");
         }
+        // Many empty blocks after a valid prefix must not keep votes or
+        // evidence from a previous use of the same worker's accumulator.
+        const auto committed = readText(world / "chunks" / "voxels.lvx");
+        const auto firstResponse = readText(result);
+        lumen::WorldProjectStore::save(world, store.snapshot());
+        writeManifest(manifest, depth, false, nullptr, emptyDepth, 30, 1027);
+        if (std::system(command.c_str()) != 0 || readText(result) != firstResponse
+            || readText(world / "chunks" / "voxels.lvx") != committed) {
+            throw std::runtime_error("Reused blocks must preserve evidence and exact voxel output");
+        }
+
+        // Every slot first sees a different size and calibration. A cached
+        // ray or range scale from those empty frames must not affect the next block.
+        lumen::WorldProjectStore::save(world, store.snapshot());
+        {
+            std::ofstream frames(manifest, std::ios::trunc);
+            for (int frame = 0; frame < 286; ++frame) {
+                const bool warmup = frame < 256;
+                // Match the original capture's three-second span across its 30 useful samples.
+                const auto tick = frame == 285 ? 286 : frame;
+                frames << "FRAME " << static_cast<std::int64_t>(tick) * 100'000'000LL
+                       << (warmup ? " 1 1 4 16 16 4 16 5 12 1.5 7.5 " : " 1 1 8 8 32 8 8 8 8 3.5 3.5 ")
+                       << "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 "
+                       << std::quoted((warmup ? emptyDepth : depth).string()) << '\n';
+            }
+        }
+        if (std::system(command.c_str()) != 0 || readText(result) != firstResponse
+            || readText(world / "chunks" / "voxels.lvx") != committed) {
+            throw std::runtime_error("A calibration change must invalidate worker sampling caches");
+        }
+
+        // A late error must wake blocked producers and discard the partial merge.
+        lumen::WorldProjectStore::save(world, store.snapshot());
+        const auto missing = temporary.path / "missing.float32";
+        writeManifest(manifest, depth, false, nullptr, missing, 519, 1027);
+        requireInputFailure("depth frame is unavailable");
+        // The first frame of the last block has an invalid pose. The earlier
+        // missing file must win even if the later worker finishes first.
+        writeManifest(manifest, depth, false, nullptr, missing, 519, 520);
+        std::ofstream(manifest, std::ios::app)
+            << "FRAME 52000000000 1 1 8 8 32 8 8 8 8 3.5 3.5 "
+            << "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " << std::quoted(depth.string()) << '\n';
+        requireInputFailure("depth frame is unavailable");
         std::cout << "Native reconstruction CLI smoke test passed\n";
         return 0;
     } catch (const std::exception& error) {

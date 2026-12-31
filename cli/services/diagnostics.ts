@@ -92,6 +92,13 @@ export async function collectStatus(options: {
   };
 }
 
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+const nodeSupported = Number.isInteger(nodeMajor) && nodeMajor >= 24;
+
+export function startupReady(status: LumenStatus) {
+  return status.editor.ready && status.guide.ready && nodeSupported;
+}
+
 export async function credentialCheck(
   provider: SessionProtector = createPlatformSessionProtector(),
 ): Promise<PayloadCheck> {
@@ -125,11 +132,9 @@ export async function collectDoctor(options: {
     options.sourceName ?? readableManifest(options.paths.updateFeed),
     credentialCheck(options.credentials),
   ]);
-  const major = Number(process.versions.node.split('.')[0]);
-  const nodeSupported = Number.isInteger(major) && major >= 24;
   return {
     ...status,
-    healthy: status.editor.ready && status.guide.ready && nodeSupported && credentials.ready,
+    healthy: startupReady(status) && credentials.ready,
     credentials,
     node: {
       version: process.versions.node,

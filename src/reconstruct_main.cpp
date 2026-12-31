@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -15,7 +15,10 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -361,106 +364,111 @@ struct FusedCapture {
     lumen::VoxelGrid voxels;
 };
 
-FusedCapture integrateCapture(const Options& options) {
-    const std::vector<MappingFrame> frames =
-        loadFrames(options.frames);
-    std::size_t poseQualifiedFrames{};
-    std::uint32_t qualifiedFrames{};
+struct BlockEvidence {
+    std::size_t poseQualified{};
+    std::uint32_t qualified{};
     double confidenceSum{};
-    std::int64_t firstTimestamp =
-        std::numeric_limits<std::int64_t>::max();
-    std::int64_t lastTimestamp =
-        std::numeric_limits<std::int64_t>::min();
+    std::int64_t firstTimestamp{std::numeric_limits<std::int64_t>::max()};
+    std::int64_t lastTimestamp{std::numeric_limits<std::int64_t>::min()};
 
-    // Fixed block size guarantees identical merge order and bit-exact TSDF
-    // sums regardless of the host CPU core count.
+    void merge(const BlockEvidence& other) {
+        poseQualified += other.poseQualified;
+        qualified += other.qualified;
+        confidenceSum += other.confidenceSum;
+        firstTimestamp = std::min(firstTimestamp, other.firstTimestamp);
+        lastTimestamp = std::max(lastTimestamp, other.lastTimestamp);
+    }
+};
+
+BlockEvidence integrateBlock(
+    std::span<const MappingFrame> frames, std::uint64_t revision,
+    lumen::SparseTsdfFusion& fusion, RangeScaleCache& scaleCache) {
+    BlockEvidence evidence;
+    for (const auto& source : frames) {
+        if (!source.metricDepth || source.poseConfidence < 0.80) continue;
+        const lumen::Pose pose = cameraPose(source.transform);
+        ++evidence.poseQualified;
+        lumen::CameraIntrinsics calibration = intrinsics(source);
+        const auto depth = readDepthSamples(source, calibration, scaleCache);
+        calibration.principalX =
+            static_cast<double>(source.depthWidth) - calibration.principalX;
+        if (fusion.integrateSamples(depth, pose, calibration, revision) == 0U) continue;
+        ++evidence.qualified;
+        evidence.confidenceSum += source.poseConfidence;
+        evidence.firstTimestamp = std::min(evidence.firstTimestamp, source.timestampNs);
+        evidence.lastTimestamp = std::max(evidence.lastTimestamp, source.timestampNs);
+    }
+    return evidence;
+}
+
+FusedCapture integrateCapture(const Options& options) {
+    const auto frames = loadFrames(options.frames);
+    BlockEvidence evidence;
+
+    // Keep the block boundaries and reduction order independent of scheduling.
     constexpr std::size_t kFramesPerBlock = 8U;
+    // hardware_concurrency can report the whole host inside a small controller.
+    constexpr std::size_t kMaxWorkers = 32U;
     const unsigned int hwThreads = std::thread::hardware_concurrency();
     const std::size_t blockCount = (frames.size() + kFramesPerBlock - 1U) / kFramesPerBlock;
     const std::size_t workerCount =
         (frames.size() >= kFramesPerBlock * 2U && hwThreads > 1U)
-            ? std::min<std::size_t>(blockCount, hwThreads)
+            ? std::min<std::size_t>({blockCount, hwThreads, kMaxWorkers})
             : 1U;
 
     lumen::SparseTsdfFusion fusion;
     if (workerCount <= 1U) {
         RangeScaleCache scaleCache;
-        for (const MappingFrame& source : frames) {
-            if (!source.metricDepth || source.poseConfidence < 0.80) continue;
-            const lumen::Pose pose = cameraPose(source.transform);
-            ++poseQualifiedFrames;
-            lumen::CameraIntrinsics calibration = intrinsics(source);
-            const auto depth = readDepthSamples(source, calibration, scaleCache);
-            calibration.principalX =
-                static_cast<double>(source.depthWidth) - calibration.principalX;
-            const std::size_t integratedRays = fusion.integrateSamples(
-                depth, pose, calibration, options.worldRevision);
-            if (integratedRays == 0U) continue;
-            ++qualifiedFrames;
-            confidenceSum += source.poseConfidence;
-            firstTimestamp = std::min(firstTimestamp, source.timestampNs);
-            lastTimestamp = std::max(lastTimestamp, source.timestampNs);
-        }
+        evidence = integrateBlock(frames, options.worldRevision, fusion, scaleCache);
     } else {
-        struct BlockOutput {
+        // Each lane owns one block. The caller consumes them in input order,
+        // then unlocks the slot for reuse with its existing calibration caches.
+        struct Slot {
             lumen::SparseTsdfFusion fusion;
-            std::size_t poseQualified{};
-            std::uint32_t qualified{};
-            double confidenceSum{};
-            std::int64_t firstTimestamp{std::numeric_limits<std::int64_t>::max()};
-            std::int64_t lastTimestamp{std::numeric_limits<std::int64_t>::min()};
+            BlockEvidence evidence;
             std::exception_ptr failure;
+            std::mutex mutex;
+            std::condition_variable_any changed;
+            bool ready{};
         };
-        std::vector<BlockOutput> blocks(blockCount);
-        std::atomic<std::size_t> nextBlock{0U};
-        std::vector<std::thread> workers;
+        std::vector<Slot> slots(workerCount);
+        // Destroy workers before slots. A late read or merge failure must also
+        // wake producers waiting for a block that will never be consumed.
+        std::vector<std::jthread> workers;
         workers.reserve(workerCount);
-        for (std::size_t w = 0; w < workerCount; ++w) {
-            workers.emplace_back([&]() {
+        for (std::size_t lane = 0; lane < workerCount; ++lane) {
+            workers.emplace_back([&, lane](std::stop_token stop) {
                 RangeScaleCache scaleCache;
-                for (;;) {
-                    const std::size_t b = nextBlock.fetch_add(1U, std::memory_order_relaxed);
-                    if (b >= blockCount) break;
-                    auto& out = blocks[b];
-                    const std::size_t begin = b * kFramesPerBlock;
-                    const std::size_t end = std::min(frames.size(), begin + kFramesPerBlock);
+                auto& slot = slots[lane];
+                for (auto b = lane; b < blockCount; b += workerCount) {
+                    std::unique_lock lock(slot.mutex);
+                    if (!slot.changed.wait(lock, stop, [&] { return !slot.ready; })
+                        || stop.stop_requested()) return;
+                    const auto begin = b * kFramesPerBlock;
+                    const auto count = std::min(kFramesPerBlock, frames.size() - begin);
                     try {
-                        for (std::size_t idx = begin; idx < end; ++idx) {
-                            const MappingFrame& source = frames[idx];
-                            if (!source.metricDepth || source.poseConfidence < 0.80) continue;
-                            const lumen::Pose pose = cameraPose(source.transform);
-                            ++out.poseQualified;
-                            lumen::CameraIntrinsics calibration = intrinsics(source);
-                            const auto depth = readDepthSamples(source, calibration, scaleCache);
-                            calibration.principalX =
-                                static_cast<double>(source.depthWidth) - calibration.principalX;
-                            const std::size_t integratedRays = out.fusion.integrateSamples(
-                                depth, pose, calibration, options.worldRevision);
-                            if (integratedRays == 0U) continue;
-                            ++out.qualified;
-                            out.confidenceSum += source.poseConfidence;
-                            out.firstTimestamp = std::min(out.firstTimestamp, source.timestampNs);
-                            out.lastTimestamp = std::max(out.lastTimestamp, source.timestampNs);
-                        }
+                        slot.fusion.clear();
+                        slot.evidence = integrateBlock(
+                            std::span(frames).subspan(begin, count),
+                            options.worldRevision, slot.fusion, scaleCache);
                     } catch (...) {
-                        out.failure = std::current_exception();
+                        slot.failure = std::current_exception();
                     }
+                    slot.ready = true;
+                    slot.changed.notify_one();
+                    if (slot.failure) return;
                 }
             });
         }
-        for (auto& worker : workers) worker.join();
-        for (const auto& block : blocks) {
-            if (block.failure) std::rethrow_exception(block.failure);
-        }
-        for (const auto& block : blocks) {
-            fusion.mergeFrom(block.fusion);
-            poseQualifiedFrames += block.poseQualified;
-            qualifiedFrames += block.qualified;
-            confidenceSum += block.confidenceSum;
-            if (block.qualified > 0U) {
-                firstTimestamp = std::min(firstTimestamp, block.firstTimestamp);
-                lastTimestamp = std::max(lastTimestamp, block.lastTimestamp);
-            }
+        for (std::size_t b = 0; b < blockCount; ++b) {
+            auto& slot = slots[b % workerCount];
+            std::unique_lock lock(slot.mutex);
+            slot.changed.wait(lock, [&] { return slot.ready; });
+            if (slot.failure) std::rethrow_exception(slot.failure);
+            fusion.mergeFrom(slot.fusion);
+            evidence.merge(slot.evidence);
+            slot.ready = false;
+            slot.changed.notify_one();
         }
     }
 
@@ -469,19 +477,19 @@ FusedCapture integrateCapture(const Options& options) {
         "capture-reconstruction-" + options.captureId;
     patch.baseRevision = options.worldRevision;
     patch.confidence =
-        qualifiedFrames == 0U
-            ? 0.0 : confidenceSum / qualifiedFrames;
-    patch.qualifiedFrames = qualifiedFrames;
+        evidence.qualified == 0U
+            ? 0.0 : evidence.confidenceSum / evidence.qualified;
+    patch.qualifiedFrames = evidence.qualified;
     patch.evidenceSpanNs =
-        qualifiedFrames > 1U
+        evidence.qualified > 1U
             ? std::max<std::int64_t>(
-                0, lastTimestamp - firstTimestamp)
+                0, evidence.lastTimestamp - evidence.firstTimestamp)
             : 0;
     // This adapter accepts metric depth only. Viewpoint counting is required
     // by the generic policy for monocular evidence, not for these frames.
-    patch.metricDepth = qualifiedFrames > 0U;
-    patch.poseStable = poseQualifiedFrames == frames.size()
-        && poseQualifiedFrames > 0U;
+    patch.metricDepth = evidence.qualified > 0U;
+    patch.poseStable = evidence.poseQualified == frames.size()
+        && evidence.poseQualified > 0U;
     return {std::move(patch), fusion.voxels()};
 }
 

@@ -146,20 +146,33 @@ or finished passes on this phone. Check **Last upload attempt** for each
 finished pass. Choose **Retry this pass** to resume one upload from its
 acknowledged frames. If the frames arrived but the completion receipt is
 missing, choose **Check final result**. In a draft review, switch between
-top, front and side views to check the shape of the scan.
+top, front and side views to check the shape of the scan. During capture,
+the phone shows progress. Review the map after the pass. An applied grid
+guides placement in the editor. Use **Add → Shape → Wall** to define live
+blockers.
 
 ## Review a property in the editor
 
-In the native editor, open **Workspace** and sign in. Select a property
+In the standalone editor, open **Workspace** and sign in. Select a property
 and open **Live status**. Read the applied mode and connection together.
 The historical screenshot below shows Cedar House with an online controller.
 In **Shadow**, the system calculates decisions with physical automation off.
 
-In **Workspace → Overview**, Owners and Managers can choose **Check readiness**.
+The bound model has no Workspace menu. Return to the originating Studio
+window for **Overview → Automation**. In the original standalone **Workspace
+→ Overview**, Owners and Managers can choose **Check readiness**.
 The coordinator lists the checks for that world and configuration. Open a
 listed device or section to inspect it. Use model IDs to find records in the
 editor. Choose **Check again** after repairs. An Owner still needs to review
 the property and confirm **Activate automation**.
+
+In the bound editor, expand a record under **Inspector → Managed Home Schema
+→ Explicit Lights**. Select **Selected property light** and match both
+the Home Assistant entity and property fixture ID before choosing **Bind
+this light**. Under **Light Zones**, review **Fixture mappings**, confirm
+the affected records and publish. This leaves physical enrollment and
+management under your control. To remove an old device, follow
+[Retire a selected light](running-locally.md#retire-a-selected-light).
 
 In **Lights → Assign zones**, filter by name or ID with `Ctrl+F` or `⌘F`.
 Select or clear the matches without changing hidden assignments. **Selected
@@ -191,8 +204,10 @@ In **Cameras**, check the last reported issue and suggested next step.
 In **Occupancy**, an Owner or Manager can choose **Correct count** for
 a confirmed blind section with portal inference. Check the section ID
 and the last reading, enter a whole number from 0 to 10,000 and confirm.
-Choose **Refresh occupancy** to check what the controller reports after
-the request is queued.
+Choose **Refresh occupancy** to check both the correction result and the
+latest count. A rejected correction leaves the count under controller
+control. Review the current value before submitting another change.
 
 Use **Controller** to bind an edge, connect Home Assistant or pair a
-phone. The [setup guide](running-locally.md) walks through a first installation.
+phone. For pairing, bind an HTTPS address trusted and reachable by both
+devices. The [setup guide](running-locally.md) walks through a first installation.

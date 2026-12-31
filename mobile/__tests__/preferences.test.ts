@@ -456,3 +456,197 @@ test.each([true,false])('imported automatic checks cannot change this phone’s 
   expect(next.getSnapshot().value.automaticChecks).toBe(allowed);
   next.dispose();
 });
+
+function signedPhone() {
+  const credentials = memoryCredentials();
+  const installed = {versionCode: 12, signer: 'c'.repeat(64)};
+  const candidate = {...installed, versionCode: 13};
+  const digest = 'a'.repeat(64);
+  const build = release(stable);
+  const read = jest.fn(async () => response({...build, body: androidMarker(candidate) + '\n' + build.body,
+    assets: [...build.assets, {name: androidPackageName(stable), size: 809, state: 'uploaded', digest: 'sha256:' + digest}]}));
+  const invoke = jest.fn(async (operation: string, _args?: Record<string, unknown>): Promise<unknown> => {
+    if (operation === 'update.download' || operation === 'update.cached') return 'ready';
+    if (operation === 'update.install') return 'pending';
+    if (operation === 'update.status') return 'idle';
+    return null;
+  });
+  const launch = async () => {
+    const settings = new PhoneSettings(credentials, read, {installed, native: {invoke}});
+    await settings.initialize();
+    return settings;
+  };
+  return {launch, invoke, credentials, read, digest};
+}
+
+test('a direct download survives Later without consent, blocks during mapping and leaves final approval to Android', async () => {
+  const {launch, invoke, read, digest} = signedPhone();
+  const first = await launch();
+  await first.save(defaults);
+  await first.check();
+  expect(invoke.mock.calls.map(([op]) => op)).toEqual(['update.status']);
+  await first.updateAndroid('install', false);
+  await first.updateAndroid('download', true);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await first.updateAndroid('download', false);
+  expect(invoke).toHaveBeenLastCalledWith('update.download', {version: stable, versionCode: 13, bytes: 809, sha256: digest});
+  first.postpone();
+  expect(first.getSnapshot().delivery).toMatch(/later/);
+  first.dispose();
+  const resumed = await launch();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(resumed.getSnapshot()).toMatchObject({apkPhase: 'ready', update: {version: stable, notes: 'Recover interrupted phone passes.'}});
+  expect(invoke.mock.calls.map(([op]) => op)).toEqual(['update.status', 'update.download', 'update.cached', 'update.status']);
+  const restoredCalls = invoke.mock.calls.length;
+  await resumed.updateAndroid('install', true);
+  expect(invoke).toHaveBeenCalledTimes(restoredCalls);
+  invoke.mockResolvedValueOnce('permission');
+  await resumed.updateAndroid('install', false);
+  expect(resumed.getSnapshot().apkPhase).toBe('permission');
+  await resumed.updateAndroid('permission', false);
+  expect(invoke).toHaveBeenLastCalledWith('update.permission');
+  await resumed.updateAndroid('install', false);
+  expect(resumed.getSnapshot().apkPhase).toBe('pending');
+  const calls = invoke.mock.calls.length;
+  await resumed.updateAndroid('install', false);
+  expect(invoke).toHaveBeenCalledTimes(calls);
+  invoke.mockResolvedValueOnce('cancelled');
+  await resumed.checkInstallation();
+  expect(resumed.getSnapshot()).toMatchObject({apkPhase: 'ready', delivery: expect.stringMatching(/before retrying/)});
+  invoke.mockRejectedValueOnce(new Error('changed file'));
+  await resumed.updateAndroid('install', false);
+  expect(resumed.getSnapshot()).toMatchObject({apkPhase: 'idle', error: expect.stringMatching(/download it again/)});
+  resumed.dispose();
+  const afterFailure = await launch();
+  expect(afterFailure.getSnapshot()).toMatchObject({apkPhase: 'idle', update: null});
+  afterFailure.dispose();
+});
+
+test('a busy response during install cannot evict a verified Android download', async () => {
+  const {launch, invoke, credentials} = signedPhone();
+  const phone = await launch();
+  await phone.check();
+  await phone.updateAndroid('download', false);
+  invoke.mockRejectedValueOnce({code: 'update_busy'});
+  await phone.updateAndroid('install', false);
+  expect(credentials.values.has('lumen_update_stable')).toBe(true);
+  phone.dispose();
+  const resumed = await launch();
+  expect(resumed.getSnapshot().apkPhase).toBe('ready');
+  resumed.dispose();
+});
+
+test('closing the phone UI cancels pending preparation without discarding the Android download', async () => {
+  const {launch, invoke, credentials} = signedPhone();
+  const phone = await launch();
+  await phone.check();
+  await phone.updateAndroid('download', false);
+  const handoff = deferred<string>();
+  invoke.mockReturnValueOnce(handoff.promise);
+  const installing = phone.updateAndroid('install', false);
+  phone.dispose();
+  expect(invoke).toHaveBeenLastCalledWith('update.cancel');
+  handoff.resolve('postponed');
+  await installing;
+  expect(credentials.values.has('lumen_update_stable')).toBe(true);
+});
+
+test.each(['ready', 'permission'])('a busy Android installer keeps the %s receipt available for a safe retry', async phase => {
+  const {launch, invoke, credentials} = signedPhone();
+  const phone = await launch();
+  await phone.check();
+  await phone.updateAndroid('download', false);
+  if (phase === 'permission') {
+    invoke.mockResolvedValueOnce('permission');
+    await phone.updateAndroid('install', false);
+  }
+  const receipt = credentials.values.get('lumen_update_stable');
+  expect(receipt).toBeTruthy();
+  const calls = invoke.mock.calls.length;
+  phone.foreground(false);
+  phone.foreground(true);
+  expect(invoke).toHaveBeenCalledTimes(calls);
+  invoke.mockRejectedValueOnce(Object.assign(new Error('busy'), {code: 'update_busy'}));
+  await phone.updateAndroid('install', false);
+  expect(phone.getSnapshot()).toMatchObject({apkPhase: phase, error: expect.stringMatching(/try again/i)});
+  expect(credentials.values.get('lumen_update_stable')).toBe(receipt);
+  await phone.updateAndroid('install', false);
+  expect(phone.getSnapshot().apkPhase).toBe('pending');
+  phone.foreground(false);
+  invoke.mockResolvedValueOnce('cancelled');
+  phone.foreground(true);
+  await flush();
+  expect(invoke).toHaveBeenLastCalledWith('update.status');
+  expect(phone.getSnapshot().apkPhase).toBe('ready');
+  phone.dispose();
+});
+
+test.each(['postponed', 'pending'])('backgrounding installation respects the final Android session result %s', async outcome => {
+  const {launch, invoke, credentials} = signedPhone();
+  const phone = await launch();
+  await phone.check();
+  await phone.updateAndroid('download', false);
+  const handoff = deferred<string>();
+  invoke.mockReturnValueOnce(handoff.promise);
+  const attempt = phone.updateAndroid('install', false);
+  expect(phone.getSnapshot().apkPhase).toBe('installing');
+  phone.foreground(false);
+  expect(invoke).toHaveBeenLastCalledWith('update.cancel');
+  handoff.resolve(outcome);
+  await attempt;
+  expect(phone.getSnapshot().apkPhase).toBe(outcome === 'pending' ? 'pending' : 'ready');
+  expect(credentials.values.has('lumen_update_stable')).toBe(true);
+  expect(phone.getSnapshot().error).toBe('');
+  phone.dispose();
+});
+
+test('an evicted Android transfer cannot restore a phantom install button or trigger a network request', async () => {
+  const {launch, invoke, credentials, read} = signedPhone();
+  const phone = await launch();
+  await phone.check();
+  await phone.updateAndroid('download', false);
+  phone.dispose();
+  invoke.mockResolvedValueOnce('missing');
+  const next = await launch();
+  expect(next.getSnapshot()).toMatchObject({apkPhase: 'idle', update: null, error: expect.stringMatching(/download/i)});
+  expect(credentials.values.has('lumen_update_stable')).toBe(false);
+  expect(read).toHaveBeenCalledTimes(1);
+  next.dispose();
+});
+
+test.each(['cancel', 'background', 'dispose'])('direct downloads stop on %s and ignore late success', async how => {
+  const {launch, invoke, credentials} = signedPhone();
+  const settings = await launch();
+  await settings.check();
+  const transfer = deferred<string>();
+  invoke.mockReturnValueOnce(transfer.promise);
+  const pending = settings.updateAndroid('download', false);
+  expect(settings.getSnapshot().apkPhase).toBe('downloading');
+  if (how === 'background') settings.foreground(false);
+  else if (how === 'dispose') settings.dispose();
+  else settings.cancelDownload();
+  expect(invoke).toHaveBeenLastCalledWith('update.cancel');
+  transfer.resolve('ready');
+  await pending;
+  expect(credentials.values.has('lumen_update_stable')).toBe(false);
+  if (how !== 'dispose') expect(settings.getSnapshot().apkPhase).toBe('idle');
+  settings.dispose();
+});
+
+test('a postponed Android update belongs to the selected channel and requires compatible data after restart', async () => {
+  const {launch, credentials} = signedPhone();
+  const settings = await launch();
+  await settings.check();
+  await settings.updateAndroid('download', false);
+  await settings.save({...defaults, channel: 'nightly'});
+  expect(settings.getSnapshot()).toMatchObject({update: null, apkPhase: 'idle'});
+  await settings.save(defaults);
+  expect(settings.getSnapshot().apkPhase).toBe('ready');
+  const saved = credentials.values.get('lumen_update_stable');
+  if (!saved) throw new Error('Missing receipt');
+  credentials.values.set('lumen_update_stable', saved.replace('"format":3', '"format":999'));
+  settings.dispose();
+  const next = await launch();
+  expect(next.getSnapshot()).toMatchObject({update: null, apkPhase: 'idle'});
+  next.dispose();
+});

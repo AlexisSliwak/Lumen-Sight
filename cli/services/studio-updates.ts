@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import type {Channel} from '../../shared/preferences.js';
 import {
   assetUrl, dataFormats, desktopPackageName, formatMarker, incompatibleBuild, installerDownloadTimeoutMs, latestRelease, releaseFailure,
-  releaseFrom, releaseHeaders, requireAsset, runningChannel, updateInfo,
+  releaseByVersion, ReleaseError, releaseFrom, releaseHeaders, requireAsset, runningChannel, updateInfo,
   type Release, type ReleaseAsset, type UpdateInfo,
 } from '../../shared/releases.js';
 import {fetchBoundedBytes} from './bounded-http.js';
@@ -19,14 +19,16 @@ export interface DesktopTarget {
   readonly arch: string;
   readonly version: string;
   readonly osRelease?: string;
+  readonly portable?: boolean;
 }
 
 export interface DesktopOffer {
   readonly release: Release;
   readonly installer: ReleaseAsset;
+  readonly portable?: boolean;
   readonly info: UpdateInfo;
 }
-const checkFailed = 'The release did not verify. Delete the incomplete download and get a fresh copy from GitHub Releases.';
+const checkFailed = 'The release did not verify. Keep your current version and check for updates again.';
 const metadataLimit = 64 * 1024;
 
 function packageName(version: string, {platform, arch, osRelease}: DesktopTarget, portable = false) {
@@ -39,14 +41,14 @@ function packageName(version: string, {platform, arch, osRelease}: DesktopTarget
 }
 
 export async function checkDesktop(
-  target: DesktopTarget, channel: Channel, http = fetch, signal?: AbortSignal,
+  target: DesktopTarget, channel: Channel, http = fetch, signal?: AbortSignal, exact?: string,
 ): Promise<DesktopOffer> {
   const request: typeof fetch = (url, options) => {
     signal?.throwIfAborted();
     if (!signal) return http(url, options);
     return http(url, {...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal});
   };
-  const release = await latestRelease(channel, async url => {
+  const read = async (url: string) => {
     try {
       const {response, bytes} = await fetchBoundedBytes(request, url, {headers: releaseHeaders, credentials: 'omit'}, 12_000, 4 * 1024 * 1024);
       if (!response.ok) throw new ReleaseError(releaseFailure(response.status));
@@ -55,15 +57,14 @@ export async function checkDesktop(
       if (error instanceof ReleaseError) throw error;
       throw new Error(releaseFailure(0));
     }
-  });
-  const installer = requireAsset(release, packageName(release.version, target));
+  };
+  const release = exact ? await releaseByVersion(exact, read) : await latestRelease(channel, read);
+  const installer = requireAsset(release, packageName(release.version, target, target.portable));
   for (const name of ['build.json', 'SHA256SUMS']) {
     if (requireAsset(release, name).bytes > metadataLimit) throw new Error(checkFailed);
   }
-  return {release, installer, info: updateInfo(target.version, release, installer)};
+  return {release, installer, ...(target.portable ? {portable: true} : {}), info: updateInfo(target.version, release, installer)};
 }
-
-class ReleaseError extends Error {}
 
 function isMissing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -166,7 +167,7 @@ async function assetResponse(release: Release, asset: ReleaseAsset, signal: Abor
   throw new ReleaseError(checkFailed);
 }
 
-async function* verifiedBytes(release: Release, asset: ReleaseAsset, signal: AbortSignal, http: typeof fetch,
+export async function* verifiedBytes(release: Release, asset: ReleaseAsset, signal: AbortSignal, http: typeof fetch,
   progress?: (percent: number) => void) {
   const reader = (await assetResponse(release, asset, signal, http)).getReader();
   const hash = createHash('sha256');
@@ -174,7 +175,9 @@ async function* verifiedBytes(release: Release, asset: ReleaseAsset, signal: Abo
   let prior = -1;
   try {
     for (;;) {
+      signal.throwIfAborted();
       const chunk = await reader.read();
+      signal.throwIfAborted();
       if (chunk.done) break;
       received += chunk.value.byteLength;
       if (received > asset.bytes) throw new ReleaseError(checkFailed);
@@ -211,7 +214,8 @@ async function extractDesktop(archive: string, directory: string, release: Relea
     env: {LANG: 'C', ...(windows ? {SystemRoot: process.env.SystemRoot} : {PATH: '/usr/bin:/bin'})}};
   const {stdout} = await run(tar, ['-tf', archive], options);
   verifyContents(stdout, folder, mac);
-  await run(tar, ['-xf', archive], options);
+  if (mac) await run('/usr/bin/ditto', ['-x', '-k', archive, directory], options);
+  else await run(tar, ['-xf', archive], options);
   const app = join(directory, folder);
   const binary = mac ? join(app, 'Contents', 'MacOS', 'Electron') : join(app, windows ? 'LumenSight.exe' : 'LumenSight');
   const resources = mac ? join(app, 'Contents', 'Resources') : join(app, 'resources');
@@ -221,11 +225,15 @@ async function extractDesktop(archive: string, directory: string, release: Relea
   return mac ? app : binary;
 }
 
-async function checkedMetadata(offer: DesktopOffer, asset: ReleaseAsset, signal: AbortSignal, http: typeof fetch) {
+async function checkedMetadata(offer: DesktopOffer, asset: ReleaseAsset, signal: AbortSignal, http: typeof fetch, recovery = false) {
   const {release} = offer;
-  if (offer.info.state !== 'available' || release.formats?.desktop !== dataFormats.desktop) {
+  if (offer.info.state !== (recovery ? 'current' : 'available') || release.formats?.desktop !== dataFormats.desktop) {
     throw new ReleaseError(incompatibleBuild);
   }
+  return verifyReleaseMetadata(release, asset, signal, http);
+}
+
+export async function verifyReleaseMetadata(release: Release, asset: ReleaseAsset, signal: AbortSignal, http: typeof fetch) {
   const readMetadata = async (name: string) => {
     const asset = requireAsset(release, name);
     if (asset.bytes > metadataLimit) throw new ReleaseError(checkFailed);
@@ -258,14 +266,14 @@ export interface ReadyInstaller {
   readonly sha256: string;
 }
 
-function updateFolder(cache: string, channel: Channel) {
-  return join(cache, 'studio-update-' + channel);
+function updateFolder(cache: string, channel: Channel, portable = false) {
+  return join(cache, (portable ? 'studio-portable-' : 'studio-update-') + channel);
 }
 
 async function savedInstaller(directory: string, target: DesktopTarget, channel: Channel) {
   const source = await safeMetadata(join(directory, 'ready.json'));
   const release = releaseFrom(JSON.parse(source.toString('utf8')), channel);
-  const installer = requireAsset(release, packageName(release.version, target));
+  const installer = requireAsset(release, packageName(release.version, target, target.portable));
   const info = updateInfo(target.version, release, installer);
   if (info.state === 'blocked') throw new ReleaseError(incompatibleBuild);
   return {info, file: join(directory, installer.name), sha256: installer.sha256};
@@ -274,7 +282,7 @@ async function savedInstaller(directory: string, target: DesktopTarget, channel:
 /** Recheck a postponed package at launch and just before an explicit OS handoff. */
 export async function readyInstaller(cache: string, target: DesktopTarget, channel: Channel, signal?: AbortSignal):
   Promise<ReadyInstaller | undefined> {
-  const directory = updateFolder(cache, channel);
+  const directory = updateFolder(cache, channel, target.portable);
   try {
     if (!(await lstat(directory)).isDirectory()) throw new ReleaseError(checkFailed);
     const ready = await savedInstaller(directory, target, channel);
@@ -292,8 +300,8 @@ export async function readyInstaller(cache: string, target: DesktopTarget, chann
 export async function stageInstaller(offer: DesktopOffer, cache: string, signal: AbortSignal,
   progress: (percent: number) => void, http = fetch): Promise<ReadyInstaller> {
   const {release, installer, info} = offer;
-  if (installer.name !== packageName(release.version, process)) throw new ReleaseError(checkFailed);
-  const directory = updateFolder(cache, release.channel);
+  if (installer.name !== packageName(release.version, process, offer.portable)) throw new ReleaseError(checkFailed);
+  const directory = updateFolder(cache, release.channel, offer.portable);
   const file = join(directory, installer.name);
   const partial = join(directory, 'download.part');
   const receipt = join(directory, 'ready.tmp');
@@ -304,7 +312,7 @@ export async function stageInstaller(offer: DesktopOffer, cache: string, signal:
     await mkdir(directory, {recursive: true, mode: 0o700});
     if (!(await lstat(directory)).isDirectory()) throw new ReleaseError(checkFailed);
     const previous = await savedInstaller(directory,
-      {platform: process.platform, arch: process.arch, version: release.version}, release.channel).catch(() => undefined);
+      {platform: process.platform, arch: process.arch, version: release.version, portable: !!offer.portable}, release.channel).catch(() => undefined);
     // A single Studio instance owns each running profile. Clear only its two
     // interrupted writes, never another build's files or a user-selected folder.
     writing = true;
@@ -321,7 +329,10 @@ export async function stageInstaller(offer: DesktopOffer, cache: string, signal:
     signal.throwIfAborted();
     await rename(partial, file);
     await rename(receipt, join(directory, 'ready.json'));
-    if (previous && previous.file !== file) await rm(previous.file, {force: true}).catch(() => undefined);
+    if (previous && previous.file !== file) {
+      await verifyFile(previous.file, previous.sha256, previous.info.bytes, signal)
+        .then(() => rm(previous.file, {force: true})).catch(() => {});
+    }
     return {info, file, sha256: installer.sha256};
   } catch (error) {
     if (writing) {
@@ -334,14 +345,24 @@ export async function stageInstaller(offer: DesktopOffer, cache: string, signal:
   }
 }
 
-/** The running installation is never replaced. Portable copies are explicitly requested. */
+/** Revalidate the exact published archive before extracting it into private staging. */
+export async function unpackReady(offer: DesktopOffer, file: string, directory: string,
+  signal: AbortSignal, http = fetch) {
+  if (!offer.portable) throw new ReleaseError(checkFailed);
+  const {installer, release} = offer;
+  await checkedMetadata(offer, installer, signal, http);
+  await verifyFile(file, installer.sha256, installer.bytes, signal);
+  return extractDesktop(file, directory, release, signal);
+}
+
+/** Extract a private copy for comparison, without touching the running app. */
 export async function installDesktop(offer: DesktopOffer, destination: string, signal: AbortSignal,
-  progress: (percent: number) => void, http = fetch): Promise<string> {
+  progress: (percent: number) => void, http = fetch, recovery = false): Promise<string> {
   const {release} = offer;
   const archive = requireAsset(release, packageName(release.version, process, true));
   let location: string | undefined;
   try {
-    const {sums, metadata} = await checkedMetadata(offer, archive, signal, http);
+    const {sums, metadata} = await checkedMetadata(offer, archive, signal, http, recovery);
     signal.throwIfAborted();
     location = await mkdtemp(join(destination, 'LumenSight-' + release.version + '-'));
     const archivePath = join(location, archive.name);

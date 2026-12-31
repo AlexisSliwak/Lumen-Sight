@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
-import {access, mkdir, mkdtemp, open, readFile, rm, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
@@ -35,6 +36,7 @@ async function cacheDirectory(): Promise<string> {
   return root;
 }
 
+const installerBytes = Buffer.from('verified installer');
 const candidate: UpdateCandidate = {
   version: '0.8.1',
   artifact: {
@@ -42,8 +44,8 @@ const candidate: UpdateCandidate = {
     arch: 'x64',
     kind: 'msi',
     path: 'lumen.msi',
-    size: 1,
-    sha256: '0'.repeat(64),
+    size: installerBytes.length,
+    sha256: createHash('sha256').update(installerBytes).digest('hex'),
   },
   sourcePath: 'feed/lumen.msi',
 };
@@ -193,8 +195,11 @@ test('update installs recheck, stage, report state, stop services, and hand off'
     },
     stage: async (_candidate, destination, onProgress) => {
       actions.push(`stage:${destination}`);
-      onProgress?.({copiedBytes: 1, totalBytes: 1});
-      return join(destination, '0.8.1', 'lumen.msi');
+      const path = join(destination, '0.8.1', 'lumen.msi');
+      await mkdir(join(destination, '0.8.1'), {recursive: true});
+      await writeFile(path, installerBytes);
+      onProgress?.({copiedBytes: installerBytes.length, totalBytes: installerBytes.length});
+      return realpath(path);
     },
   };
   const installer: InstallerAdapter = {
@@ -244,8 +249,8 @@ test('cancelling after verification retains the staged artifact without handoff'
       actions.push('stage');
       stagedPath = join(destination, '0.8.1', 'lumen.msi');
       await mkdir(join(destination, '0.8.1'), {recursive: true});
-      await writeFile(stagedPath, 'verified installer');
-      return stagedPath;
+      await writeFile(stagedPath, installerBytes);
+      return realpath(stagedPath);
     },
   };
   const service = new UpdateService({

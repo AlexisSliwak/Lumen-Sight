@@ -15,7 +15,7 @@ for dir in . desktop edge mobile guide-site cloud-worker; do
   echo '{"type":"module","version":"1.0.0","packageManager":"pnpm@11.5.1"}' > "$dir/package.json"
 done
 mkdir -p mobile/src shared docs
-for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md; do
+for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,light-overrides,light-selection,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md; do
   echo 'fixture' > "$file"
 done
 cp "$root/shared/releases.ts" shared/releases.ts
@@ -120,7 +120,9 @@ grep -Fq -- '--draft=false --prerelease --latest=false' published
 grep -Fxq verified summary
 phone="publish/LumenSight-Mobile-${RELEASE_TAG#v}-source.tar.gz"
 tar -xOf "$phone" mobile/package.json | grep -Fq "${RELEASE_TAG#v}"
-tar -xOf "$phone" shared/releases.ts | cmp - shared/releases.ts
+for contract in light-overrides light-selection releases; do
+  tar -xOf "$phone" "shared/$contract.ts" | cmp - "shared/$contract.ts"
+done
 node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import {readFile, readdir} from 'node:fs/promises';
@@ -156,7 +158,7 @@ grep -Fq "  $apk" publish/SHA256SUMS
 
 # Refuse to label the tested Electron payload as another architecture or OS.
 mkdir -p packaging 'outputs/desktop/LumenSight Nightly/resources/app'
-cp -r "$root/packaging/studio" "$root/packaging/macos" packaging/
+cp -r "$root/packaging/studio" "$root/packaging/macos" "$root/packaging/WindowsUpgrade.cmake" packaging/
 export LUMEN_RELEASE_TAG=$RELEASE_TAG
 stage() {
   printf '{"productName":"LumenSight Nightly","version":"%s","arch":"%s","platform":"%s"}\n' \
@@ -164,6 +166,10 @@ stage() {
 }
 stage linux
 cmake -S packaging/studio -B match -DLUMEN_ARCH=x64 > configure.log
+# A channel change must replace the same product behind the original shortcut.
+grep -Fxq 'set(CPACK_DEBIAN_PACKAGE_NAME "lumensight-studio")' match/CPackConfig.cmake
+grep -Fxq 'set(CPACK_RPM_PACKAGE_NAME "lumensight-studio")' match/CPackConfig.cmake
+grep -Fxq 'Exec=/opt/lumensight-studio/LumenSight' match/lumensight-studio.desktop
 if cmake -S packaging/studio -B wrong-arch -DLUMEN_ARCH=arm64 > rejected-arch.log 2>&1; then
   echo 'Studio accepted an installer for the wrong CPU.' >&2
   exit 1
@@ -180,7 +186,13 @@ for arch in x64 arm64; do
   stage win32 "$arch"
   cmake -S packaging/studio -B "win-$arch" -DLUMEN_ARCH="$arch" -DCMAKE_SYSTEM_NAME=Windows \
     > "configure-win-$arch.log"
-  grep -Fxq 'set(CPACK_WIX_ROOT_FOLDER_ID "ProgramFiles64Folder")' "win-$arch/CPackConfig.cmake"
+  config="win-$arch/CPackConfig.cmake"
+  grep -Fxq 'set(CPACK_WIX_ROOT_FOLDER_ID "ProgramFiles64Folder")' "$config"
+  grep -Fxq "set(CPACK_PACKAGE_INSTALL_DIRECTORY \"LumenSight/LumenSight Studio $arch\")" "$config"
+  guid=F5EAB8C0-E5D8-4A95-8B10-BFCCB4FCA85E
+  if [[ $arch == arm64 ]]; then guid=D60432AF-C45F-431B-B670-3D4B088F9402; fi
+  grep -Fxq "set(CPACK_WIX_UPGRADE_GUID \"$guid\")" "$config"
+  grep -Fq 'AllowDowngrades="yes"' "win-$arch/packaging/wix.template.in"
 done
 # Productbuild needs a named component to reference in the distribution.
 stage darwin
@@ -190,11 +202,13 @@ cp 'outputs/desktop/LumenSight Nightly/resources/app/package.json' "outputs/desk
 cmake -S packaging/studio -B mac -DLUMEN_ARCH=x64 -DCMAKE_SYSTEM_NAME=Darwin \
   -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_OSX_SYSROOT=/ > configure-mac.log
 cmake --install mac --component Runtime --prefix "$temp/staged" > install-mac.log
-cmp "outputs/desktop/$bundle/package.json" "staged/Applications/$bundle/package.json"
+cmp "outputs/desktop/$bundle/package.json" "staged/Applications/LumenSight.app/Contents/Resources/app/package.json"
+grep -Fxq 'set(CPACK_PRODUCTBUILD_IDENTIFIER "io.lumensight.studio")' mac/CPackConfig.cmake
 grep -Fxq 'set(CPACK_COMPONENTS_ALL "Runtime")' mac/CPackConfig.cmake
 grep -Fxq "set(CPACK_COMPONENT_RUNTIME_PLIST \"$temp/mac/Runtime.plist\")" mac/CPackConfig.cmake
-grep -Fq '<string>Applications/LumenSight Nightly.app</string>' mac/Runtime.plist
+grep -Fq '<string>Applications/LumenSight.app</string>' mac/Runtime.plist
 grep -Fq '<key>BundleIsRelocatable</key><false/>' mac/Runtime.plist
+grep -Fq '<key>BundleIsVersionChecked</key><false/>' mac/Runtime.plist
 # Upgrades retire only known launchers. Keep other tools and user files intact.
 volume="$temp/legacy"
 bash "$root/scripts/ci/stage-legacy-macos.sh" "$volume"

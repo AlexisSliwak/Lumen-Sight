@@ -59,11 +59,13 @@
 - Studio and the phone ask once at launch about automatic GitHub checks.
   Opt in to see available Stable or Nightly releases from the main screen
   at launch and during use. Manual checks and alerts remain independent.
-  Read release notes in the app. Studio can download a verified installer
-  with separate permission. Choose Later to keep it for the next session.
-  Both channels include Studio, standalone editor installers, the offline
-  guide and phone source. Signed
-  Android packages require a configured publisher.
+  Read release notes in the app. Studio and the standalone editor can
+  download updates with separate permission. Choose **Later** to keep the
+  verified package or **Update and Restart** to switch at the same shortcut.
+  Both check startup and attempt recovery if the new version fails.
+  Both channels include installers, the offline guide and phone source.
+  Publisher-signed direct Android builds can download and verify an update
+  in the app, then ask Android to confirm installation.
 - Export, import and reset preferences without removing personal data.
   Studio, Light study and the model editor restore window placement.
 - Review sessions, sign out another device, export personal data and review
@@ -106,8 +108,13 @@
 - Check the reviewed world before activation and the reported count before
   a correction. Removing a zone or section retires its readings without
   changing fixture assignments. Missing eye-height evidence stays unconfirmed.
-- Reduce memory use during depth reconstruction, idle database writes when
-  cameras are unavailable and work per light report during reconnection.
+- Use less memory when reconstructing a room or opening a large map. The
+  phone can upload a verified mapping frame without encoding it twice.
+- Send light commands faster on properties with long histories. When a
+  controller reconnects, only its property needs to check for pending work.
+  A replaced controller can no longer interrupt the new connection.
+- Give each camera batch its full collection window and reduce idle
+  database writes when cameras are unavailable.
 - Calibrate in the camera's normalized image space using surveyed floor
   and elevated points. Reachable tests estimated eye-to-volume visibility.
   In view also requires a measured viewing direction. Use Shadow to verify

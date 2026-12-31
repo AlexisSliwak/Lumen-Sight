@@ -36,8 +36,12 @@ desktop UI in `desktop/`, spatial editing in the native editor, private services
   Ask once at launch outside Settings about checks. Preserve unanswered
   consent through unrelated edits. After opt-in, check at launch and daily
   while in use and show available releases outside Settings unless muted.
-  Verify the release, OS, CPU, data compatibility and digest before installer
-  handoff. Test upgrades, failed installs and removal on disposable systems.
+  Verify the release, OS, CPU, data compatibility and digest again at install.
+  Keep postponed updates available without granting consent. Require explicit
+  approval and a clean workspace for restart. Keep the same shortcut across
+  channels and retain a verified recovery path until startup succeeds.
+  Defer to stores for store builds. Only publisher-signed direct Android builds
+  may request installation. Test switches, rollback and removal on disposable systems.
 - Keep a confirmed action separate from a failed follow-up read. Reuse a
   pending request ID only for the same account, scope and intent. Distinguish
   sign-in sessions from local phone grants. Clear rejected access without

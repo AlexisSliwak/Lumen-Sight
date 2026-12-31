@@ -73,13 +73,23 @@ async function main(): Promise<void> {
     return stopping;
   };
   try {
+  const initialLease = process.env.LUMEN_EDGE_ACTIVE_LEASE;
+  const simulation = process.env.LUMEN_EDGE_SIMULATION === 'true';
+  if (initialLease && initialLease !== 'true' && initialLease !== 'false') {
+    throw new Error('LUMEN_EDGE_ACTIVE_LEASE must be empty, false, or true for simulation only.');
+  }
+  if (initialLease === 'true' && !simulation) {
+    throw new Error(
+      'LUMEN_EDGE_ACTIVE_LEASE=true is simulation-only; production leases are granted by the control plane.',
+    );
+  }
   const dataDirectory = resolve(process.env.LUMEN_EDGE_DATA_DIR ?? './data');
   const modelManifest =
     process.env.LUMEN_MODEL_MANIFEST ??
     resolve(process.cwd(), 'models', 'manifest.json');
   mkdirSync(dataDirectory, {recursive: true, mode: 0o700});
   let inference: PoseInference | undefined;
-  if (process.env.LUMEN_EDGE_SIMULATION !== 'true') {
+  if (!simulation) {
     const modelPath = requiredEnvironment('LUMEN_RTMO_MODEL_PATH');
     const pose = await RtmoInference.create({
       modelPath,
@@ -119,7 +129,15 @@ async function main(): Promise<void> {
   const identity = await DeviceIdentity.loadOrCreate(secrets);
   const store = new EdgeStore(resolve(dataDirectory, 'edge.sqlite'));
   cleanup.push(() => store.close());
+  const seedHomeId = process.env.LUMEN_EDGE_HOME_ID;
+  const worldPath = process.env.LUMEN_WORLD_PATH;
   const expectedHomeId = process.env.LUMEN_EDGE_EXPECTED_HOME_ID;
+  if (Boolean(seedHomeId) !== Boolean(worldPath)) {
+    throw new Error('A standalone seed requires both LUMEN_EDGE_HOME_ID and LUMEN_WORLD_PATH.');
+  }
+  if (worldPath && (expectedHomeId || process.env.LUMEN_EDGE_PAIRING_CODE)) {
+    throw new Error('Remove the standalone world seed before pairing a managed controller.');
+  }
   if (expectedHomeId && store.listHomes().some(home => home.id !== expectedHomeId)) {
     throw new Error('The selected property needs a separate local edge data directory.');
   }
@@ -143,6 +161,9 @@ async function main(): Promise<void> {
       ? {edgeCredential: process.env.LUMEN_EDGE_SESSION_TOKEN}
       : {}),
   });
+  if (seedHomeId && (cloudConfiguration || releasedEdgeId || store.listHomes().some(home => home.id !== seedHomeId))) {
+    throw new Error('A standalone world seed needs its own unpaired controller data directory.');
+  }
   const edgeId =
     cloudConfiguration?.edgeId ??
     process.env.LUMEN_EDGE_ID ??
@@ -232,6 +253,7 @@ async function main(): Promise<void> {
     : undefined;
   const runtime = new EdgeRuntime({
     edgeId,
+    leaseDisabled: initialLease === 'false',
     ...(cloudConfiguration?.homeId ? {pairedHomeId: cloudConfiguration.homeId} : {}),
     store,
     secrets,
@@ -240,19 +262,7 @@ async function main(): Promise<void> {
     ...(cloud ? {cloud} : {}),
   });
   quiesce.push(() => runtime.stop());
-  if (
-    process.env.LUMEN_EDGE_ACTIVE_LEASE === 'true' &&
-    process.env.LUMEN_EDGE_SIMULATION !== 'true'
-  ) {
-    throw new Error(
-      'LUMEN_EDGE_ACTIVE_LEASE=true is simulation-only; production leases are granted by the control plane.',
-    );
-  }
-  if (process.env.LUMEN_EDGE_ACTIVE_LEASE === 'true') {
-    runtime.setActiveLease(true);
-  } else if (process.env.LUMEN_EDGE_ACTIVE_LEASE === 'false') {
-    runtime.setActiveLease(false);
-  }
+  if (initialLease === 'true') runtime.setActiveLease(true);
 
   let oracle: NativeCoreOracle | undefined;
   let cameraSupervisor: CameraSupervisor | undefined;
@@ -322,17 +332,21 @@ async function main(): Promise<void> {
   const activateWorld = async (homeId: string, path: string): Promise<void> => {
     const prepared = await prepareWorldActivation(homeId, path);
     try {
-      if (prepared.configuration) store.pruneWorldRuntime(homeId,
-        prepared.configuration.zones.map((zone) => zone.id),
-        prepared.configuration.sections.map((section) => section.id));
+      store.transaction(() => {
+        // Only a validated standalone seed may create a local property at startup.
+        if (homeId === seedHomeId && !store.home(homeId)) {
+          runtime.upsertHome({id: homeId, name: homeId, lifecycle: 'shadow'});
+        }
+        if (prepared.configuration) store.pruneWorldRuntime(homeId,
+          prepared.configuration.zones.map((zone) => zone.id),
+          prepared.configuration.sections.map((section) => section.id));
+      });
     } catch (error) {
       await prepared.rollback();
       throw error;
     }
     await prepared.commit();
   };
-  const managedHomeId = process.env.LUMEN_EDGE_HOME_ID;
-  const worldPath = process.env.LUMEN_WORLD_PATH;
   const worldMaxEntries = optionalPositiveIntegerEnvironment(
     'LUMEN_WORLD_MAX_ENTRIES',
   );
@@ -383,8 +397,9 @@ async function main(): Promise<void> {
       });
     },
   });
-  if (managedHomeId && worldPath) {
-    await activateWorld(managedHomeId, worldPath);
+  if (seedHomeId && worldPath && !store.worldDigest(seedHomeId)) {
+    if (runtime.authorityReleased) throw new Error('A standalone seed requires an unpaired controller.');
+    await activateWorld(seedHomeId, worldPath);
   } else {
     for (const home of runtime.listHomes()) {
       const digest = store.worldDigest(home.id);

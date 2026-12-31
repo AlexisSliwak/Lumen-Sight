@@ -20,6 +20,74 @@ const calibration: CameraCalibration = {
   reprojectionErrorPixels: 0,
 };
 
+for (const otherHome of [false, true]) {
+  test(`a previous deadline cannot cut short a fresh fusion epoch (other home=${otherHome})`, async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const first = {...camera, id: 'first', homeId: otherHome ? 'remote' : camera.homeId};
+    const second = {...camera, id: 'second'};
+    const input = fixture([first, camera, second]);
+    const submitted: CoreObservationFrame[] = [];
+    const points = Array.from({length: 17}, () => ({x: 1, y: 1, confidence: 1}));
+    const supervisor = new CameraSupervisor({...input,
+      inference: {infer: async () => [{score: 1, bounds: [0, 0, 2, 2], keypoints: points}]},
+      decoderFactory: id => ({frames: async function* () {
+        yield {...frame(id), capturedAtMonotonicNs: id === first.id ? 200_000_000n : 400_000_000n};
+      }}),
+      sink: {submit: async value => { submitted.push(value); }},
+    });
+    const deliver = async (source: EdgeCamera) => {
+      supervisor.startCamera(source);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    try {
+      await deliver(first);
+      t.mock.timers.tick(190);
+      await deliver(camera);
+      t.mock.timers.tick(10);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(submitted.map(value => value.monotonicMs), [200]);
+      t.mock.timers.tick(20);
+      await deliver(second);
+      t.mock.timers.tick(169);
+      assert.equal(submitted.length, 1);
+      t.mock.timers.tick(1);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(submitted.map(value => value.monotonicMs), [200, 400]);
+      assert.deepEqual(submitted[1]?.observations.map(value => value.cameraId), [camera.id, second.id]);
+    } finally { supervisor.stop(); }
+  });
+}
+
+test('out-of-order inference drains the older batch first and stop cancels every deadline', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const older = {...camera, id: 'older'};
+  const other = {...camera, id: 'other', homeId: 'other-home'};
+  const input = fixture([camera, older, other]);
+  const submitted: number[] = [];
+  const supervisor = new CameraSupervisor({...input,
+    inference: {infer: async () => []},
+    decoderFactory: id => ({frames: async function* () {
+      yield {...frame(id), capturedAtMonotonicNs: id === older.id ? 200_000_000n : 400_000_000n};
+    }}),
+    sink: {submit: async value => { submitted.push(value.monotonicMs); }},
+  });
+  try {
+    supervisor.startCamera(camera);
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(100);
+    supervisor.startCamera(older);
+    supervisor.startCamera(other);
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(submitted, [200, 400]);
+    supervisor.stop();
+    t.mock.timers.tick(500);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(submitted, [200, 400]);
+  } finally { supervisor.stop(); }
+});
+
 for (const empty of [false, true]) {
   test(`a same-camera burst replaces its complete epoch frame (empty=${empty})`, async (t) => {
     t.mock.timers.enable({apis: ['setTimeout']});

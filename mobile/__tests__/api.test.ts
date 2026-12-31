@@ -91,6 +91,27 @@ test('ambiguous occupancy corrections retry the same reviewed request through an
     headers: {'content-type': 'application/json', 'x-lumen-home-id': 'home'}});
 });
 
+test('retirement checks the entity and revision and retries only the identical selection', async () => {
+  let issued = 0;
+  const review = {expected_config_revision: 4, expected_world_revision: 2, expected_edge_id: 'writer',
+    expected_entity_id: 'light.desk'};
+  const receipt = {home_id: 'home', light_id: 'fixture', entity_id: 'light.desk', retired: true, config_revision: 5};
+  const fetcher = jest.fn()
+    .mockResolvedValueOnce(response({...receipt, entity_id: 'light.other'}))
+    .mockResolvedValueOnce(response({...receipt, config_revision: 4}))
+    .mockResolvedValueOnce(response(receipt))
+    .mockResolvedValueOnce(response({...receipt, light_id: 'next'}));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'request-' + ++issued, fetcher, nativeFixture().native);
+  const retire = (id = 'fixture') => api.mutation('home', 'retire', id, review);
+  await expect(retire()).rejects.toThrow(/confirm/);
+  await expect(retire()).rejects.toThrow(/confirm/);
+  await expect(retire()).resolves.toEqual(receipt);
+  await retire('next');
+  expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1', 'request-1', 'request-1', 'request-2']);
+  expect(fetcher.mock.calls[0]?.[0]).toMatch(/\/homes\/home\/lights\/fixture\/retire$/);
+  expect(fetcher.mock.calls[0]?.[1]).toMatchObject({method:'POST', body: JSON.stringify(review)});
+});
+
 test('an unresolved write cannot leak keys across property, intent, revision or session', async () => {
   let issued = 0;
   const fetcher = jest.fn().mockRejectedValue(new Error('offline'));
@@ -109,19 +130,76 @@ test('an unresolved write cannot leak keys across property, intent, revision or 
   expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1', 'request-1', 'request-2', 'request-3', 'request-4', 'request-5']);
 });
 
+test('a role change has its own retry key and late receipts cannot renew, misdirect or extend an invitation', async () => {
+  const credentials = memoryCredentials(initial);
+  let issued = 0;
+  const fetcher = jest.fn().mockRejectedValue(new Error('offline'));
+  const restart = () => new Api('https://control.test',credentials,async () => 'request-' + ++issued,fetcher,nativeFixture().native);
+  const send = (role:'viewer'|'manager') => restart().invite('same/house',' User@Example.test ',role);
+  const offer = {role:'manager',email:'user@example.test',invitation_code:'private',invitation_id:'id',
+    household_id:'same/house',expires_at:new Date(Date.now()+60000).toISOString()};
+  await expect(send('viewer')).rejects.toThrow(/confirm/);
+  await expect(send('manager')).rejects.toThrow(/confirm/);
+  await expect(send('viewer')).rejects.toThrow(/confirm/);
+  expect(credentials.values.get('lumen_pending_requests_v1')).not.toMatch(/user|same|viewer|manager|private/i);
+  for (const bad of [{role:'viewer'},{email:'other@example.test'},{household_id:'other'},{expires_at:'invalid'}]) {
+    fetcher.mockResolvedValueOnce(response({...offer,...bad}));
+    await expect(send('manager')).rejects.toThrow(/confirm/);
+  }
+  fetcher.mockResolvedValueOnce(response({...offer,expires_at:new Date(Date.now()).toISOString()}));
+  await expect(send('manager')).rejects.toMatchObject({status:410,code:'invitation_removed'});
+  fetcher.mockResolvedValueOnce(response(offer));
+  await expect(send('manager')).resolves.toMatchObject({invitationCode:'private',expiresAt:offer.expires_at});
+  expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual([
+    'request-1','request-2','request-1','request-2','request-2','request-2','request-2','request-2','request-3',
+  ]);
+  expect(fetcher.mock.calls[1]?.[0]).toContain('/households/same%2Fhouse/invitations');
+  expect(JSON.parse(fetcher.mock.calls[1]?.[1].body)).toEqual({email:'user@example.test',role:'manager'});
+});
+
+test('household access changes retry the exact review and validate membership and invitation receipts independently', async () => {
+  let issued = 0;
+  const credentials = memoryCredentials(initial);
+  const fetcher = jest.fn()
+    .mockRejectedValueOnce(new Error('lost reply'))
+    .mockResolvedValueOnce(response({household_id:'a/b',user_id:'wrong',removed:true}))
+    .mockResolvedValueOnce(response({household_id:'a/b',user_id:'one',removed:true}))
+    .mockResolvedValueOnce(response({household_id:'a/b',invitation_id:'wrong',withdrawn:true}))
+    .mockResolvedValueOnce(response({household_id:'a/b',invitation_id:'x/y',withdrawn:true}))
+    .mockResolvedValueOnce(response({error:{code:'household_changed'}},409))
+    .mockResolvedValueOnce(response({household_id:'a/b',user_id:'one',removed:true}));
+  const restart = () => new Api('https://control.test',credentials,async () => 'request-' + ++issued,fetcher,nativeFixture().native);
+  const remove = (review:string) => restart().removeMember('a/b','one',review);
+  const withdraw = () => restart().withdrawInvitation('a/b','x/y','private-review');
+  await expect(remove('private-review')).rejects.toThrow(/confirm/);
+  expect(credentials.values.get('lumen_pending_requests_v1')).not.toContain('private-review');
+  await expect(remove('private-review')).rejects.toThrow(/confirm/);
+  await remove('private-review');
+  await expect(withdraw()).rejects.toThrow(/confirm/);
+  await withdraw();
+  await expect(remove('expired')).rejects.toThrow('Refresh access');
+  await remove('fresh');
+  expect(fetcher.mock.calls.map(([,init]) => init.headers['idempotency-key'])).toEqual([
+    'request-1','request-1','request-1','request-2','request-2','request-3','request-4']);
+  expect(fetcher.mock.calls[0]?.[0]).toContain('/households/a%2Fb/members/one/remove');
+  expect(fetcher.mock.calls[3]?.[0]).toContain('/households/a%2Fb/invitations/x%2Fy/withdraw');
+  expect(credentials.values.has('lumen_pending_requests_v1')).toBe(false);
+});
+
 test('invitation creation and acceptance reuse the receipt key after connection loss', async () => {
   let issued = 0;
   const credentials = memoryCredentials(initial);
   const fetcher = jest.fn()
     .mockRejectedValueOnce(new Error('offline'))
-    .mockResolvedValueOnce(response({invitation_code: 'fresh', email: 'one@example.test', role: 'owner'}))
+    .mockResolvedValueOnce(response({invitation_code: 'fresh', email: 'one@example.test', role: 'owner',
+      household_id: 'a', invitation_id: 'issued', expires_at: new Date(Date.now()+60000).toISOString()}))
     .mockRejectedValueOnce(new Error('offline'))
     .mockResolvedValueOnce(response({household_id: 'a', role: 'owner'}));
   const api = new Api('https://control.test', credentials, async () => 'request-' + ++issued, fetcher, nativeFixture().native);
-  await expect(api.inviteOwner('a', 'one@example.test')).rejects.toThrow(/confirm/);
-  await expect(api.inviteOwner('a', 'one@example.test')).resolves.toBe('fresh');
+  await expect(api.invite('a', 'one@example.test', 'owner')).rejects.toThrow(/confirm/);
+  await expect(api.invite('a', 'one@example.test', 'owner')).resolves.toMatchObject({invitationCode:'fresh',role:'owner'});
   await expect(api.acceptInvitation('invitation-secret')).rejects.toThrow(/confirm/);
-  await api.acceptInvitation('invitation-secret');
+  await expect(api.acceptInvitation('invitation-secret')).resolves.toEqual({householdId:'a',role:'owner'});
   expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1', 'request-1', 'request-2', 'request-2']);
   expect(credentials.values).toEqual(new Map(Object.entries(initial)));
 });
@@ -131,13 +209,14 @@ test('a retired invitation can be recreated only after a deliberate new attempt'
   const fetcher = jest.fn()
     .mockRejectedValueOnce(new Error('lost reply'))
     .mockResolvedValueOnce(response({error: {code: 'invitation_removed'}}, 410))
-    .mockResolvedValueOnce(response({invitation_code: 'new', email: 'one@example.test', role: 'owner'}));
+    .mockResolvedValueOnce(response({invitation_code: 'new', email: 'one@example.test', role: 'owner',
+      household_id: 'a', invitation_id: 'issued', expires_at: new Date(Date.now()+60000).toISOString()}));
   const api = new Api('https://control.test', memoryCredentials(initial), async () => 'request-' + ++issued, fetcher, nativeFixture().native);
-  const invite = () => api.inviteOwner('a', 'one@example.test');
+  const invite = () => api.invite('a', 'one@example.test', 'owner');
   await expect(invite()).rejects.toThrow(/confirm/);
   await expect(invite()).rejects.toThrow(/removed/);
   expect(fetcher).toHaveBeenCalledTimes(2);
-  await expect(invite()).resolves.toBe('new');
+  await expect(invite()).resolves.toMatchObject({invitationCode:'new',role:'owner'});
   expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1', 'request-1', 'request-2']);
 });
 
@@ -173,7 +252,7 @@ test('new sign-in drops unresolved keys while token rotation preserves them', as
   let issued = 0;
   const fetcher = jest.fn().mockRejectedValue(new Error('offline'));
   const api = new Api('https://control.test', credentials, async () => 'request-' + ++issued, fetcher, nativeFixture().native);
-  const issue = () => api.inviteOwner('household', 'a@example.test');
+  const issue = () => api.invite('household', 'a@example.test', 'owner');
   await expect(issue()).rejects.toThrow(/confirm/);
   fetcher.mockResolvedValueOnce(response({access_token: 'rotated', refresh_token: 'fresh'}));
   await api.token(true);
@@ -189,7 +268,7 @@ test('unsafe pending records and full storage cannot cause an untracked write', 
   const fetcher = jest.fn();
   const credentials = memoryCredentials(initial);
   const api = new Api('https://control.test', credentials, async () => 'test-key', fetcher, nativeFixture().native);
-  const issue = () => api.inviteOwner('a', 'one@example.test');
+  const issue = () => api.invite('a', 'one@example.test', 'owner');
   const key = 'lumen_pending_requests_v1';
   for (const value of ['bad JSON', '{"secret":"bad"}', '[]',
     JSON.stringify(Object.fromEntries(Array.from({length: 32}, (_, n) => [n.toString(16).padStart(64, '0'), 'test-key-' + n])))]) {
@@ -297,12 +376,13 @@ test('a confirmed reversal supersedes a lost receipt for the same light only', a
 test('a confirmed write remains recoverable when secure cleanup fails', async () => {
   const credentials = memoryCredentials(initial);
   let issued = 0;
-  const fetcher = jest.fn().mockResolvedValue(response({invitation_code: 'fresh', email: 'a@example.test', role: 'owner'}));
+  const fetcher = jest.fn().mockResolvedValue(response({invitation_code: 'fresh', email: 'a@example.test', role: 'owner',
+      household_id: 'family', invitation_id: 'issued', expires_at: new Date(Date.now()+60000).toISOString()}));
   const issue = () => new Api('https://control.test', credentials, async () => 'request-' + ++issued, fetcher, nativeFixture().native)
-    .inviteOwner('family', 'a@example.test');
+    .invite('family', 'a@example.test', 'owner');
   jest.spyOn(credentials, 'delete').mockRejectedValueOnce(new Error('private'));
   await expect(issue()).rejects.toThrow(/coordinator accepted/);
-  await expect(issue()).resolves.toBe('fresh');
+  await expect(issue()).resolves.toMatchObject({invitationCode:'fresh',role:'owner'});
   expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1', 'request-1']);
 });
 
@@ -311,7 +391,7 @@ test('a delayed reservation cannot send across logout or leave its request key b
   const fetcher = jest.fn();
   const entered = deferred<void>(), key = deferred<string>();
   const api = new Api('https://control.test', credentials, () => { entered.resolve(); return key.promise; }, fetcher, nativeFixture().native);
-  const sending = api.inviteOwner('a', 'a@example.test');
+  const sending = api.invite('a', 'a@example.test', 'owner');
   const cancelled = expect(sending).rejects.toMatchObject({status: 401});
   await entered.promise;
   const leaving = api.logout(true);
@@ -786,6 +866,28 @@ test('authenticator setup and proof ask for manual account refresh on an expired
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(credentials.delete).not.toHaveBeenCalled();
   expect(credentials.write).not.toHaveBeenCalled();
+});
+
+test('native uploads send the exact canonical binary bytes while text stays UTF-8', async () => {
+  const invoke = jest.spyOn(platform, 'invoke').mockResolvedValue({status: 200, body: 'e30='});
+  try {
+    for (const base64 of ['AA==', 'AP8=', 'AQID', 'AAABAg==']) {
+      const response = await nativeRequest('https://edge.test', {method: 'PUT', body: {base64}});
+      expect(await response.text()).toBe('{}');
+      expect(invoke).toHaveBeenLastCalledWith('http.request', expect.objectContaining({body: base64}));
+    }
+    await nativeRequest('https://edge.test', {body: 'AA=='});
+    expect(invoke).toHaveBeenLastCalledWith('http.request', expect.objectContaining({body: 'QUE9PQ=='}));
+    await nativeRequest('https://edge.test', {body: Uint8Array.of(0, 255)});
+    expect(invoke).toHaveBeenLastCalledWith('http.request', expect.objectContaining({body: 'AP8='}));
+    for (const base64 of ['YR==', 'bad!', 'YQ==\n']) {
+      const abort = new AbortController();
+      await expect(nativeRequest('https://edge.test', {body: {base64}, signal: abort.signal}))
+        .rejects.toThrow('Invalid binary encoding.');
+      abort.abort();
+    }
+    expect(invoke).toHaveBeenCalledTimes(6);
+  } finally { invoke.mockRestore(); }
 });
 
 test('a native abort uses only its opaque handle and never cancels another or a completed request', async () => {

@@ -1,5 +1,6 @@
 import {cameraIssues} from '../shared/camera-health.js';
 import {autoReturns} from '../shared/light-overrides.js';
+import {correctionHistoryLimit} from '../shared/occupancy.js';
 
 const parameters = {
   HomeId: {
@@ -10,6 +11,18 @@ const parameters = {
   },
   HouseholdId: {
     name: 'household_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  InvitationId: {
+    name: 'invitation_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  UserId: {
+    name: 'user_id',
     in: 'path',
     required: true,
     schema: {type: 'string', format: 'uuid'},
@@ -75,6 +88,15 @@ function lightCommand(modes: string[], accepted: string, hold = false) {
   };
 }
 
+const householdRole = {type: 'string', enum: ['viewer', 'manager', 'owner']} as const;
+const invitationFields = {
+  invitation_id: {type: 'string'}, email: {type: 'string'}, role: householdRole,
+  expires_at: {type: 'string', format: 'date-time'},
+} as const;
+const accessReview = {required: true, content: {'application/json': {schema: {
+  type: 'object', required: ['review'], properties: {review: {type: 'string'}},
+}}}} as const;
+
 const replacementId = {type: 'string', format: 'uuid'} as const;
 const replacementRequest = {required: true, content: {'application/json': {schema: {
   type: 'object', required: ['replacement_id'], properties: {replacement_id: replacementId},
@@ -82,6 +104,28 @@ const replacementRequest = {required: true, content: {'application/json': {schem
 
 const reviewedWorld = {type: 'integer', minimum: 0, description: 'World revision shown during review'} as const;
 const reviewedEdge = {type: 'string', minLength: 1, description: 'Paired controller at the time of review'} as const;
+const classificationOperation = {
+  summary: 'Classify a light as indoor or outdoor_property',
+  description: 'Managers and Owners may classify a light. Only an Owner can enable inferred occupancy.',
+  parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
+  requestBody: {required: true, content: {'application/json': {schema: {
+    type: 'object', required: ['classification', 'expected_config_revision'],
+    properties: {
+      classification: {type: 'string', enum: ['indoor', 'outdoor_property']},
+      inferred_occupancy_eligible: {type: 'boolean', default: false},
+      expected_config_revision: {type: 'integer', minimum: 0},
+    },
+  }}}},
+  responses: {
+    200: {description: 'Light classification changed'},
+    400: {description: 'Invalid classification or inferred occupancy setting'},
+    403: {description: 'Insufficient household role'},
+    404: {description: 'Light or property unavailable'},
+    409: {description: 'Configuration changed since review'},
+    428: {description: 'Expected configuration revision required'},
+  },
+} as const;
+
 const occupancyReview = {
   expected_edge_id: reviewedEdge,
   expected_world_revision: reviewedWorld,
@@ -91,9 +135,10 @@ const occupancyReview = {
 const occupancyQueuedResponse = {
   description: 'Reconciliation queued; reported occupancy changes only after edge telemetry',
   content: {'application/json': {schema: {
-    type: 'object', required: ['home_id', 'section_id', 'request_id', 'requested_count', 'status'],
+    type: 'object', required: ['home_id', 'section_id', 'request_id', 'correction_id', 'requested_count', 'status'],
     properties: {
       home_id: {type: 'string'}, section_id: {type: 'string'}, request_id: {type: 'string'},
+      correction_id: {type: 'string', description: 'Match this ID in runtime occupancy_corrections, including after a retry.'},
       requested_count: {type: 'integer', minimum: 0, maximum: 10000}, status: {const: 'queued'},
     },
   }}},
@@ -301,20 +346,88 @@ export const OPENAPI_DOCUMENT = {
         responses: {200: {description: 'Current account'}},
       },
     },
+    '/api/v2/households/{household_id}/access': {
+      get: {
+        summary: 'Review members and pending invitations in one household (Owner)',
+        description: 'The review binds this session to the household, roles, membership generations and pending offers. Codes are never returned.',
+        parameters: parameterRefs('HouseholdId'),
+        responses: {
+          200: {description: 'Current household access', content: {'application/json': {schema: {
+            type: 'object', required: ['household_id', 'name', 'members', 'invitations', 'review'],
+            properties: {
+              household_id: {type: 'string'}, name: {type: 'string'}, review: {type: 'string'},
+              members: {type: 'array', items: {type: 'object', required: ['user_id', 'email', 'role'],
+                properties: {user_id: {type: 'string'}, email: {type: 'string'}, role: householdRole}}},
+              invitations: {type: 'array', items: {type: 'object',
+                required: ['invitation_id', 'email', 'role', 'expires_at'], properties: invitationFields}},
+            },
+          }}}},
+          403: {description: 'Owner access required'},
+        },
+      },
+    },
+    '/api/v2/households/{household_id}/invitations/{invitation_id}/withdraw': {
+      post: {
+        summary: 'Withdraw one reviewed pending invitation (Owner)',
+        parameters: parameterRefs('HouseholdId', 'InvitationId', 'IdempotencyKey'),
+        requestBody: accessReview,
+        responses: {
+          200: {description: 'Invitation withdrawn', content: {'application/json': {schema: {
+            type: 'object', required: ['household_id', 'invitation_id', 'withdrawn'],
+            properties: {household_id: {type: 'string'}, invitation_id: {type: 'string'}, withdrawn: {const: true}},
+          }}}},
+          403: {description: 'Owner access required'}, 409: {description: 'Refresh and review current access'},
+        },
+      },
+    },
+    '/api/v2/households/{household_id}/members/{user_id}/remove': {
+      post: {
+        summary: 'Remove a reviewed Viewer or Manager from this household (Owner)',
+        description: 'Also withdraws every pending invitation for this person in the household. Local phone grants and other households are independent.',
+        parameters: parameterRefs('HouseholdId', 'UserId', 'IdempotencyKey'),
+        requestBody: accessReview,
+        responses: {
+          200: {description: 'Membership ended', content: {'application/json': {schema: {
+            type: 'object', required: ['household_id', 'user_id', 'removed'],
+            properties: {household_id: {type: 'string'}, user_id: {type: 'string'}, removed: {const: true}},
+          }}}},
+          403: {description: 'Owner access required'}, 409: {description: 'Access changed or target is an Owner'},
+        },
+      },
+    },
     '/api/v2/households/{household_id}/invitations': {
       post: {
         summary: 'Create a single-use expiring invitation (Owner)',
         parameters: parameterRefs('HouseholdId', 'IdempotencyKey'),
-        responses: {201: {description: 'Invitation code created'},
-          410: {description: 'A retry refers to an invitation removed during account deletion'}},
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'role'], properties: {email: {type: 'string'}, role: householdRole},
+        }}}},
+        responses: {
+          201: {description: 'Share privately before the original deadline', content: {'application/json': {schema: {
+            type: 'object', required: ['household_id', 'invitation_id', 'invitation_code', 'email', 'role', 'expires_at'],
+            properties: {...invitationFields, household_id: {type: 'string'}, invitation_code: {type: 'string'}},
+          }}}},
+          403: {description: 'Owner access required'},
+          410: {description: 'This invitation was used, withdrawn, removed or expired. Review before issuing another.'},
+        },
       },
     },
     '/api/v2/invitations/accept': {
       post: {
         summary: 'Consume an invitation matching the signed-in account email',
-        description: 'An existing member must send accept_ownership=true to accept a promotion through an Owner invitation.',
+        description: 'New members take the offered role. Existing roles remain unchanged unless accepting an Owner invitation with accept_ownership=true.',
         parameters: parameterRefs('IdempotencyKey'),
-        responses: {200: {description: 'Effective household role after acceptance'}},
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['invitation_code'],
+          properties: {invitation_code: {type: 'string', writeOnly: true}, accept_ownership: {type: 'boolean'}},
+        }}}},
+        responses: {
+          200: {description: 'Effective household role after acceptance', content: {'application/json': {schema: {
+            type: 'object', required: ['household_id', 'role'], properties: {household_id: {type: 'string'}, role: householdRole},
+          }}}},
+          401: {description: 'Invalid or expired invitation or sign-in'},
+          410: {description: 'The previously confirmed membership no longer applies'},
+        },
       },
     },
     '/api/v2/auth/device/start': {
@@ -466,7 +579,8 @@ export const OPENAPI_DOCUMENT = {
       post: {
         summary: 'Create a one-time edge pairing code (Owner)',
         parameters: parameterRefs('HomeId', 'IdempotencyKey'),
-        responses: {201: {description: 'Pairing code created'}},
+        responses: {201: {description: 'Pairing code created with its own expiry'},
+          410: {description: 'This code expired or was already used. Review before requesting a new code.'}},
       },
     },
     '/api/v2/homes/{home_id}/edge/release': {
@@ -696,14 +810,31 @@ export const OPENAPI_DOCUMENT = {
         },
       },
     },
-    '/api/v2/homes/{home_id}/lights/{light_id}/classify': {
+    '/api/v2/homes/{home_id}/lights/{light_id}/retire': {
       post: {
-        summary: 'Classify a light as indoor or outdoor_property',
-        description:
-          'Only an Owner can enable inferred occupancy for an outdoor fixture.',
+        summary: 'Retire an unused selection from the property (Owner)',
+        description: 'Requires confirmed Shadow, a current writer and no pending commands, override, management, zone or layout reference. Leaves Home Assistant unchanged.',
         parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
-        responses: {200: {description: 'Light classification changed'}},
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['expected_config_revision', 'expected_world_revision', 'expected_edge_id', 'expected_entity_id'],
+          properties: {
+            expected_config_revision: {type: 'integer', minimum: 0}, expected_world_revision: reviewedWorld,
+            expected_edge_id: reviewedEdge, expected_entity_id: {type: 'string', minLength: 1},
+          },
+        }}}},
+        responses: {
+          200: {description: 'Selection removed and controller sync queued. Returns home_id, light_id, entity_id, retired and config_revision.'},
+          403: {description: 'Owner access required'}, 404: {description: 'Selection not found'},
+          409: {description: 'Selection is still in use or the review is out of date'},
+          428: {description: 'Complete review required'},
+        },
       },
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/classify': {
+      post: classificationOperation,
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/classification': {
+      patch: classificationOperation,
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/hold': {
       post: {
@@ -960,6 +1091,8 @@ export const OPENAPI_DOCUMENT = {
           home: {$ref: '#/components/schemas/HomeSummary'},
           ...lifecycleProperties,
           edge: {type: 'object', properties: {
+            pairing_expires_at: {type: 'string', format: 'date-time',
+              description: 'Last usable offer. At this deadline display unpaired unless a newer snapshot supersedes it.'},
             lease_expires_at: {type: ['string', 'null'], format: 'date-time',
               description: 'Expire the online indication locally at this deadline even on an idle stream.'},
           }},
@@ -978,6 +1111,14 @@ export const OPENAPI_DOCUMENT = {
               description: 'Observed activity. Unknown when absent, stale, or disconnected.'},
           }}},
           occupancy: {type: 'array', items: {type: 'object'}},
+          occupancy_corrections: {type: 'array', maxItems: correctionHistoryLimit,
+            description: 'Oldest first. A controller receipt is independent of the observed section count.',
+            items: {type: 'object', required: ['correction_id', 'section_id', 'requested_count', 'world_revision', 'status'],
+              properties: {
+                correction_id: {type: 'string'}, section_id: {type: 'string'},
+                requested_count: {type: 'integer', minimum: 0, maximum: 10000}, world_revision: reviewedWorld,
+                status: {enum: ['queued', 'applied', 'rejected', 'unconfirmed']},
+              }}},
           zones: {type: 'array', items: {type: 'object'}},
           lights: {type: 'array', items: {type: 'object'}},
         },

@@ -1,6 +1,7 @@
-import {dialog, shell, type BrowserWindow} from 'electron';
+import {app, dialog, shell, type BrowserWindow} from 'electron';
+import {isPortableStudio} from '../../dist/cli/services/package-runner.js';
 import {watch} from 'node:fs';
-import {dirname} from 'node:path';
+import {prepareRestart, readUpdateResult, type PreparedRestart} from '../../dist/cli/services/managed-update.js';
 import {
   checkInterval, channelName, defaults, exportPreferences, firstCheckDelay, importPreferences, preferences,
   updateNotice, type Preferences,
@@ -9,7 +10,7 @@ import {
   editPreferences, loadPreferences, readSmallFile,
 } from '../../dist/cli/services/studio-settings.js';
 import {
-  checkDesktop, installDesktop, readyInstaller, stageInstaller, verifyLocalRelease,
+  checkDesktop, readyInstaller, stageInstaller, verifyLocalRelease,
   type DesktopOffer, type DesktopTarget, type ReadyInstaller,
 } from '../../dist/cli/services/studio-updates.js';
 import type {SettingsState} from './contracts';
@@ -33,6 +34,8 @@ export class SettingsDesk {
   readonly #cache: string;
   readonly #saveJson: (name: string, contents: string) => Promise<string | undefined>;
   readonly #resetLayout: () => void;
+  readonly #guardRestart: () => void;
+  #restarting = false;
   #offer: DesktopOffer | undefined;
   #ready: ReadyInstaller | undefined;
   #operation: AbortController | undefined;
@@ -43,16 +46,22 @@ export class SettingsDesk {
   #state: SettingsState;
 
   constructor(win: BrowserWindow, directory: string, cache: string, version: string,
-    saveJson: (name: string, contents: string) => Promise<string | undefined>, resetLayout: () => void) {
+    saveJson: (name: string, contents: string) => Promise<string | undefined>, resetLayout: () => void,
+    guardRestart: () => void) {
     this.#win = win;
     this.#directory = directory;
     this.#cache = cache;
-    this.#target = {version, platform: process.platform, arch: process.arch};
+    this.#target = {version, platform: process.platform, arch: process.arch,
+      portable: app.isPackaged && isPortableStudio(process.execPath)};
     this.#saveJson = saveJson;
     this.#resetLayout = resetLayout;
+    this.#guardRestart = guardRestart;
     this.#state = {...loadPreferences(directory), phase: 'idle', progress: 0, info: null, ready: false, checkedAt: null,
       status: '', notification: '', failure: false};
     void this.#restore();
+    void readUpdateResult('studio').then(result => {
+      if (result && !win.isDestroyed()) this.#publish({outcome: result.status});
+    });
     this.#schedule(true);
     win.once('closed', () => {
       clearTimeout(this.#timer);
@@ -157,7 +166,7 @@ export class SettingsDesk {
       const saved = await readyInstaller(this.#cache, this.#target, this.#state.value.channel, operation.signal);
       if (!saved || operation.signal.aborted) return;
       this.#ready = saved;
-      this.#publish({ready: true, info: saved.info, status: 'Verified installer ready. Open it when you’re ready to update.'});
+      this.#publish({ready: true, info: saved.info, status: 'Verified update ready. Restart now or keep working.'});
     } catch (error) { this.#failure(operation, error); }
     finally { this.#finish(operation); }
   }
@@ -215,8 +224,8 @@ export class SettingsDesk {
     finally { this.#finish(operation); }
   }
 
-  async #download(offer: DesktopOffer, automatic: boolean, portableFolder?: string) {
-    const operation = this.#begin(portableFolder ? 'installing' : 'downloading', automatic);
+  async #download(offer: DesktopOffer, automatic: boolean) {
+    const operation = this.#begin('downloading', automatic);
     const {signal} = operation;
     const progress = (progress: number) => {
       if (!signal.aborted) this.#publish({progress});
@@ -225,14 +234,6 @@ export class SettingsDesk {
       if (automatic) {
         this.#observePermission(operation);
         if (signal.aborted || !this.#state.automaticDownloads) return;
-      }
-      if (portableFolder) {
-        const path = await installDesktop(offer, portableFolder, signal, progress);
-        if (signal.aborted) return;
-        shell.showItemInFolder(path);
-        this.#publish({status: 'Portable copy ' + offer.info.version + ' saved in ' + dirname(path) +
-          '. Close this copy and open the new one. The running version changes after launch.'});
-        return;
       }
       const ready = await stageInstaller(offer, this.#cache, signal, progress);
       this.#refresh();
@@ -243,40 +244,69 @@ export class SettingsDesk {
     finally { this.#finish(operation); }
   }
 
-  async #handoff(reveal: boolean) {
+  async #restart() {
     const saved = this.#ready;
     if (!saved) throw new Error('Check for updates and download an installer first.');
     const operation = this.#begin('verifying');
+    const {signal} = operation;
+    let restart: PreparedRestart | undefined;
+    let verified = false;
     try {
-      const checked = await readyInstaller(this.#cache, this.#target, this.#state.value.channel, operation.signal);
+      const checked = await readyInstaller(this.#cache, this.#target, this.#state.value.channel, signal);
       this.#refresh();
-      if (operation.signal.aborted) return;
+      if (signal.aborted) return;
       if (checked?.file !== saved.file || checked.sha256 !== saved.sha256) {
         throw new Error('The saved installer changed. Check for updates and download it again.');
       }
-      if (reveal) {
-        shell.showItemInFolder(checked.file);
-        this.#publish({status: 'Open the verified package using your system installer.'});
-      } else {
-        const failure = await shell.openPath(checked.file);
-        if (operation.signal.aborted) return;
-        this.#publish(failure ? {failure: true, status: 'Could not open the installer. Show the file and open it with your system package manager.'}
-          : {status: 'Installer opened. Follow the system prompts, then reopen LumenSight to check the running version.'});
+      verified = true;
+      this.#guardRestart();
+      this.#publish({phase: 'installing', status: 'Preparing a verified recovery package. Keep Studio open.'});
+      restart = await prepareRestart({product: 'studio', executable: process.execPath, pid: process.pid,
+        version: this.#target.version, file: checked.file, sha256: checked.sha256, portable: !!this.#target.portable,
+        bytes: checked.info.bytes, target: checked.info.version}, signal,
+        progress => { if (!signal.aborted) this.#publish({progress}); });
+      this.#refresh();
+      if (signal.aborted) return;
+      this.#guardRestart();
+      const choice = await dialog.showMessageBox(this.#win, {type: 'question', noLink: true,
+        message: 'Restart Studio to install ' + channelName(checked.info.channel) + ' v' + checked.info.version + '?',
+        detail: 'Finish your edits first. The system may ask for permission to replace this installation. If startup fails, it may ask again to restore v' + this.#target.version + '.',
+        buttons: ['Later', 'Update and Restart'], defaultId: 0, cancelId: 0});
+      this.#refresh();
+      if (signal.aborted) return;
+      if (choice.response !== 1) {
+        this.#publish({status: 'Saved for later. Return to Application when you’re ready.'});
+        return;
       }
+      this.#guardRestart();
+      this.#restarting = true;
+      this.#publish({phase: 'restarting', status: 'Closing Studio for the system update…'});
+      await restart.apply();
+      restart = undefined;
+      this.#win.close();
     } catch (error) {
-      if (operation === this.#operation && !operation.signal.aborted) {
+      this.#restarting = false;
+      if (!verified && operation === this.#operation && !signal.aborted) {
         this.#ready = undefined;
-        // A restored package has no live offer for another download.
         this.#publish({ready: false, info: this.#offer?.info ?? null});
       }
       this.#failure(operation, error);
-    } finally { this.#finish(operation); }
+    } finally {
+      restart?.cancel();
+      if (!this.#restarting) this.#finish(operation);
+    }
   }
+
+  get restarting() { return this.#restarting; }
 
   async request(action: unknown, value: unknown): Promise<SettingsState> {
     if (action === 'read') return this.#state;
     const viewed = this.#state;
     this.#refresh();
+    if (action === 'dismissOutcome') {
+      this.#publish({outcome: ''});
+      return this.#state;
+    }
     if (action === 'dismiss' || action === 'later') {
       this.#dismissedVersion = this.#state.info?.version;
       this.#publish({notification: '', ...(action === 'later' ? {failure: false,
@@ -287,7 +317,8 @@ export class SettingsDesk {
       this.#operation?.abort();
       return this.#state;
     }
-    if (this.#operation && !['change', 'allowDownloads', 'stopDownloads'].includes(String(action))) {
+    if (this.#state.phase === 'installing' || this.#state.phase === 'restarting' ||
+        (this.#operation && !['change', 'allowDownloads', 'stopDownloads'].includes(String(action)))) {
       throw new Error('Wait for the current update operation to finish or cancel it.');
     }
     switch (action) {
@@ -350,22 +381,11 @@ export class SettingsDesk {
         if (folder && !this.#operation) void this.#local(folder);
         break;
       }
-      case 'openInstaller':
-      case 'reveal': void this.#handoff(action === 'reveal'); break;
-      case 'download':
-      case 'install': {
+      case 'restart': void this.#restart(); break;
+      case 'download': {
         const offer = this.#offer;
-        if (!offer || offer.info.state !== 'available') throw new Error('Check the selected channel again before installing.');
-        if (action === 'download') {
-          void this.#download(offer, false);
-          break;
-        }
-        if (!await this.#confirm('Save a portable copy of LumenSight ' + offer.info.version + '?',
-          'Download from GitHub and verify the archive. This portable build has no certified publisher signature. Keep OS protections on. Your current copy stays in place.',
-          'Choose folder')) break;
-        const folder = await this.#folder('Choose where to install the new copy');
-        this.#refresh();
-        if (folder && !this.#operation && offer === this.#offer) void this.#download(offer, false, folder);
+        if (!offer || offer.info.state !== 'available') throw new Error('Check the selected channel again before downloading.');
+        void this.#download(offer, false);
         break;
       }
       default: throw new Error('Unknown application setting.');

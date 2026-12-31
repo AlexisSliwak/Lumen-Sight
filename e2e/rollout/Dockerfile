@@ -4,11 +4,11 @@ RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 RUN pnpm install --frozen-lockfile
 
-# The rollout runner and server share this cache, including the offline runtime graph.
+# Keep this cache layer shared with the server. Railway rejects RUN network flags.
 FROM dependencies AS production
 WORKDIR /production
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN --network=none pnpm install --prod --offline --frozen-lockfile
+RUN pnpm install --prod --offline --frozen-lockfile
 
 FROM dependencies AS build
 COPY cli ./cli

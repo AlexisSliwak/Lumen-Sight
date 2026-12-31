@@ -45,6 +45,29 @@ test("generated worker serves exact image bytes without decoding HEAD requests",
   assert.equal(head.headers.get("x-frame-options"), "DENY");
 });
 
+test("setup follows the actual mapping, binding, readiness and retirement controls", async () => {
+  const html = await readFile(new URL("dist/index.html", root), "utf8");
+  const paragraph = name => html.slice(html.indexOf('id="' + name + '"')).split("</article>", 1)[0];
+  assert.equal(/live (?:coarse |reconstruction )?preview/i.test(html), false);
+  const author = paragraph("run-panel-8");
+  for (const instruction of ["reference grid", "Add → Shape → Wall", "Bind this light",
+    "Fixture mappings", "File → Publish Home"]) assert.ok(author.includes(instruction), instruction);
+  const check = paragraph("run-panel-10");
+  for (const instruction of ["Show local sight lines", "blocked", "clear", "Review local pause"]) {
+    assert.ok(check.includes(instruction), instruction);
+  }
+  const managed = paragraph("managed-shadow");
+  for (const step of ["Selected property light", "HA entity binding ID", "light.hall", "standalone",
+    "Workspace → Overview → Check readiness", "Studio → Overview → Automation", "no Workspace menu"]) {
+    assert.ok(managed.includes(step), step);
+  }
+  for (const step of ["30 qualified frames", "three seconds", "after the pass", "pose tracking", "Apply reviewed map",
+    "Invite member", "Withdraw invitation", "Remove member", "Retire selection",
+    "Delete Fixture + Clear Zone Mappings", "local camera capture", "rejected correction"]) {
+    assert.ok(html.includes(step), step);
+  }
+});
+
 test("builds a complete static Light Engine walkthrough", async () => {
   const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
@@ -174,7 +197,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /signed\/notarized platform packages/);
   assert.match(html, /Automatic installation is never enabled/);
   assert.match(html, /Import keeps this computer’s permissions for checks and downloads/);
-  assert.doesNotMatch(html, /Check local updates|Open update installer|Importing or resetting preferences turns off/);
+  assert.doesNotMatch(html, /Check local updates|Open update installer|Open (?:MSI )?installer|Download Android installer|Importing or resetting preferences turns off/);
   assert.match(html, /intentionally unsigned/);
   assert.match(html, /Operator guide/);
   assert.match(html, /127\.0\.0\.1/);
@@ -188,11 +211,11 @@ test("builds a complete static Light Engine walkthrough", async () => {
     "Light study", "Set up this computer", "Reconnect this computer", "Request Shadow", "Local Shadow",
     "Pause locally", "Use this coordinator", "Keep current address", "Apply reviewed map", "Retry upload",
     "SHA256SUMS", "Railway", "three raised points", "Verify a local release", "Download phone source",
-    "Active sessions", "Export personal data", "Download installer", "Automatic downloads", "Open installer",
-    "Later", "Cancel update", "Download Android installer", "Workspace → Settings → Check now", "Updates and alerts", "Replace authenticator",
+    "Active sessions", "Export personal data", "Download installer", "Automatic downloads", "Update and Restart",
+    "Later", "Cancel update", "Download update", "Cancel download", "Install update", "Workspace → Settings → Check now", "Updates and alerts", "Replace authenticator",
     "Prepare new authenticator", "Forget local pairing", "Return to Map", "Ctrl Shift S", "Ctrl Shift Z",
     "Review account deletion", "Accept invitation", "Find Object", "Recent layouts", "Open operator guide",
-    "Cancel update task", "Download MSI installer", "Open MSI installer", "Review Latest and Reapply Draft", "Export Local Draft", "Publish Home"]) {
+    "Cancel update task", "Download MSI installer", "same shortcut", "Review Latest and Reapply Draft", "Export Local Draft", "Publish Home"]) {
     assert.ok(html.includes(name), name);
   }
   assert.match(html, /Start mapping pass/);

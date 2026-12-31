@@ -17,10 +17,13 @@ export function observeFreshness(
   now: number,
 ): {snapshot: RuntimeSnapshot; nextAt: number | undefined} {
   const {edge} = snapshot;
+  const pairing = edge.state === 'pairing' ? parseTime(edge.pairingExpiresAt) : undefined;
+  const offerExpired = pairing !== undefined && pairing <= now;
   const lease = parseTime(edge.leaseExpiresAt);
   const expired = lease !== undefined && lease <= now;
   const changeEdge = expired && (edge.state === 'online' || edge.online === true);
   let nextAt = lease !== undefined && lease > now && edge.state === 'online' ? lease : undefined;
+  if (pairing !== undefined && !offerExpired) nextAt = pairing;
   let changed = false;
   const cameras = snapshot.cameras.map(camera => {
     if (camera.cloudInferenceActive == null) return camera;
@@ -34,14 +37,15 @@ export function observeFreshness(
     nextAt = nextAt === undefined ? deadline : Math.min(deadline, nextAt);
     return camera;
   });
-  if (!changeEdge && !changed) return {snapshot, nextAt};
+  if (!changeEdge && !changed && !offerExpired) return {snapshot, nextAt};
+  const {pairingExpiresAt: _deadline, ...status} = edge;
   return {
     nextAt,
     snapshot: {
       ...snapshot,
-      ...(changeEdge ? {
+      ...(changeEdge || offerExpired ? {
         home: {...snapshot.home, edgeOnline: false},
-        edge: {...edge, state: 'offline', online: false},
+        edge: {...status, state: offerExpired ? 'unpaired' : 'offline', online: false},
       } : {}),
       ...(changed ? {cameras} : {}),
     },

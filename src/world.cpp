@@ -1503,6 +1503,14 @@ bool validateSurface(const SurfacePrimitive& surface, std::string& reason) {
     return true;
 }
 
+std::optional<Material> sightMaterial(EntityKind kind) {
+    if (kind == EntityKind::Window || kind == EntityKind::Camera
+        || kind == EntityKind::LightZone || kind == EntityKind::Person) {
+        return std::nullopt;
+    }
+    return kind == EntityKind::Mirror ? Material::Mirror : Material::Solid;
+}
+
 Obstacle obstacleForSurface(const SurfacePrimitive& surface) {
     std::string reason;
     if (!validateSurface(surface, reason)) {
@@ -1912,11 +1920,10 @@ void validatePersistedValues(const SpatialWorld& world, bool skipVoxels = false)
     return rebuilt.finish();
 }
 
-// Streams chunks/voxels.lvx to verify its FNV-1a checksum and validate every
-// voxel record without materializing the entire file in memory. Preserves
-// exact error precedence (checksum mismatch before record parse error).
-void validateVoxelsStreaming(
-    const std::filesystem::path& path, const detail::JsonValue& manifest) {
+// Scan the same bytes we checksum. Preserve checksum errors ahead of parse
+// errors and only allocate grid pages for consumers that use the cells.
+[[nodiscard]] VoxelGrid readVoxelsStreaming(
+    const std::filesystem::path& path, const detail::JsonValue& manifest, bool keepVoxels) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         throw std::runtime_error("Could not read " + detail::pathToUtf8(path));
@@ -1925,6 +1932,7 @@ void validateVoxelsStreaming(
     std::string carry;
     std::uint64_t hash = kFnv1aOffset;
     VoxelScanner scanner({});
+    VoxelGrid::Builder ordered;
     std::optional<VoxelKey> last;
     bool fallbackNeeded = false;
     std::exception_ptr parseFailure;
@@ -1943,11 +1951,11 @@ void validateVoxelsStreaming(
                 parseFailure = std::make_exception_ptr(std::runtime_error("Invalid voxel record"));
                 return;
             }
-            if (last && !(*last < key)) {
+            if (keepVoxels ? !ordered.append(key, cell) : last && !(*last < key)) {
                 fallbackNeeded = true;
                 return;
             }
-            last = key;
+            if (!keepVoxels) last = key;
         }
     };
 
@@ -1964,13 +1972,15 @@ void validateVoxelsStreaming(
             if (carry.size() > 1024U * 1024U) fallbackNeeded = true;
             continue;
         }
-        if (carry.empty()) {
-            validateSlice(raw.substr(0, lastNl + 1U));
-        } else {
-            carry.append(raw.substr(0, lastNl + 1U));
+        auto complete = raw.substr(0, lastNl + 1U);
+        if (!carry.empty()) {
+            // Only the first line can straddle this buffer boundary.
+            const auto split = complete.find('\n') + 1U;
+            carry.append(complete.substr(0, split));
             validateSlice(carry);
-            carry.clear();
+            complete.remove_prefix(split);
         }
+        validateSlice(complete);
         carry.assign(raw.substr(lastNl + 1U));
     }
     if (input.bad()) {
@@ -1980,9 +1990,15 @@ void validateVoxelsStreaming(
 
     verifyChecksumValue(manifest, "chunks/voxels.lvx", hash);
     if (parseFailure) std::rethrow_exception(parseFailure);
-    if (fallbackNeeded) {
-        static_cast<void>(readVoxels(readText(path), false));
-    }
+    if (!fallbackNeeded) return ordered.finish();
+
+    // Unordered or noncanonical input needs the compatibility reader. A
+    // concurrent save could replace the file between reads, so check it again.
+    ordered = {};
+    input.close();
+    const auto text = readText(path);
+    verifyChecksum(manifest, "chunks/voxels.lvx", text);
+    return readVoxels(text, keepVoxels);
 }
 
 } // namespace
@@ -2878,10 +2894,6 @@ SpatialWorld WorldProjectStore::read(
     }
 
     const std::filesystem::path voxelPath = projectDirectory / "chunks" / "voxels.lvx";
-    std::string voxelText;
-    if (keepVoxels) {
-        voxelText = readText(voxelPath);
-    }
     std::string surfaceText = readText(projectDirectory / "surfaces.lvs");
     std::string entityText = readText(projectDirectory / "entities.lve");
     std::string labelText = readText(projectDirectory / "labels.lvl");
@@ -2893,9 +2905,6 @@ SpatialWorld WorldProjectStore::read(
         schemaV3
         ? readText(projectDirectory / "managed.lmc")
         : std::string{};
-    if (keepVoxels) {
-        verifyChecksum(manifest, "chunks/voxels.lvx", voxelText);
-    }
     verifyChecksum(manifest, "surfaces.lvs", surfaceText);
     verifyChecksum(manifest, "entities.lve", entityText);
     verifyChecksum(manifest, "labels.lvl", labelText);
@@ -2906,12 +2915,7 @@ SpatialWorld WorldProjectStore::read(
         verifyChecksum(manifest, "managed.lmc", managedText);
     }
 
-    if (keepVoxels) {
-        world.voxels = readVoxels(voxelText, true);
-        voxelText = {};
-    } else {
-        validateVoxelsStreaming(voxelPath, manifest);
-    }
+    world.voxels = readVoxelsStreaming(voxelPath, manifest, keepVoxels);
 
     // Keep the validated bytes as each parser’s backing storage.
     std::istringstream surfaces(std::move(surfaceText));

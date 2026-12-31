@@ -24,6 +24,11 @@ export interface RuntimePaths {
   readonly editor: string;
 }
 
+export function samePath(left: string, right: string) {
+  return process.platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() :
+    resolve(left) === resolve(right);
+}
+
 export function supportedPlatform(value = process.platform): SupportedPlatform {
   if (value === 'win32' || value === 'darwin' || value === 'linux') {
     return value;

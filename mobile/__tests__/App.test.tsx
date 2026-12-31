@@ -9,13 +9,14 @@ jest.mock("react-native-safe-area-context", () => ({
 }));
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { ActivityIndicator, Alert, AppState, Dimensions, Linking, Share, Switch, Text, TextInput, StatusBar } from "react-native";
+import { ActivityIndicator, Alert, AppState, Dimensions, Linking, ScrollView, Share, Switch, Text, TextInput, StatusBar } from "react-native";
 import { checkInterval, defaults, exportPreferences } from "../../shared/preferences";
 import { formatMarker, incompatibleBuild, runningNotes } from "../../shared/releases";
 import type { AccountOverview } from "../../shared/account";
 import { ApiError, UnconfirmedChange } from "../src/api";
 import { watch } from "../src/live";
-import { mobileVersion } from "../src/preferences";
+import { mobileVersion, PhoneSettings } from "../src/preferences";
+import { SettingsPanel } from "../src/SettingsPanel";
 import { DISTRIBUTION } from "../src/config";
 import { encode, platform, utf8 } from "../src/platform";
 import { parseRuntime, type Runtime, type Home } from "../src/models";
@@ -250,7 +251,7 @@ test.each([
     });
     expect(
       renderer?.root.findByProps({
-        accessibilityLabel: "Allow inferred outdoor occupancy for Outside",
+        accessibilityLabel: "Allow inferred outdoor occupancy for Outside · outside",
       }).props.disabled,
     ).toBe(disabled);
     await act(async () => {
@@ -328,7 +329,7 @@ test("camera and capture confirmation buttons use scoped controller confirmation
     renderer?.root
       .findByProps({
         accessibilityRole: "button",
-        accessibilityLabel: "Enable cloud inference",
+        accessibilityLabel: "Enable cloud inference for Camera · camera",
       })
       .props.onPress();
   });
@@ -1510,10 +1511,10 @@ test('temporary control and a future wall-switch setting are independent confirm
   const accept = async () => act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
   try {
     await tab('Lights');
-    await press('Force duration · Until I resume Auto');
+    await press('Force duration · Until I resume Auto for Desk lamp · light.desk');
     expect(text()).not.toContain('Until rooms are empty');
-    await press('15 minutes');
-    await press('Force Off');
+    await press('Set force duration to 15 minutes for Desk lamp · light.desk');
+    await press('Force Off for Desk lamp · light.desk');
     expect(dialog.mock.lastCall?.[1]).toMatch(/15 minutes/);
     expect(write).not.toHaveBeenCalled();
     await accept();
@@ -1524,26 +1525,71 @@ test('temporary control and a future wall-switch setting are independent confirm
       zones:[{id:'desk',name:'Desk'}]};
     await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:2,lights:[held]}); });
     expect(text()).toContain(new Date(held.overrideUntil).toLocaleString());
-    await press('Wall switch · Until I resume Auto');
-    await press('Until rooms are empty');
+    await press('Wall switch · Until I resume Auto for Desk lamp · light.desk');
+    await press('Set wall switch to Until rooms are empty for Desk lamp · light.desk');
     expect(dialog.mock.lastCall?.[1]).toMatch(/future/i);
     await accept();
     expect(write).toHaveBeenLastCalledWith('a', 'wallSwitch', 'lamp', {
       return_to_auto:'when_empty', expected_config_revision:7,
     });
-    await press('Resume Auto');
+    await press('Resume Auto for Desk lamp · light.desk');
     await act(async () => {
       jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:3,lights:[{...held,overrideId:'next'}]});
     });
     await accept();
     expect(write).toHaveBeenCalledTimes(2);
     expect(text()).toContain('confirm again');
-    await press('Resume Auto');
+    await press('Resume Auto for Desk lamp · light.desk');
     await accept();
     expect(write).toHaveBeenLastCalledWith('a', 'mode', 'lamp', {
       mode:'auto', expected_config_revision:7, expected_override_mode:'forced_off', expected_override_id:'next',
     });
   } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test('retiring an unused selection identifies the device and rejects a changed live review', async () => {
+  const {press, renderer, write, runtime, light, text, tab, controller} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const show = (entity: string, eventSequence: number) => act(async () => {
+    const live = jest.mocked(watch).mock.lastCall;
+    live?.[3]('Live');
+    live?.[2]({...runtime, eventSequence, edge: {...runtime.edge, id: 'edge'}, lifecycleStatus: 'applied',
+      applied: 'shadow', appliedRevision: 7, lights: [{...light, managed: false, entity}]});
+  });
+  try {
+    await show('light.desk', 2);
+    await tab('Lights');
+    await press('Retire Desk lamp · light.desk');
+    expect(dialog.mock.lastCall?.[0]).toContain('Desk lamp');
+    expect(dialog.mock.lastCall?.[1]).toMatch(/light.desk.*Home Assistant/s);
+    await show('light.other', 3);
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(text()).toContain('confirm again');
+    expect(write).not.toHaveBeenCalled();
+    jest.mocked(controller.api.runtime).mockResolvedValueOnce({...runtime, eventSequence: 4, configRevision: 8, lights: []});
+    await press('Retire Desk lamp · light.other');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(write).toHaveBeenCalledWith('a','retire','lamp',{
+      expected_config_revision: 7, expected_world_revision: 2, expected_entity_id: 'light.other', expected_edge_id: 'edge',
+    });
+    expect(text()).toContain('Selection retired');
+    expect(text()).not.toContain('light.other');
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test('People shows an earlier rejection after reopening without changing the reading', async () => {
+  const {renderer, runtime, text, tab} = await propertyFixture();
+  try {
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence: 2,
+        corrections: [{correctionId: 'x'.repeat(43), sectionId: 'room', requestedCount: 7,
+          worldRevision: runtime.worldRevision, status: 'rejected'}]});
+    });
+    await tab('People');
+    expect(text()).toContain('Controller rejected the correction to 7');
+    expect(text()).toMatch(/2\s+people/);
+    expect(text()).not.toContain('Correction queued');
+  } finally { await act(async () => { renderer.unmount(); }); }
 });
 
 test('Resume all confirms the property and holds again after a live replacement', async () => {
@@ -1584,20 +1630,20 @@ test('manual light control requires a matching fixture and a deliberate confirma
   await tab('Lights');
   const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
   try {
-    await press('Force On');
+    await press('Force On for Desk lamp · light.desk');
     expect(write).not.toHaveBeenCalled();
     expect(dialog.mock.lastCall?.slice(0, 2).join(' ')).toMatch(/Desk lamp/);
     expect(dialog.mock.lastCall?.slice(0, 2).join(' ')).toMatch(/Force On/);
     await act(async () => { dialog.mock.lastCall?.[2]?.[0]?.onPress?.(); });
     expect(write).not.toHaveBeenCalled();
-    await press('Force On');
+    await press('Force On for Desk lamp · light.desk');
     await act(async () => {
       jest.mocked(watch).mock.lastCall?.[2]({...runtime, lights: [{...light, entity: 'light.replaced'}]});
       dialog.mock.lastCall?.[2]?.[1]?.onPress?.();
     });
     expect(write).not.toHaveBeenCalled();
     expect(text()).toContain('confirm again');
-    await press('Force On');
+    await press('Force On for Desk lamp · light.replaced');
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
     expect(write).toHaveBeenCalledWith('a', 'mode', 'lamp', {
       mode: 'forced_on', expected_config_revision: 7, expected_override_mode: 'auto',
@@ -2069,7 +2115,9 @@ test('a blocked transfer goes straight to the right household and duplicate sess
   jest.spyOn(c.api,'login').mockResolvedValue(null);
   jest.spyOn(c.api,'homes').mockResolvedValue([]);
   jest.spyOn(c.api,'account').mockResolvedValue(account);
-  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const invite = jest.spyOn(c.api,'invite').mockImplementation(async (householdId,email,role) => ({
+    householdId,email,role,invitationCode:'single-use-code',invitationId:'issued',expiresAt:new Date(Date.now()+60000).toISOString(),
+  }));
   const revoke = jest.spyOn(c.api,'revokeSession').mockResolvedValue();
   const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
   try {
@@ -2095,7 +2143,7 @@ test('a blocked transfer goes straight to the right household and duplicate sess
     expect(dialog.mock.lastCall?.[1]).toContain('Cottage');
     expect(invite).not.toHaveBeenCalled();
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
-    expect(invite).toHaveBeenCalledWith('family','next@example.test',expect.anything());
+    expect(invite).toHaveBeenCalledWith('family','next@example.test','owner',expect.anything());
   } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
 });
 
@@ -2116,7 +2164,9 @@ test('household lookup identifies a similarly named property before an Owner han
   jest.spyOn(c.api,'login').mockResolvedValue(null);
   jest.spyOn(c.api,'homes').mockResolvedValue([]);
   jest.spyOn(c.api,'account').mockResolvedValue(account);
-  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const invite = jest.spyOn(c.api,'invite').mockImplementation(async (householdId,email,role) => ({
+    householdId,email,role,invitationCode:'single-use-code',invitationId:'issued',expiresAt:new Date(Date.now()+60000).toISOString(),
+  }));
   const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
   const search = async (term:string) => act(async () => {
     renderer.root.findByProps({accessibilityLabel:'Search households'}).props.onChangeText(term);
@@ -2153,7 +2203,7 @@ test('household lookup identifies a similarly named property before an Owner han
     expect(dialog.mock.lastCall?.[1]).toContain('2 properties');
     expect(invite).not.toHaveBeenCalled();
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
-    expect(invite).toHaveBeenCalledWith('south','next@example.test',expect.anything());
+    expect(invite).toHaveBeenCalledWith('south','next@example.test','owner',expect.anything());
   } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
 });
 
@@ -2167,7 +2217,9 @@ test.each(['recipient', 'household', 'panel'])('changing the %s cancels an open 
     sessions:[{id:'this-phone', current:true, client:'mobile', createdAt:date, expiresAt:date}],
     households:['north','south'].map(id => ({id,name:'Family',role:'owner',outcome:'remove',properties:[]})),
   });
-  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const invite = jest.spyOn(c.api,'invite').mockImplementation(async (householdId,email,role) => ({
+    householdId,email,role,invitationCode:'single-use-code',invitationId:'issued',expiresAt:new Date(Date.now()+60000).toISOString(),
+  }));
   const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
   const type = (email:string) => act(async () => {
     renderer.root.findByProps({accessibilityLabel:'New Owner email'}).props.onChangeText(email);
@@ -2201,7 +2253,7 @@ test.each(['invitation', 'session'] as const)('confirmed %s is acknowledged if t
   jest.spyOn(c.api, 'homes').mockResolvedValue([]);
   jest.spyOn(c.api, 'account').mockResolvedValueOnce(account).mockRejectedValue(new Error('private network detail'));
   jest.spyOn(c.api, 'revokeSession').mockResolvedValue();
-  jest.spyOn(c.api, 'acceptInvitation').mockResolvedValue();
+  jest.spyOn(c.api, 'acceptInvitation').mockResolvedValue({householdId:'a',role:'manager'});
   const dialog = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => buttons?.[1]?.onPress?.());
   try {
     await act(async () => { await c.login('owner', 'test'); });
@@ -2214,6 +2266,7 @@ test.each(['invitation', 'session'] as const)('confirmed %s is acknowledged if t
       });
       await press('Join household');
       expect(text()).toContain('Invitation accepted');
+      expect(text()).toContain('Manager');
       expect(text()).not.toContain('Join household');
     } else {
       await press('Active sessions (2)');
@@ -2266,10 +2319,10 @@ test('account controls bind invitation delivery and export to the active setting
   jest.spyOn(c.api, 'homes').mockResolvedValue([]);
   jest.spyOn(c.api, 'account').mockResolvedValue(account);
   const delivered = jest.fn().mockResolvedValue(undefined);
-  const send = jest.spyOn(c.api, 'inviteOwner').mockImplementation(async (_id, _email, action) => {
+  const send = jest.spyOn(c.api, 'invite').mockImplementation(async (householdId, email, role, action) => {
     if (!action?.current()) throw new Error('Inactive invitation');
     action.delivered = delivered;
-    return 'one-time-code';
+    return {householdId,email,role,invitationCode:'one-time-code',invitationId:'issued',expiresAt:new Date(Date.now()+60000).toISOString()};
   });
   const share = jest.spyOn(Share, 'share').mockResolvedValue({action: Share.sharedAction, activityType: undefined});
   jest.spyOn(c.api, 'exportAccount').mockImplementation(async (reviewed, action) => {
@@ -2865,6 +2918,234 @@ test('a count draft belongs to the original section when filtering and sorting b
   } finally { await act(async () => { renderer.unmount(); }); }
 });
 
+test('sign-in, Settings and verification start with independent scroll positions', async () => {
+  const {controller, renderer, press, text} = await settingsFixture();
+  jest.spyOn(controller.api, 'login').mockResolvedValue('challenge');
+  // The native scroll view owns the offset, which can hide controls after reading the invitation.
+  const viewport = () => renderer.root.findByType(ScrollView);
+  const email = () => renderer.root.findByProps({accessibilityLabel:'Email', secureTextEntry:false});
+  try {
+    await press('No thanks');
+    const initial = viewport();
+    await act(async () => { email().props.onChangeText('invited@example.test'); });
+    expect(viewport()).toBe(initial);
+    await press('Settings');
+    const settings = viewport();
+    expect(settings).not.toBe(initial);
+    await press('Done · Close settings');
+    const signIn = viewport();
+    expect(signIn).not.toBe(settings);
+    expect(email().props.value).toBe('invited@example.test');
+    await act(async () => { await controller.login('invited@example.test', 'test'); });
+    expect(text()).toContain('Two-factor verification');
+    expect(viewport()).not.toBe(signIn);
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('an invited first-time user can find enrollment and reach acceptance directly from a genuinely empty list', async () => {
+  const {controller:c,renderer,press,text} = await settingsFixture();
+  const account: AccountOverview = {id:'user', email:'invited@example.test', createdAt:'2026-01-01',
+    sessions:[], households:[], review:'review'};
+  const home: Home = {id:'cabin',name:'Cabin',role:'viewer',lifecycle:'shadow',edgeOnline:true};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  const properties = jest.spyOn(c.api,'homes').mockResolvedValueOnce([]).mockResolvedValue([home]);
+  jest.spyOn(c.api,'account').mockResolvedValue(account);
+  const join = jest.spyOn(c.api,'acceptInvitation').mockResolvedValue({householdId:'family',role:'viewer'});
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+  try {
+    for (const part of ['HTTPS','Studio','Create owner account','invited email','pairing']) expect(text()).toContain(part);
+    await act(async () => { await c.login('invited@example.test','test'); });
+    await press('Accept invitation');
+    expect(text()).toContain('invited@example.test');
+    const type = (code:string) => act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'One-time invitation',secureTextEntry:true}).props.onChangeText(code);
+    });
+    await type('old');
+    await press('Join household');
+    await type('updated-code');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(join).not.toHaveBeenCalled();
+    await press('Join household');
+    expect(dialog.mock.lastCall?.[1]).toContain('Owner');
+    expect(dialog.mock.lastCall?.[1]).not.toContain('updated-code');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(join).toHaveBeenCalledWith('updated-code',expect.anything());
+    expect(text()).toContain('Invitation accepted');
+    expect(text()).toContain('Viewer');
+    expect(properties).toHaveBeenCalledTimes(2);
+    await press('Done · Close settings');
+    expect(text()).toContain('Cabin · viewer');
+  } finally { dialog.mockRestore(); await act(async () => {renderer.unmount();}); }
+});
+
+test('an accepted invitation stays confirmed when the refreshed list restores the previously selected property', async () => {
+  const {controller: c, renderer, press, text, saved} = await settingsFixture();
+  const home: Home = {id:'returning', name:'Family', role:'viewer', lifecycle:'shadow', edgeOnline:false};
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValueOnce([]).mockResolvedValue([home]);
+  jest.spyOn(c.mapping, 'select').mockResolvedValue();
+  jest.spyOn(c.api, 'runtime').mockResolvedValue({homeId:home.id, lifecycle:'shadow', eventSequence:2,
+    worldRevision:3, configRevision:5, edge:{state:'offline', online:false, observedAt:null}, lights:[], cameras:[], sections:[]});
+  const account = jest.spyOn(c.api, 'account').mockResolvedValue({id:'user', email:'family@example.test',
+    createdAt:'2026-01-01', sessions:[], households:[], review:'review'});
+  const join = jest.spyOn(c.api, 'acceptInvitation').mockResolvedValue({householdId:'family', role:'viewer'});
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => buttons?.[1]?.onPress?.());
+  try {
+    await act(async () => { await c.login('invited@example.test', 'test'); });
+    saved.set('lumen_selected_home_id', home.id);
+    await press('Accept invitation');
+    await act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'One-time invitation',secureTextEntry:true}).props.onChangeText('accepted-code');
+    });
+    await press('Join household');
+    expect(join).toHaveBeenCalledTimes(1);
+    expect(c.getSnapshot().home?.id).toBe(home.id);
+    expect(text()).toContain('Invitation accepted');
+    expect(text()).not.toContain('Join household');
+    expect(account).toHaveBeenCalledTimes(2);
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+async function changeAccountRole(c: Controller) {
+  const home: Home = {id: 'role-change', name: 'Family', role: 'owner', lifecycle: 'shadow', edgeOnline: false};
+  const runtime: Runtime = {homeId:home.id, lifecycle:'shadow', eventSequence:2,
+    worldRevision:3, configRevision:5, edge:{state:'offline', online:false, observedAt:null}, lights:[], cameras:[], sections:[]};
+  jest.spyOn(c.mapping, 'select').mockResolvedValue();
+  jest.spyOn(c.api, 'runtime').mockResolvedValue(runtime);
+  await act(async () => { await c.select(home); });
+  const stream = jest.mocked(watch).mock.lastCall?.[2];
+  if (!stream) throw new Error('Expected a live property subscription');
+  let sequence = runtime.eventSequence;
+  return async (role: Home['role']) => {
+    await act(async () => { stream({...runtime, eventSequence: ++sequence, home: {...home, role}}); });
+    expect(c.getSnapshot().home?.role).toBe(role);
+  };
+}
+
+test('live property access changes preserve in-flight account setup and its final receipt', async () => {
+  const {c, text, press, setup, prepare, replace, proof, close} = await authenticatorFixture();
+  try {
+    const change = await changeAccountRole(c);
+    const opening = deferred<typeof setup>();
+    prepare.mockImplementationOnce(() => opening.promise);
+    await press('Prepare new authenticator');
+    await change('viewer');
+    await act(async () => { opening.resolve(setup); });
+    expect(text()).toContain(setup.totpSecret);
+    await press('I saved my new recovery codes');
+    await proof();
+    const confirming = deferred<'replaced'>();
+    replace.mockImplementationOnce(() => confirming.promise);
+    await press('Replace authenticator');
+    await change('manager');
+    await act(async () => { confirming.resolve('replaced'); });
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('Authenticator replaced.');
+    expect(text()).toContain('Load account details');
+    expect(text()).not.toMatch(/ABCDE-|Active sessions/);
+    await change('viewer');
+    expect(text()).toContain('Authenticator replaced.');
+    expect(text()).not.toContain('Property access changed.');
+  } finally { await close(); }
+});
+
+test('a role downgrade closes a household review and invalidates the pending invitation', async () => {
+  const {c, renderer, press, text, dialog, close} = await authenticatorFixture();
+  try {
+    const change = await changeAccountRole(c);
+    await press('Back to account');
+    const prior = await c.api.account();
+    jest.mocked(c.api.account).mockResolvedValue({...prior, households: [{
+      id: 'family', role: 'owner', name: 'Family', outcome: 'transfer',
+      properties: [{id: 'role-change', name: 'Family', paired: true}],
+    }]});
+    await press('Refresh account');
+    const invite = jest.spyOn(c.api, 'invite');
+    await press('Invite member to Family');
+    await act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'Member email'}).props.onChangeText('person@example.test');
+    });
+    dialog.mockImplementationOnce(() => undefined);
+    await press('Create Viewer invitation');
+    const confirm = dialog.mock.lastCall?.[2]?.[1]?.onPress;
+    expect(confirm).toBeDefined();
+    await change('viewer');
+    await act(async () => { confirm?.(); });
+    expect(invite).not.toHaveBeenCalled();
+    expect(text()).toContain('Property access changed.');
+    expect(text()).toContain('Load account details');
+    expect(text()).not.toMatch(/Invite member|Create Viewer invitation|Manage access to/);
+  } finally { await close(); }
+});
+
+test.each(['downloading', 'installing', 'pending', 'ready'] as const)('phone reset availability during %s', async apkPhase => {
+  const settings = new PhoneSettings({read: async () => null, write: async () => {}, delete: async () => {}});
+  jest.spyOn(settings, 'getSnapshot').mockReturnValue({...settings.getSnapshot(), busy: false, apkPhase});
+  let view: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { view = create(<SettingsPanel settings={settings} updateOnly={false} mappingBusy={false}/>); });
+    const reset = view?.root.findByProps({accessibilityRole:'button', accessibilityLabel:'Restore default preferences'});
+    expect(reset?.props.disabled).toBe(apkPhase !== 'ready');
+  } finally {
+    await act(async () => { view?.unmount(); });
+    settings.dispose();
+  }
+});
+
+test('a live role change during a join preserves its confirmed receipt and retires the old account review', async () => {
+  const {c, renderer, press, text, close} = await authenticatorFixture();
+  try {
+    const change = await changeAccountRole(c);
+    const joining = deferred<{householdId: string; role: 'viewer'}>();
+    const accept = jest.spyOn(c.api, 'acceptInvitation').mockReturnValue(joining.promise);
+    await press('Back to account');
+    await press('Accept invitation');
+    await act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'One-time invitation', secureTextEntry:true}).props.onChangeText('pending-code');
+    });
+    await press('Join household');
+    await change('viewer');
+    await act(async () => { joining.resolve({householdId:'family', role:'viewer'}); });
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('Invitation accepted.');
+    expect(text()).toContain('Load account details');
+    expect(text()).not.toMatch(/Join household|pending-code|Active sessions/);
+  } finally { await close(); }
+});
+
+test('account setup codes stay visible across a property access change while Settings stays open', async () => {
+  const {c, text, press, setup, proof, close} = await authenticatorFixture();
+  try {
+    const home: Home = {id: 'role-change', name: 'Family', role: 'owner', lifecycle: 'shadow', edgeOnline: false};
+    jest.spyOn(c.mapping, 'select').mockResolvedValue();
+    jest.spyOn(c.api, 'runtime').mockResolvedValue({homeId:home.id, lifecycle:'shadow', eventSequence:2,
+      worldRevision:3, configRevision:5, edge:{state:'offline', online:false, observedAt:null}, lights:[], cameras:[], sections:[]});
+    await act(async () => { await c.select(home); });
+    await press('Prepare new authenticator');
+    await act(async () => { await c.select({...home, role: 'viewer'}); });
+    expect(text()).toContain(setup.totpSecret);
+    for (const code of setup.recoveryCodes) expect(text()).toContain(code);
+    await press('I saved my new recovery codes');
+    expect(text()).not.toContain(setup.totpSecret);
+    await proof();
+    await press('Replace authenticator');
+    expect(text()).toContain('Authenticator replaced.');
+  } finally { await close(); }
+});
+
+test('an empty property search offers clearing the filter without implying the account needs an invitation', async () => {
+  const {controller:c,renderer,text} = await settingsFixture();
+  const home: Home = {id:'cabin',name:'Cabin',role:'viewer',lifecycle:'shadow',edgeOnline:true};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([home,{...home,id:'another'}]);
+  try {
+    await act(async () => { await c.login('user','password'); });
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'Search properties'}).props.onChangeText('absent'); });
+    expect(text()).toContain('No matching properties');
+    expect(text()).not.toContain('Accept invitation');
+  } finally { await act(async () => {renderer.unmount();}); }
+});
+
 test('a failed property list request keeps sign-out and retry available without claiming the home list is empty', async () => {
   const {controller: c,renderer,press,text} = await settingsFixture();
   jest.spyOn(c.api, 'login').mockResolvedValue(null);
@@ -2873,6 +3154,7 @@ test('a failed property list request keeps sign-out and retry available without 
     await act(async () => { await c.login('user', 'password'); });
     expect(text()).toContain('Property list unavailable');
     expect(text()).not.toContain('No properties are available');
+    expect(text()).not.toContain('Accept invitation');
     expect(text()).toContain('Sign out');
     await press('Refresh properties');
     expect(text()).toContain('No properties are available');
@@ -2992,6 +3274,101 @@ test('Check controller keeps the survey draft on the local revision until a diff
     request.mockRestore();
     await act(async () => { await c.mapping.finish(false); renderer.unmount(); });
   }
+});
+
+test('Map restores pasted and edited survey positions while navigating this pass', async () => {
+  const device = nativeFixture();
+  const {controller:c,renderer,press,text} = await settingsFixture(undefined,device.native);
+  const home:Home = {id:'survey',name:'Studio',role:'manager',lifecycle:'shadow',edgeOnline:true};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([home]);
+  jest.spyOn(c.api,'runtime').mockResolvedValue({homeId:home.id,lifecycle:'shadow',eventSequence:2,
+    configRevision:3,worldRevision:1,lights:[],cameras:[],sections:[],edge:{online:false,state:'offline',observedAt:null}});
+  jest.spyOn(c.mapping,'checkCapabilities').mockResolvedValue();
+  jest.spyOn(c.mapping,'access').mockResolvedValue({origin:'https://edge.test',token:'test'});
+  const tab = (accessibilityLabel:string) => act(async () => {
+    renderer.root.findByProps({accessibilityRole:'tab',accessibilityLabel}).props.onPress();
+  });
+  const leave = async () => { await tab('Home'); await press('Mapping pass active · Return to Map'); };
+  const field = (accessibilityLabel = 'Camera X Y Z in metres') => renderer.root.findByProps({accessibilityLabel});
+  const frame = (sequence:number) => act(async () => {
+    device.emit({type:'frame',capture_id:c.mapping.active,sequence,frame_id:'f'+sequence,timestamp_ns:sequence+1,
+      rgb_bytes:'AQID',metadata:{pose_confidence:1,pose_transform_column_major:[1,0,0,0,0,1,0,0,0,0,1,0,sequence,0,0,1]}});
+    await flush();
+  });
+  try {
+    await act(async () => { await c.login('user','password'); await c.select(home); });
+    await tab('Map');
+    await press('Pause uploads');
+    await press('Start mapping pass');
+    await frame(0);
+    const id = c.mapping.active;
+    await press('Paste three positions');
+    const input = '0 1.4 0\n2 1.4 0\n2 1.4 2';
+    await act(async () => { field('Survey positions A, B and C').props.onChangeText(input); });
+    await leave();
+    expect(field('Survey positions A, B and C').props.value).toBe(input);
+    await press('Use these positions');
+    await press('Mark position A');
+    await leave();
+    expect(field().props.editable).toBe(false);
+    await frame(1);
+    await leave();
+    expect(field().props.value).toBe('2 1.4 0');
+    expect(text()).toContain('2 1.4 2');
+    await act(async () => { field().props.onChangeText('2 1.5 0'); });
+    await leave();
+    expect(field().props.value).toBe('2 1.5 0');
+    await press('Mark position B');
+    await tab('Lights');
+    await frame(2);
+    await press('Mapping pass active · Return to Map');
+    expect(field().props.value).toBe('2 1.4 2');
+    expect(c.mapping.active).toBe(id);
+    expect(c.mapping.spool.passes[0]?.frames.flatMap(row => row.metadata.survey_anchor ?? []))
+      .toEqual([[0,1.4,0],[2,1.5,0]].map(position_m => ({world_revision:1,position_m})));
+    await act(async () => { await c.mapping.finish(false); });
+    await press('Start mapping pass');
+    expect(field().props.value).toBe('');
+    expect(text()).not.toContain('2 1.4 2');
+  } finally { await act(async () => { await c.mapping.finish(false); renderer.unmount(); }); }
+});
+
+test('repeated light and camera actions identify the target even with duplicate names and reordered rows', async () => {
+  const {renderer,controller:c,tab,press,light,runtime,write} = await propertyFixture();
+  const first = {...light,id:'north',name:'Desk',entity:'light.north'};
+  const second = {...light,id:'south',name:'Desk',entity:'light.south'};
+  const camera:Runtime['cameras'][number] = {id:'one', name:'Hall', state:'online',calibrated:true,
+    observedAt:null,cloudEnabled:false,cloudActive:null};
+  const other = [1,2,3].map(id => ({...light,id:'spare'+id,entity:'light.spare'+id}));
+  const loaded = {...runtime,eventSequence:2,lights:[first,second,...other],cameras:[camera,{...camera,id:'two'}]};
+  const button = (accessibilityLabel:string) => renderer.root.findByProps({accessibilityRole:'button',accessibilityLabel});
+  try {
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2](loaded); });
+    await tab('Lights');
+    for (const item of [first,second]) for (const action of ['Force On','Force Off','Resume Auto','Classify as outside'])
+      expect(button(action + ' for Desk · ' + item.entity).props.disabled).toBe(false);
+    const changed = {...loaded,eventSequence:3,lights:[{...second,managed:false},first,...other]};
+    jest.mocked(c.api.runtime).mockResolvedValue(changed);
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2](changed); });
+    expect(button('Force On for Desk · light.south').props.disabled).toBe(true);
+    expect(button('Classify as outside for Desk · light.south').props.disabled).toBe(true);
+    const search = renderer.root.findByProps({accessibilityLabel:'Search lights'});
+    await act(async () => { search.props.onChangeText('north'); });
+    expect(renderer.root.findAllByProps({accessibilityLabel:'Classify as outside for Desk · light.south'})).toHaveLength(0);
+    await press('Classify as outside for Desk · light.north');
+    expect(write).toHaveBeenCalledWith('a','classification','north',expect.objectContaining({classification:'outdoor_property'}));
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...changed,eventSequence:4,
+      lights:[{...first,classification:'outdoor_property'},second,...other]}); });
+    expect(button('Classify as indoor for Desk · light.north').props.disabled).toBe(false);
+    expect(renderer.root.findByProps({accessibilityLabel:'Allow inferred outdoor occupancy for Desk · light.north'}).props.disabled).toBe(false);
+    await tab('Cameras');
+    for (const id of ['one','two']) expect(button('Enable cloud inference for Hall · '+id).props.disabled).toBe(false);
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...loaded,eventSequence:5,
+      cameras:[{...camera,id:'two',cloudEnabled:true},camera]}); });
+    await press('Disable cloud inference for Hall · two');
+    expect(write).toHaveBeenLastCalledWith('a','cloud','two',expect.objectContaining({enabled:false}));
+  } finally { await act(async () => { renderer.unmount(); }); }
 });
 
 test('Map keeps survey coordinates through lost tracking and prevents unusable marks', async () => {

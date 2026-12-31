@@ -1,4 +1,44 @@
-import type {OccupancyReconciliationReceipt, SectionOccupancy} from './contracts.js';
+import type {OccupancyCorrection, OccupancyReconciliationReceipt, SectionOccupancy} from './contracts.js';
+
+export const correctionHistoryLimit = 32;
+
+function validCorrectionId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(value);
+}
+
+/** Both JSON and Protobuf carry coordinator results in acceptance order. */
+export function parseOccupancyCorrections(value: unknown): OccupancyCorrection[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > correctionHistoryLimit) {
+    throw new Error('Invalid occupancy correction history.');
+  }
+  const ids = new Set<string>();
+  return value.map((row: unknown) => {
+    if (!row || typeof row !== 'object' || !('correctionId' in row) ||
+        !validCorrectionId(row.correctionId) || ids.has(row.correctionId) ||
+        !('sectionId' in row) || typeof row.sectionId !== 'string' || !row.sectionId.trim() ||
+        !('worldRevision' in row) || typeof row.worldRevision !== 'number' ||
+        !Number.isSafeInteger(row.worldRevision) || row.worldRevision < 0 ||
+        !('requestedCount' in row) || typeof row.requestedCount !== 'number' ||
+        !Number.isSafeInteger(row.requestedCount) || row.requestedCount < 0 || row.requestedCount > 10_000 ||
+        !('status' in row) || (row.status !== 'queued' && row.status !== 'applied' &&
+          row.status !== 'rejected' && row.status !== 'unconfirmed')) {
+      throw new Error('Invalid occupancy correction result.');
+    }
+    ids.add(row.correctionId);
+    return {correctionId: row.correctionId, sectionId: row.sectionId, worldRevision: row.worldRevision,
+      requestedCount: row.requestedCount, status: row.status};
+  });
+}
+
+export function correctionDescription({requestedCount, status}: OccupancyCorrection): string {
+  switch (status) {
+    case 'queued': return `Correction to ${requestedCount} queued. Waiting for the controller.`;
+    case 'applied': return `Controller applied the correction to ${requestedCount}. The reported count can change independently.`;
+    case 'rejected': return `Controller rejected the correction to ${requestedCount}. Review the current count before retrying.`;
+    case 'unconfirmed': return `Could not confirm the correction to ${requestedCount}. Refresh and review the current count.`;
+  }
+}
 
 /** Accept a written headcount, never decimal, exponential or signed input. */
 export function parseOccupancyCount(text: string): number | undefined {
@@ -29,7 +69,10 @@ export function parseOccupancyReceipt(
       !('status' in value) || value.status !== 'queued') {
     throw new Error('Could not confirm this occupancy correction. Refresh the section before retrying.');
   }
-  return {homeId, sectionId, requestId, requestedCount, status: 'queued'};
+  const receipt = {homeId, sectionId, requestId, requestedCount, status: 'queued' as const};
+  if (!('correctionId' in value)) return receipt;
+  if (!validCorrectionId(value.correctionId)) throw new Error('Invalid occupancy correction identity.');
+  return {...receipt, correctionId: value.correctionId};
 }
 
 interface Detail {

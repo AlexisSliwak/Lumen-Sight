@@ -28,6 +28,15 @@ SDK. Put the SDK command-line tools on your Bash path and accept the SDK
 licenses. From `mobile/`, install the same set of packages used by CI.
 The Gradle plugin also requests Build Tools 36 alongside version 37.
 
+On Windows, keep the checkout and Gradle cache paths short. If Ninja reports
+a filename longer than 260 characters, a generated object under `node_modules`
+points to the checkout, while a header under `caches/.../transforms` points
+to the Gradle cache. Set `GRADLE_USER_HOME` to a short, private folder before
+the first build. Use a fresh checkout such as `C:/src/lumen` and reinstall
+the phone dependencies there. Existing `mobile/android/app/.cxx` files can
+retain absolute paths to the old cache. Run the build a second time to
+check the cached paths.
+
 ```bash
 sdkmanager --package_file=android/sdk-packages.txt
 ```
@@ -58,10 +67,11 @@ Android JVM adapters. On macOS, `pnpm run build:ios` performs an unsigned debug
 build. Run `bash ../scripts/ci/test-ios-launcher.sh` next to check the installed
 icon and the Swift capture recovery bridge on a disposable iPhone simulator.
 CI requires both platform builds as well as typecheck, lint and tests.
-The Android job also assembles a release APK with a temporary test key. It
-checks the bundled JavaScript, signature and 16 KiB alignment of the APK and
-native libraries on both supported architectures. It removes the key and APK
-on exit. Production signing and real-camera capture need separate validation.
+The Android job builds an ordinary release and a direct Nightly with a
+temporary test key. It checks the JavaScript, signer and 16 KiB alignment on
+both supported architectures. Only the direct APK may request installation.
+The test removes both APKs and the key. Production signing and real-camera
+capture need separate validation.
 
 The app uses strict TypeScript, function components and hooks, Hermes, and React
 Native's New Architecture. Codegen TurboModule specs define the capture and secure
@@ -94,12 +104,24 @@ when you launch the matching build. A private repository requires signing
 in to GitHub through the browser. Keep the app installed if compatibility
 with saved passes cannot be verified.
 
-**Download Android installer** appears in a direct build only for a newer
-package signed by the same publisher. Android checks its signature. If the
-Stable package has a lower version code than the installed Nightly, wait
-for a newer Stable build. Removing the app or clearing its data may erase
-encrypted passes and pairing keys. Your store determines which builds are
-available and when they install.
+On a publisher-signed direct Android build, finish capture and uploads.
+Choose **Download update**. **Cancel download** stops the transfer.
+The app verifies the package, digest, publisher, version and data format.
+Choose **Later** to keep the download in Settings, or **Install update**.
+If prompted, choose **Review Android permission**, return to LumenSight
+and select **Install update** again. Confirm the replacement in Android.
+If the phone switches away before Android accepts the request, return to
+Settings and choose **Install update** again. If Android already has it,
+use **Check installation** before retrying. The app rechecks a postponed
+download locally when reopening the app. If Android is busy, wait and
+try again with the same download. If Android freed that space, check for
+updates and download the package again.
+Only an explicit download starts a transfer. Automatic checks never install
+an update. Store builds leave installation to the store.
+
+Android requires a newer version code from the same publisher. If Stable
+has a lower code than the installed Nightly, wait for the next compatible
+release. Removing the app or clearing data may erase passes and pairing keys.
 
 **Download phone source** opens the tagged source archive. Its
 `mobile/package.json` sets the running version and Android version name.
@@ -137,6 +159,13 @@ Leave out camera images, property details and access codes.
 
 ## Sign in and select a property
 
+If an Owner invited you, verify the coordinator’s HTTPS address with them.
+Use the invited email on that server. For a new account, open Studio and
+choose **Account → Create owner account**. Pick a name for your own
+household, save the recovery codes privately and **Verify enrollment**
+with an authenticator. That household is separate from the one you join.
+See [account setup](running-locally.md) if you need to finish enrollment.
+
 1. While signed out, choose **Change coordinator** if the address needs
    updating. Check **HTTPS address** and choose **Use this coordinator**
    or **Keep current address**. Password entry stays locked until you
@@ -145,7 +174,15 @@ Leave out camera images, property details and access codes.
 2. Enter your email and password. Supply an authenticator code or a saved
    single-use recovery code with its hyphens. If the challenge expires,
    enter your password again to start a fresh challenge.
-3. Select the property. Choose **Refresh properties** to find a new home.
+3. If you have an invitation, choose **Accept invitation** on the empty
+   property list or in **Settings → Load account details**. Check which
+   role the Owner offered before entering the one-time code. A local phone
+   pairing code is only for Map. Choose **Join household** if you accept
+   the responsibilities, including Owner access if offered. Check the
+   effective role on the confirmation. If a follow-up read fails, reload
+   account details.
+4. Select a property or choose **Refresh properties** to find a new home.
+   If the list is still empty, ask the Owner to add a property in Studio.
 
 Owners, Managers and Viewers see only homes available through their household
 memberships. The coordinator checks access for every property request.
@@ -164,7 +201,32 @@ returns. Check the connection before relying on a last known reading.
 Open **Settings → Load account details → Households**. **Show properties**
 lists property IDs and controller pairing. With several households or five
 properties in a household, search by household, property, ID or role. Check
-the IDs before sending an invitation or reviewing deletion.
+the IDs before sending an invitation or reviewing deletion. Accessible light
+and camera controls include the target name and entity or device ID.
+
+Household Owners can manage every current and future property together.
+
+- **Invite member** starts with **Viewer** for read-only access. Choose
+  **Manager** for lighting control, device configuration, mapping and
+  occupancy corrections. A new invitation for either role preserves an
+  existing member’s role. To change a Viewer or Manager to another limited
+  role, remove their access first and issue a fresh invitation.
+- **Invite Owner** is a separate handoff for full household control. An
+  existing member becomes an Owner only when accepting the Owner offer
+  with that confirmation.
+- Check the household ID, role and recipient before confirming. Share the
+  one-time code privately with the recipient. The deadline shown is the
+  original expiry, including after a retry. A used, withdrawn or expired
+  code needs a new invitation. Leaving the screen hides the code.
+- **Manage access** lists members and pending offers without codes.
+  **Withdraw invitation** cancels one offer. **Remove member** ends a
+  Viewer’s or Manager’s access and withdraws all pending offers to that
+  address in this household. Check every listed offer, including any Owner
+  invitation. An Owner cannot be removed here. If anything changed, use
+  **Refresh access** and review again.
+- Other households and sign-ins remain available. End local mapping
+  grants separately in Studio under **Controller → Paired phones** for
+  each affected property.
 
 In **Settings → Load account details**, open **Active sessions**.
 **This phone** appears above **Other sessions**, ordered newest first.
@@ -204,6 +266,10 @@ your password, a code from the current authenticator or an unused recovery
 code, and a six-digit code from the new authenticator. If you used a
 recovery code to sign in, you need another unused one for this step.
 
+A change to your property role leaves authenticator setup and invitation
+acceptance open. After you finish, load account details again to see current
+permissions. Leaving the app still clears sensitive fields.
+
 A successful replacement signs out your other coordinator sessions.
 It leaves local controller pairings alone. If the connection drops, check
 the replacement status before trying again.
@@ -222,8 +288,9 @@ ignored as soon as access changes. If the phone cannot confirm shutdown,
 choose **Retry camera stop** even from the property list, or **Retry sign out**
 if sign-out is pending. Close the app if the camera remains active.
 Expired or rejected account access returns to sign-in. A network
-failure leaves the last known state visible. A quiet or disconnected phone
-can learn of a remote change only on a later request, event or reconnect.
+failure leaves the last known state visible. The coordinator asks connected
+phones to recheck changed access even in a quiet room. A disconnected phone
+can learn of a remote change on a later request, event or reconnect.
 If the coordinator rejects a readiness check and the phone cannot verify
 your current role, **Access unconfirmed** suspends mapping and changes.
 Choose **Refresh property state** when connected. Saved passes and the
@@ -254,6 +321,8 @@ offline, use **Pause locally** from the bound desktop.
   frame. Check the last health report and frame times alongside the connection
   status. A past failure cannot tell you whether cloud processing is active.
   Owners enable encrypted cloud inference through explicit confirmation.
+  An attempted upload does not count as successful processing. Check
+  fresh status after a worker response or a change of consent.
 - **People** shows section counts, indoor/outdoor classification, uncertainty
   and manual reconciliation. Owners and Managers can correct a confirmed
   blind section using portal inference. Enter a whole number from 0 to
@@ -353,6 +422,13 @@ lights should return to zone demand. No wall-switch defaults change.
 If someone changes the mode while you confirm, the coordinator keeps the
 newer override. Review the refreshed mode before sending another request.
 
+An Owner can **Retire selection** for an unused light after the controller
+confirms Shadow and the latest settings. First release overrides with
+**Resume Auto**. Use Studio to turn off management, clear assignments and
+[remove any model references](running-locally.md#retire-a-selected-light).
+Check the entity ID and the property before confirming. Check controller
+sync separately. The Home Assistant device remains available for selection.
+
 Suppose Home Assistant accepts a request to turn a light on, never confirms
 it and then refuses a request to turn it off. If you switch the light on
 yourself, the controller can mistake that change for a delayed response and
@@ -398,8 +474,11 @@ drafts. A queued correction still needs a fresh controller reading.
 
 Reconciliation queues an audited request for the paired edge. The controller
 rechecks the world and section count at delivery. If either has changed, it
-leaves the correction unapplied. The reported count stays unchanged until
-the edge reports a new reading. Do not clear a count merely because a fixed
+leaves the correction unapplied. **People** shows the most recent correction
+for each section in the current world. Check whether the controller applied
+or rejected it. If the result is unavailable, refresh and review the count
+before retrying. An applied receipt confirms that request. Only a new
+controller reading updates the reported count. Do not clear a count merely because a fixed
 camera is temporarily offline.
 
 An observed property-exit portal clears outdoor occupancy immediately. A missed
@@ -418,7 +497,10 @@ Prerequisites:
 - an Owner has created a short-lived mobile pairing code on that edge; and
 - the displayed endpoint is the same endpoint the phone will use.
 
-In the desktop workspace, choose **Controller → Bind local edge**, then **Pair a phone**.
+The computer-only desktop default, `https://127.0.0.1:7341`, would point
+back to the phone. Configure a trusted HTTPS origin reachable from both
+devices. In Studio, choose **Controller → Bind local edge** with that exact
+address, then **Pair a phone** for a new code.
 
 In **mapping**:
 
@@ -492,14 +574,19 @@ disabled.
 
 1. Choose **Check controller**. Verify the base world revision and whether
    metric depth or a supported fallback is available. Keep the controller
-   paused during mapping. Select **Start mapping pass**.
+   paused during mapping. Select **Start mapping pass**. Complete AR setup
+   if prompted. If the camera falls back to RGB without pose tracking, it
+   can still record. Survey marks and reconstruction require a phone with
+   pose tracking, even with controller depth estimation.
 2. For an empty first world the pass establishes the origin. When **Three
    surveyed positions required** appears, use the modeled coordinates of
    three real rear-lens positions. Separate A and B horizontally by at least
    1 m. Place C at least 0.5 m to the side of that line. To prepare all
    three in advance, choose **Paste three positions**, enter one X Y Z
    triple per line in A, B, C order and choose **Use these positions**.
-   This fills the fields without marking or uploading a position.
+   This fills the fields without marking or uploading a position. Changing
+   tabs and returning to Map keeps your typed and pasted coordinates for
+   this pass and revision. Finishing or cancelling clears unfinished entries.
 3. At each mark, hold the rear camera lens at the measured location. Enter
    X, height Y and Z in metres, select **Mark position A**, **B** or **C**
    and stay still until the counter advances. If **Waiting for next pose**
@@ -510,9 +597,15 @@ disabled.
    the last controller revision. A new world revision invalidates the earlier
    survey. Start a new pass for that revision.
 4. Move slowly. Keep textured walls, corners and floor boundaries visible.
-   Watch pose, depth and the pending encrypted frame count. Select
-   **Finish this pass** once coverage and any required survey are complete.
-5. Review the sampled geometry from **Top**, **Front** and **Side**.
+   The controller needs 30 qualified frames spanning at least three seconds.
+   The phone shows saved tracked frames and their time span. Only the
+   controller can verify quality after upload. Select **Finish this pass**
+   once coverage and any required survey are complete. If a warning appears,
+   **Cancel** keeps recording and **Confirm** stops and saves available
+   frames. You can stop even during an outstanding network request.
+5. The preview becomes available after the pass when the controller
+   returns a candidate. Review the sampled geometry from **Top**, **Front**
+   and **Side**.
    Check the extent, survey result and base revision.
    Choose **Apply reviewed map** and confirm only if the result matches the
    property. For a bad pass, use **Discard saved pass**. During capture,
@@ -524,6 +617,16 @@ disabled.
    upload whose acknowledged prefix is missing needs a fresh pass. Match
    the pass ID when reviewing or discarding a recording. Zero pending frames
    can still mean the phone is waiting for the controller's final result.
+
+The applied grid helps you position surfaces. In the editor, draw any
+missing walls with **Add → Shape → Wall** and publish the reviewed layout.
+In Shadow, check a blocked ray and a clear ray. The phone grid alone does
+not block the live controller’s sight lines.
+
+**Recent pass results** keeps up to five outcomes for this property during
+the current visit, including the latest successful map. Compare pass IDs,
+qualified frame counts when reported, world revisions and sync status.
+**Dismiss result** clears that message. It leaves the world unchanged.
 
 Use **Pause uploads** to keep recording locally without starting more upload
 requests. A request already sent may finish. **Finish this pass** saves the
@@ -639,8 +742,9 @@ receipt again without restarting the pass or resending accepted frames.
 The phone checks the property, pass ID and final sequence. If the receipt
 is unavailable, check the world in Studio before discarding the local copy.
 The phone decrypts and verifies one chunk at a time before sending it.
-The app reuses each chunk's verified Base64 representation for storage and
-hashing. Empty encryption results and malformed encodings fail before the
+The app checks the decoded byte count and both stored hashes, then passes
+the same verified Base64 text to the native HTTP bridge. The edge receives
+the original binary bytes. Empty encryption results and malformed encodings fail before the
 journal can reference them. If a stored chunk fails its integrity check, the
 app stops the upload and keeps the frame. If the edge refuses an individual pass, the app retains it for retry
 and continues uploading other passes for the selected property. Connection and

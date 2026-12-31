@@ -1,13 +1,14 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {AppState, Share, Text, View} from 'react-native';
-import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
+import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountOverview, type AuthenticatorReplacement,
+  type HouseholdAccess, type HouseholdInvitation, type HouseholdMember, type IssuedInvitation} from '../../shared/account';
 import {matchWords} from '../../shared/live-status';
 import {ApiError, type AccountAction, type Api} from './api';
 import type {Controller} from './controller';
 import {Button, confirm, Field, SearchField, styles} from './ui';
 import {useSavedPasses} from './SavedPasses';
 
-type Panel = 'summary' | 'sessions' | 'accept' | 'delete' | 'invite' | 'authenticator';
+type Panel = 'summary' | 'sessions' | 'accept' | 'delete' | 'invite' | 'access' | 'authenticator';
 type Replacement =
   | {step: 'save'; setup: AuthenticatorReplacement}
   | {step: 'verify' | 'check'; replacementId: string};
@@ -147,11 +148,47 @@ function HouseholdDirectory({households, label, invite}: {
   </>;
 }
 
-export function AccountPanel({controller, busy, reviewSaved}: {
-  controller: Controller; busy: boolean; reviewSaved: () => void;
+const roleTitle = {viewer: 'Viewer', manager: 'Manager', owner: 'Owner'};
+const roleDetails = {
+  viewer: 'Viewers can read property and device status.',
+  manager: 'Managers can configure devices, control lights, map and correct occupancy. Only Owners manage access and activate automation.',
+  owner: 'Owners have full control, including household access, controller pairing, cloud inference and activation.',
+};
+
+function offerLabel(offer: HouseholdInvitation) {
+  return offer.email + ' · ' + roleTitle[offer.role] + ' · ' + offer.invitationId;
+}
+
+function AccessDirectory({access, busy, withdraw, remove}: {
+  access: HouseholdAccess; busy: boolean;
+  withdraw: (item: HouseholdInvitation) => void;
+  remove: (item: HouseholdMember) => void;
+}) {
+  return <>
+    <Text accessibilityRole="header" style={styles.label}>Members</Text>
+    {access.members.map(member => <View key={member.userId}>
+      <Text style={styles.label}>{member.email + ' · ' + roleTitle[member.role]}</Text>
+      {member.role !== 'owner' && <Button title="Remove member" tone="danger" disabled={busy}
+        accessibilityLabel={'Remove ' + member.email} onPress={() => remove(member)}/>}
+    </View>)}
+    <Text style={styles.note}>Owners keep their access. Revoke local mapping grants separately in Studio → Paired phones.</Text>
+    <Text accessibilityRole="header" style={styles.label}>Pending invitations</Text>
+    {!access.invitations.length && <Text style={styles.note}>No pending invitations.</Text>}
+    {access.invitations.map(offer => <View key={offer.invitationId}>
+      <Text style={styles.label}>{offerLabel(offer)}</Text>
+      <Text style={styles.note}>Expires {new Date(offer.expiresAt).toLocaleString()}</Text>
+      <Button title="Withdraw invitation" tone="danger" disabled={busy}
+        accessibilityLabel={'Withdraw invitation for ' + offerLabel(offer)} onPress={() => withdraw(offer)}/>
+    </View>)}
+  </>;
+}
+
+export function AccountPanel({controller, busy, reviewSaved, startWithJoin, propertyAccess}: {
+  propertyAccess: string | null;
+  controller: Controller; busy: boolean; reviewSaved: () => void; startWithJoin?: boolean;
 }) {
   const [account, setAccount] = useState<AccountOverview>();
-  const [panel, show] = useState<Panel>('summary');
+  const [panel, show] = useState<Panel>(startWithJoin ? 'accept' : 'summary');
   const local = useSavedPasses(controller.mapping, panel === 'delete');
   const [household, choose] = useState('');
   const [email, setEmail] = useState('');
@@ -159,16 +196,43 @@ export function AccountPanel({controller, busy, reviewSaved}: {
   const [code, setCode] = useState('');
   const [newCode, setNewCode] = useState('');
   const [replacement, setReplacement] = useState<Replacement>();
-  const [invitation, setInvitation] = useState('');
+  const [role, setRole] = useState<AccountHousehold['role']>('viewer');
+  const [invitation, setInvitation] = useState<IssuedInvitation>();
+  const [directory, setDirectory] = useState<HouseholdAccess>();
   const invitationReview = useRef<symbol | null>(null);
   const [message, setMessage] = useState('');
+  // Account setup belongs to the signed-in session. A property access change
+  // invalidates household reviews but must not discard one-time setup codes.
+  const lastAccess = useRef(propertyAccess);
+  const needsRefresh = useRef(false);
+  useLayoutEffect(() => {
+    const changed = lastAccess.current !== null && lastAccess.current !== propertyAccess;
+    if (changed) {
+      invitationReview.current = null;
+      needsRefresh.current = true;
+    }
+    lastAccess.current = propertyAccess;
+    if (!needsRefresh.current || panel === 'authenticator' || panel === 'accept') return;
+    needsRefresh.current = false;
+    setAccount(undefined);
+    const warning = 'Property access changed. Reload account details.';
+    if (panel === 'summary') {
+      // A session receipt can still be visible after its review was cleared.
+      if (changed && account) setMessage(current => current || warning);
+      return;
+    }
+    clearPrivate();
+    show('summary');
+    setMessage(warning);
+  }, [account, panel, propertyAccess]);
   function clearPrivate() {
     invitationReview.current = null;
     setNewCode('');
     setEmail('');
     setPassword('');
     setCode('');
-    setInvitation('');
+    setInvitation(undefined);
+    setDirectory(undefined);
     setMessage('');
   }
   function reset(next: Panel = 'summary') {
@@ -194,6 +258,30 @@ export function AccountPanel({controller, busy, reviewSaved}: {
     }, 10 * 60_000);
     return () => clearTimeout(timer);
   }, [replacement]);
+  useEffect(() => {
+    if (startWithJoin) void controller.accountAction((api, action) => api.account(action), setAccount);
+  }, [controller, startWithJoin]);
+  useEffect(() => {
+    const expiry = invitation ? Date.parse(invitation.expiresAt) :
+      directory?.invitations.reduce((next, offer) => Math.min(next, Date.parse(offer.expiresAt)), Infinity);
+    if (expiry === undefined || !Number.isFinite(expiry)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const expire = () => {
+      const remaining = expiry - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(expire, Math.min(remaining, 2_147_483_647));
+        return;
+      }
+      // Any expired offer changes the set reviewed for member removal.
+      invitationReview.current = null;
+      setDirectory(undefined);
+      setInvitation(undefined);
+      setMessage(invitation ? 'This invitation expired. Review the recipient before creating another.' :
+        'An invitation expired. Refresh access to check current members and offers.');
+    };
+    expire();
+    return () => clearTimeout(timer);
+  }, [directory, invitation]);
   const refresh = () => {
     if (panel === 'sessions' && account) {
       setMessage('');
@@ -203,7 +291,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
       });
       return;
     }
-    reset();
+    reset(!account && panel === 'accept' ? 'accept' : 'summary');
     setAccount(undefined);
     void controller.accountAction((api, action) => api.account(action), setAccount);
   };
@@ -241,13 +329,13 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         }
         throw error;
       }
-    }, replacementResult);
+    }, replacementResult, 'session');
   }
   function cancelSetup(replacementId: string) {
     reset();
     void controller.accountAction((api, action) => api.cancelAuthenticatorReplacement(replacementId, action),
       cancelled => setMessage(cancelled ? 'Setup cancelled.' :
-        'Setup cleared on this phone. Could not confirm cancellation. An unfinished setup expires after 10 minutes.'));
+        'Setup cleared on this phone. Could not confirm cancellation. An unfinished setup expires after 10 minutes.'), 'session');
   }
   const target = account?.households.find(h => h.id === household);
   // Qualify duplicate names before filtering to keep each invitation identifiable in every view.
@@ -262,9 +350,112 @@ export function AccountPanel({controller, busy, reviewSaved}: {
   }, [account]);
   const householdLabel = (h: AccountHousehold) =>
     duplicates.has(h.name.trim().toLowerCase()) ? h.name + ' · ' + h.id : h.name;
+  function beginInvitation(h: AccountHousehold, role: AccountHousehold['role']) {
+    choose(h.id);
+    reset('invite');
+    setRole(role);
+  }
   function inviteOwner(h: AccountHousehold) {
     return h.role === 'owner' && <Button title={`Invite Owner to ${householdLabel(h)}`} tone="quiet" disabled={busy}
-      onPress={() => { choose(h.id); reset('invite'); }}/>;
+      onPress={() => beginInvitation(h, 'owner')}/>;
+  }
+  function accessActions(h: AccountHousehold) {
+    return h.role === 'owner' && <>
+      <Button title={'Invite member to ' + householdLabel(h)} disabled={busy} onPress={() => beginInvitation(h, 'viewer')}/>
+      <Button title={'Manage access to ' + householdLabel(h)} tone="quiet" disabled={busy} onPress={() => openDirectory(h)}/>
+      {inviteOwner(h)}
+    </>;
+  }
+  function reviewAccess(title: string, description: string, apply: () => Promise<void>) {
+    const review = Symbol();
+    invitationReview.current = review;
+    void controller.confirm(() => confirm(title, description),
+      () => review === invitationReview.current ? apply() : Promise.resolve());
+  }
+  function ownerAction<T>(operation: (api: Api, action: AccountAction) => Promise<T>, accept: (value: T) => void) {
+    return controller.accountAction(async (api, action) => {
+      setMessage('');
+      try {
+        return await operation(api, action);
+      } catch (error) {
+        if (action.current() && error instanceof ApiError) {
+          if (error.code === 'household_changed') setDirectory(undefined);
+          if (error.status === 403 && error.code === 'forbidden') {
+            reset();
+            setAccount(undefined);
+            setMessage('Household access changed. Reload account details.');
+          }
+        }
+        throw error;
+      }
+    }, accept);
+  }
+  function openDirectory(h: AccountHousehold) {
+    choose(h.id);
+    reset('access');
+    void ownerAction((api, action) => api.householdAccess(h.id, action), setDirectory);
+  }
+  function changeAccess(
+    access: HouseholdAccess, write: (api: Api, action: AccountAction) => Promise<void>, success: string,
+  ) {
+    return ownerAction(async (api, action) => {
+      await write(api, action);
+      if (!action.current()) return;
+      const updated = await reloadAccount(api, action);
+      const owner = updated?.households.some(h => h.id === access.householdId && h.role === 'owner');
+      let current: HouseholdAccess | undefined;
+      if (owner && action.current()) {
+        try { current = await api.householdAccess(access.householdId, action); }
+        catch (error) { if (error instanceof ApiError && error.sessionRejected) throw error; }
+      }
+      return {updated, current, owner};
+    }, result => {
+      if (!result) return;
+      reset(result.owner ? 'access' : 'summary');
+      setAccount(result.updated);
+      setDirectory(result.current);
+      setMessage(success + (!result.updated ? ' Reload account details to see the latest changes.' :
+        result.owner && !result.current ? ' Refresh access to check the latest changes.' : ''));
+    });
+  }
+  function remove(access: HouseholdAccess, member: HouseholdMember) {
+    const offers = access.invitations.filter(offer => offer.email === member.email);
+    reviewAccess('Remove this member?', [
+      member.email + ' · ' + roleTitle[member.role] + '\n' + access.name + ' · ' + access.householdId,
+      'This ends access to every property in this household. Other households are unchanged.',
+      offers.length && 'These pending invitations will also be withdrawn.\n' + offers.map(offerLabel).join('\n'),
+      'Local mapping grants stay active. Review Paired phones in Studio for each property.',
+    ].filter(Boolean).join('\n\n'), () => changeAccess(access,
+      (api, action) => api.removeMember(access.householdId, member.userId, access.review, action),
+      'Membership removed. Check Paired phones in Studio for local grants.'));
+  }
+  function withdraw(access: HouseholdAccess, offer: HouseholdInvitation) {
+    reviewAccess('Withdraw this invitation?', access.name + ' · ' + access.householdId + '\n' +
+      offerLabel(offer) + '\nExpires ' + new Date(offer.expiresAt).toLocaleString() +
+      '\nOnly this code will stop working. Existing membership stays unchanged.',
+    () => changeAccess(access,
+      (api, action) => api.withdrawInvitation(access.householdId, offer.invitationId, access.review, action),
+      'Invitation withdrawn.'));
+  }
+  async function join() {
+    let accepted = false;
+    await controller.accountAction(async (api, action) => {
+      const receipt = await api.acceptInvitation(code.trim(), action);
+      const updated = action.current() && !needsRefresh.current ? await reloadAccount(api, action) : undefined;
+      return {receipt, updated};
+    }, ({receipt, updated}) => {
+      const previous = account?.households.find(h => h.id === receipt.householdId);
+      const current = updated?.households.find(h => h.id === receipt.householdId);
+      const name = current ? current.name + ' · ' + current.id : receipt.householdId;
+      reset();
+      setAccount(updated);
+      setMessage('Invitation accepted. ' + roleTitle[receipt.role] + ' in ' + name + '. ' +
+        (previous?.role === receipt.role ? 'Your role stayed the same. ' : '') +
+        (updated ? 'Refresh properties to check current access.' : 'Reload account details to check current access.'));
+      accepted = true;
+    }, 'session');
+    const {home, error} = controller.getSnapshot();
+    if (accepted && !home && !error) await controller.refresh();
   }
   const notice = !!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>;
   return <View style={styles.card}>
@@ -284,7 +475,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
             }),
           );
         }}/>
-        <HouseholdDirectory households={account.households} label={householdLabel} invite={inviteOwner}/>
+        <HouseholdDirectory households={account.households} label={householdLabel} invite={accessActions}/>
         <Button title="Accept invitation" tone="quiet" disabled={busy} onPress={() => reset('accept')}/>
         <Button title="Review account deletion" tone="danger" disabled={busy} onPress={() => reset('delete')}/>
       </>}
@@ -296,7 +487,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           <Button title="Prepare new authenticator" disabled={busy} onPress={() => {
             clearPrivate();
             void controller.accountAction((api, action) => api.prepareAuthenticatorReplacement(action),
-              setup => setReplacement({step:'save', setup}));
+              setup => setReplacement({step:'save', setup}), 'session');
           }}/>
         </>}
         {replacement?.step === 'save' && <>
@@ -323,7 +514,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
             'Replacement is unconfirmed. Keep this sign-in open and both sets of codes safe. Check the status before making more changes. If it stays unconfirmed, try signing in on another device with your new authenticator.'}</Text>
           <Button title="Check replacement status" disabled={busy} onPress={() => {
             void controller.accountAction((api, action) =>
-              api.authenticatorReplacementStatus(replacement.replacementId, action), replacementResult);
+              api.authenticatorReplacementStatus(replacement.replacementId, action), replacementResult, 'session');
           }}/>
           <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => {reset(); setAccount(undefined);}}/>
         </>}
@@ -336,36 +527,53 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           back={() => reset()} refresh={refresh}
           revoke={id => change(api => api.revokeSession(id), 'Coordinator session ended. Local pairings stay active.', 'sessions')}/>
       </>}
+      {panel === 'access' && target?.role === 'owner' && <>
+        <Text style={styles.title} accessibilityRole="header">{target.name + ' · ' + target.id}</Text>
+        <Button title="Refresh access" disabled={busy} tone="quiet" onPress={() => openDirectory(target)}/>
+        {directory?.householdId === target.id &&
+          <AccessDirectory access={directory} busy={busy} remove={item => remove(directory, item)}
+            withdraw={item => withdraw(directory, item)}/>}
+      </>}
       {panel === 'invite' && target?.role === 'owner' && <>
-        <Text style={styles.title}>{householdLabel(target)}</Text>
+        <Text style={styles.title} accessibilityRole="header">{target.name + ' · ' + target.id}</Text>
         {invitation ? <>
-          <Text style={styles.note}>Share privately. This code can be used once in the next seven days.</Text>
-          <Text style={styles.highlight} selectable>{invitation}</Text>
+          <Text style={styles.label}>{roleTitle[invitation.role] + ' · ' + invitation.email}</Text>
+          <Text style={styles.note}>Share privately with this person. The code can be used once before {new Date(invitation.expiresAt).toLocaleString()}.</Text>
+          <Text style={styles.highlight} selectable>{invitation.invitationCode}</Text>
+          <Text style={styles.note}>They need the same coordinator and invited email. Manage access lists pending invitations without showing codes.</Text>
         </> : <>
-          <Text style={styles.note}>Owner access covers this household and all its current and future properties.</Text>
+          {role !== 'owner' && <>
+            <Text style={styles.label}>Choose a role for a new member</Text>
+            <View style={styles.row}>
+              {(['viewer', 'manager'] as const).map(choice =>
+                <Button key={choice} title={roleTitle[choice]} tone="quiet" selected={role === choice}
+                  disabled={busy} onPress={() => { invitationReview.current = null; setRole(choice); }}/>)}
+            </View>
+            <Text style={styles.note}>A repeat invitation preserves the existing role.</Text>
+          </>}
+          <Text style={styles.note}>{roleDetails[role]} Access covers all current and future properties.</Text>
           <HouseholdProperties household={target}/>
-          <Field label="New Owner email" inputMode="email" value={email} editable={!busy}
+          <Field label={role === 'owner' ? 'New Owner email' : 'Member email'} inputMode="email" value={email} editable={!busy}
             onChange={text => { invitationReview.current = null; setEmail(text); }}/>
-          <Button title="Create Owner invitation" disabled={busy || !email.trim()} onPress={() => {
-            const review = Symbol();
-            invitationReview.current = review;
-            void controller.confirm(
-              () => confirm('Give full Owner access?', email + ' will control every property in ' +
-                householdLabel(target) + ' after acceptance. This household currently has ' + propertyCount(target) + '.'),
-              () => review === invitationReview.current
-                ? controller.accountAction((api, action) => api.inviteOwner(target.id, email, action), setInvitation)
-                : Promise.resolve(),
-            );
+          <Button title={'Create ' + roleTitle[role] + ' invitation'} disabled={busy || !email.trim()} onPress={() => {
+            const recipient = email.trim().toLowerCase();
+            reviewAccess(role === 'owner' ? 'Give full Owner access?' : 'Invite this member?',
+              recipient + ' · ' + roleTitle[role] + '\n' + target.name + ' · ' + target.id + ' · ' + propertyCount(target) +
+              '\nAll current and future properties. ' + roleDetails[role] +
+              (role === 'owner' ? '' : ' Existing members keep their current role.'),
+              () => ownerAction((api, action) => api.invite(target.id, recipient, role, action), setInvitation));
           }}/>
         </>}
       </>}
       {panel === 'accept' && <>
-        <Field label="One-time invitation" value={code} onChange={setCode} secret/>
+        <Text style={styles.title} accessibilityRole="header">Accept invitation</Text>
+        <Text style={styles.note}>Use a household invitation for this email and coordinator. A local phone pairing code is for Map.</Text>
+        <Field label="One-time invitation" value={code} editable={!busy} secret
+          onChange={text => { invitationReview.current = null; setCode(text); }}/>
         <Button title="Join household" disabled={busy || !code.trim()} onPress={() => {
-          void controller.confirm(
-            () => confirm('Accept this invitation?', 'This includes Owner responsibilities if offered.'),
-            () => change((api, action) => api.acceptInvitation(code, action), 'Invitation accepted. Refresh properties to see your access.', 'summary'),
-          );
+          reviewAccess('Accept this invitation?', account.email + ' · ' + controller.api.origin +
+            '\nThis covers all current and future properties and includes Owner responsibilities if offered. ' +
+            'Otherwise, existing members keep their current role.', join);
         }}/>
       </>}
       {panel === 'delete' && <>

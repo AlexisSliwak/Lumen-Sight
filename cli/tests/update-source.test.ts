@@ -188,6 +188,22 @@ test('selects the highest newer compatible release without downgrading', async (
   assert.equal(await source.check('0.8.2', 'win32', 'x64'), undefined);
 });
 
+test('a local feed distinguishes a missing channel or target from a current installation', async () => {
+  const root = await temporaryDirectory();
+  const stable = new DirectoryUpdateSource(root);
+  const nightly = new DirectoryUpdateSource(root, {channel: 'nightly'});
+  const version = '0.9.0-nightly.202612310824.5';
+  const msi = {platform: 'win32', arch: 'x64', kind: 'msi', path: 'stable.msi'} as const;
+  await writeFeed(root, [{version: '0.9.0', artifacts: [msi]}]);
+  await assert.rejects(nightly.check('0.9.0', 'win32', 'x64'), /Nightly.*win32.*x64/u);
+  assert.equal(await stable.check('0.9.0', 'win32', 'x64'), undefined);
+  await writeFeed(root, [{version, artifacts: [msi]}]);
+  await assert.rejects(stable.check(version, 'win32', 'x64'), /Stable.*win32.*x64/u);
+  await writeFeed(root, [{version: '0.8.1', artifacts: [msi]}]);
+  await assert.rejects(stable.check(version, 'win32', 'arm64'), /Stable.*win32.*arm64/u);
+  assert.equal((await stable.check(version, 'win32', 'x64'))?.version, '0.8.1');
+});
+
 test('Linux distro family deterministically prefers DEB or RPM', async () => {
   assert.deepEqual(
     preferredInstallerKinds(

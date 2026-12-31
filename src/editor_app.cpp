@@ -162,8 +162,32 @@ EditorRgba lightZoneColor(LightState state) {
     return kZoneOff;
 }
 
+// A report may use either the authored camera ID or its source binding.
+// A present null entry means the match is not one-to-one in this snapshot.
+std::map<std::string_view, const EditorLiveCameraState*> cameraReports(
+    const SpatialWorld& world, const EditorLiveRuntimeSnapshot& runtime) {
+    std::map<std::string_view, std::vector<std::string_view>> aliases;
+    for (const auto& [id, camera] : world.cameraDefinitions) {
+        aliases[id].push_back(id);
+        if (!camera.sourceBindingId.empty() && camera.sourceBindingId != id) {
+            aliases[camera.sourceBindingId].push_back(id);
+        }
+    }
+    std::map<std::string_view, const EditorLiveCameraState*> matches;
+    for (const auto& report : runtime.cameras) {
+        const auto found = aliases.find(report.id);
+        if (found == aliases.end()) continue;
+        for (const auto id : found->second) {
+            auto [entry, unique] = matches.emplace(id, &report);
+            if (!unique || found->second.size() != 1) entry->second = nullptr;
+        }
+    }
+    return matches;
+}
+
 std::string cameraHealthLabel(EditorCameraHealth health) {
     switch (health) {
+    case EditorCameraHealth::Unknown: return "UNKNOWN";
     case EditorCameraHealth::Discovering: return "DISCOVERING";
     case EditorCameraHealth::Connecting: return "CONNECTING";
     case EditorCameraHealth::Online: return "ONLINE";
@@ -171,11 +195,13 @@ std::string cameraHealthLabel(EditorCameraHealth health) {
     case EditorCameraHealth::Offline: return "OFFLINE";
     case EditorCameraHealth::AuthenticationError: return "AUTH ERROR";
     }
-    return "OFFLINE";
+    return "UNKNOWN";
 }
 
 EditorRgba cameraHealthColor(EditorCameraHealth health) {
     switch (health) {
+    case EditorCameraHealth::Unknown:
+        return kCamera;
     case EditorCameraHealth::Online:
         return kLiveCameraOnline;
     case EditorCameraHealth::Discovering:
@@ -186,7 +212,7 @@ EditorRgba cameraHealthColor(EditorCameraHealth health) {
     case EditorCameraHealth::AuthenticationError:
         return kLiveCameraOffline;
     }
-    return kLiveCameraOffline;
+    return kCamera;
 }
 
 std::string activationReasonsLabel(
@@ -1145,6 +1171,14 @@ std::string EditorApplication::layoutName() const {
     }
 }
 
+std::string EditorApplication::layoutStatus() const {
+    if (readOnly()) return "Read only";
+    if (dirty()) return "Unsaved changes";
+    if (!managed()) return "Local rev " + std::to_string(snapshot().revision);
+    return managedBaseRevision_
+        ? "World " + std::to_string(*managedBaseRevision_) : "World unverified";
+}
+
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
     title << "LumenSight Editor - " << layoutName();
@@ -1207,7 +1241,12 @@ bool EditorApplication::readOnly() const {
 void EditorApplication::setLocalWriterReachable(bool reachable) {
     if (!managedTarget_ || managedAccessRejected_ || localWriterReachable_ == reachable) return;
     localWriterReachable_ = reachable;
-    if (!reachable) localSight_.reset();
+    if (!reachable) {
+        localSight_.reset();
+        if (liveRuntime_ && liveRuntime_->source == EditorRuntimeSource::LocalEdge) {
+            setRuntimeConnectivity(liveRuntime_->cloudReachable, false);
+        }
+    }
     invalidateRenderFrame();
 }
 
@@ -1238,6 +1277,77 @@ bool EditorApplication::runtimeResyncRequired() const {
     return runtimeResyncRequired_;
 }
 
+bool EditorApplication::runtimeCurrent() const {
+    if (!liveRuntime_ || runtimeResyncRequired_ || !liveRuntime_->edgeReachable) return false;
+    return liveRuntime_->source == EditorRuntimeSource::LocalEdge
+        ? localWriterReachable_
+        : liveRuntime_->cloudReachable && liveRuntime_->leaseExpiresAtUnixMs.value_or(0) > 0;
+}
+
+std::string EditorApplication::nextLightFixtureId() const {
+    const auto world = snapshot().world;
+    std::set<std::string_view> reserved;
+    if (liveRuntime_) {
+        for (const auto& light : liveRuntime_->lights) reserved.insert(light.id);
+    }
+    for (std::size_t suffix = 1;; ++suffix) {
+        auto id = "fixture-" + std::to_string(suffix);
+        if (!world->lightFixtures.contains(id) && !reserved.contains(id)) return id;
+    }
+}
+
+std::optional<std::vector<EditorPropertyLight>> EditorApplication::propertyLightsFor(
+    const std::string& fixtureId) const {
+    const auto world = snapshot().world;
+    if (!managedTarget_ || readOnly() || !runtimeCurrent()
+        || liveRuntime_->worldRevision != managedBaseRevision_
+        || !world->lightFixtures.contains(fixtureId)) return std::nullopt;
+
+    // The controller resolves both fixture IDs and entity bindings. Either
+    // route must identify only this fixture and exactly one catalog row.
+    std::map<std::string_view, std::size_t> ids;
+    std::map<std::string_view, std::size_t> entities;
+    for (const auto& light : liveRuntime_->lights) {
+        ++ids[light.id];
+        ++entities[light.entityId];
+    }
+    for (const auto& [id, fixture] : world->lightFixtures) {
+        if (id == fixtureId) continue;
+        ++ids[id];
+        ++entities[fixture.entityBindingId];
+    }
+    std::vector<EditorPropertyLight> result;
+    for (const auto& light : liveRuntime_->lights) {
+        const auto& entity = light.entityId;
+        if (light.id.empty() || ids.at(light.id) != 1 || entities.at(entity) != 1
+            || (ids.contains(fixtureId) && light.id != fixtureId)
+            || !entity.starts_with("light.") || entity.size() <= 6 || entity.size() > 512
+            || entity.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_", 6) != std::string::npos) {
+            continue;
+        }
+        result.push_back({liveRuntime_->homeId, liveRuntime_->configRevision,
+            light.id, light.entityId, light.displayName});
+    }
+    return result;
+}
+
+void EditorApplication::bindPropertyLight(
+    const std::string& fixtureId, const EditorPropertyLight& choice) {
+    const auto available = propertyLightsFor(fixtureId);
+    if (!available || std::find(available->begin(), available->end(), choice) == available->end()) {
+        throw std::invalid_argument("The selected light is unavailable. Review the current property lights.");
+    }
+    auto fixture = snapshot().world->lightFixtures.at(fixtureId);
+    if (fixture.entityBindingId == choice.entityId) return;
+    fixture.entityBindingId = choice.entityId;
+    if (fixture.displayName.empty() || fixture.displayName == "Unassigned Light") {
+        fixture.displayName = choice.displayName.empty() ? choice.entityId : choice.displayName;
+    }
+    fixture.managed = false;
+    editor_.setLightFixture(std::move(fixture));
+    invalidateRenderFrame();
+}
+
 std::shared_ptr<const EditorLiveRuntimeSnapshot>
 EditorApplication::liveRuntime() const {
     return liveRuntime_;
@@ -1253,12 +1363,18 @@ EditorRuntimeIngestResult EditorApplication::ingestRuntimeSnapshot(
     auto& sequence = snapshot->source == EditorRuntimeSource::LocalEdge
         ? edgeSequence_ : cloudSequence_;
     const bool sameSource = liveRuntime_ && snapshot->source == liveRuntime_->source;
-    const bool renewed = sameSource && snapshot->source == EditorRuntimeSource::ControlPlane
-        && snapshot->worldRevision == liveRuntime_->worldRevision
-        && snapshot->configRevision == liveRuntime_->configRevision
+    const bool sameRevision = sameSource && snapshot->worldRevision == liveRuntime_->worldRevision
+        && snapshot->configRevision == liveRuntime_->configRevision;
+    const bool renewed = sameRevision && snapshot->source == EditorRuntimeSource::ControlPlane
         && snapshot->leaseExpiresAtUnixMs > liveRuntime_->leaseExpiresAtUnixMs;
+    // An authenticated re-fetch may restore the same cursor without a new event.
+    const bool resumed = sameRevision && runtimeTransportInterrupted_ && snapshot->edgeReachable
+        && (snapshot->source == EditorRuntimeSource::LocalEdge
+            || (snapshot->cloudReachable && snapshot->leaseExpiresAtUnixMs
+                && snapshot->leaseExpiresAtUnixMs >= liveRuntime_->leaseExpiresAtUnixMs));
     if (sequence && (snapshot->eventSequence < *sequence
-            || (snapshot->eventSequence == *sequence && sameSource && !runtimeResyncRequired_ && !renewed))) {
+            || (snapshot->eventSequence == *sequence && sameSource && !runtimeResyncRequired_
+                && !renewed && !resumed))) {
         return EditorRuntimeIngestResult::IgnoredStale;
     }
     if (liveRuntime_
@@ -1278,6 +1394,7 @@ EditorRuntimeIngestResult EditorApplication::ingestRuntimeSnapshot(
     liveRuntime_ =
         std::make_shared<const EditorLiveRuntimeSnapshot>(*snapshot);
     sequence = snapshot->eventSequence;
+    runtimeTransportInterrupted_ = false;
     runtimeResyncRequired_ = false;
     invalidateRenderFrame();
     return EditorRuntimeIngestResult::Applied;
@@ -1318,14 +1435,17 @@ EditorRuntimeIngestResult EditorApplication::ingestRuntimeEvent(
 void EditorApplication::setRuntimeConnectivity(
     bool cloudReachable,
     bool edgeReachable) {
-    if (!managedTarget_ || managedAccessRejected_) return;
-    if (liveRuntime_ && liveRuntime_->cloudReachable == cloudReachable
-        && liveRuntime_->edgeReachable == edgeReachable) return;
-    EditorLiveRuntimeSnapshot updated;
-    if (liveRuntime_) updated = *liveRuntime_;
-    else updated.homeId = managedTarget_->homeId;
+    if (!managedTarget_ || managedAccessRejected_ || !liveRuntime_) return;
+    // A transport signal can retire a report. Only a fresh snapshot from
+    // that source can restore it, even when the other route stayed online.
+    const bool sourceReachable = edgeReachable
+        && (liveRuntime_->source == EditorRuntimeSource::LocalEdge || cloudReachable);
+    const bool currentEdge = liveRuntime_->edgeReachable && sourceReachable;
+    if (!sourceReachable && liveRuntime_->edgeReachable) runtimeTransportInterrupted_ = true;
+    if (liveRuntime_->cloudReachable == cloudReachable && liveRuntime_->edgeReachable == currentEdge) return;
+    EditorLiveRuntimeSnapshot updated = *liveRuntime_;
     updated.cloudReachable = cloudReachable;
-    updated.edgeReachable = edgeReachable;
+    updated.edgeReachable = currentEdge;
     liveRuntime_ =
         std::make_shared<const EditorLiveRuntimeSnapshot>(
             std::move(updated));
@@ -1338,7 +1458,9 @@ std::optional<std::int64_t> EditorApplication::expireRuntimeObservations(std::in
     const auto lease = current.leaseExpiresAtUnixMs;
     const bool hosted = current.source == EditorRuntimeSource::ControlPlane;
     const bool expired = hosted ? (lease && *lease <= nowUnixMs) : !localWriterReachable_;
-    const bool validSource = !expired && current.edgeReachable && (!hosted || lease);
+    // An expired hosted lease needs a newer deadline, even after reconnecting.
+    if (expired) runtimeTransportInterrupted_ = !hosted;
+    const bool validSource = !expired && runtimeCurrent();
     std::optional<std::int64_t> next;
     if (validSource && hosted) next = lease;
     std::optional<EditorLiveRuntimeSnapshot> replacement;
@@ -1679,6 +1801,7 @@ bool EditorApplication::reviewManagedWorld(
         managedBaseRevision_ = writer->worldRevision;
         localSight_.reset();
         edgeSequence_ = writer->eventSequence;
+        runtimeTransportInterrupted_ = false;
         runtimeResyncRequired_ = false;
         managedWorldReloadRequired_ = false;
         localWriterReachable_ = true;
@@ -2316,9 +2439,8 @@ void EditorApplication::rebuildRenderFrame(
     // An event can advance the live configuration before the operator has
     // reviewed the new geometry. Never map those coordinates onto old walls.
     frame.liveRuntime.reset();
-    if (!managedWorldReloadRequired_
-        && (!managedBaseRevision_ || (liveRuntime_ && !dirty()
-            && liveRuntime_->worldRevision == *managedBaseRevision_))) {
+    if (runtimeCurrent() && !managedWorldReloadRequired_ && !dirty()
+        && (!managedBaseRevision_ || liveRuntime_->worldRevision == *managedBaseRevision_)) {
         frame.liveRuntime = liveRuntime_;
     }
     frame.managedReadOnly = readOnly();
@@ -2621,6 +2743,30 @@ void EditorApplication::rebuildRenderFrame(
         }
     }
 
+    // The direct sight feed has its own writer, geometry and expiry checks.
+    if (const auto* sight = localSight()) {
+        for (const auto& ray : sight->zones) {
+            if (!current.world->lightZones.contains(ray.zoneId)
+                || !ray.origin || !ray.target || ray.state == "empty") continue;
+            const auto color = ray.state == "clear" ? kLiveTrack
+                : ray.state == "blocked" ? kLiveCameraOffline : kLiveCameraDegraded;
+            appendHorizontalDiamond(frame, *ray.origin, 0.08, color);
+            if (ray.reflection) {
+                appendSceneLine(frame, *ray.origin, *ray.reflection, color);
+                appendHorizontalDiamond(frame, *ray.reflection, 0.06, color);
+            }
+            appendSceneLine(frame, ray.reflection.value_or(*ray.origin), *ray.target, color);
+            appendHorizontalDiamond(frame, *ray.target, 0.08, color);
+            if (const auto label = projectOverlayPoint(frame, *ray.origin)) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text, *label, {}, 0.0F, 1.0F, color,
+                    "SIGHT  |  " + ray.zoneId + "  |  " + ray.state
+                        + (ray.blockerId.empty() ? "" : "  |  " + ray.blockerId),
+                });
+            }
+        }
+    }
+
     if (frame.liveRuntime) {
         const EditorLiveRuntimeSnapshot& live = *frame.liveRuntime;
         std::map<std::string, const EditorLiveSectionState*>
@@ -2676,17 +2822,14 @@ void EditorApplication::rebuildRenderFrame(
             }
         }
 
-        std::map<std::string, const EditorLiveCameraState*> liveCameras;
-        for (const EditorLiveCameraState& camera : live.cameras) {
-            liveCameras[camera.id] = &camera;
-        }
+        const auto liveCameras = cameraReports(*current.world, live);
         for (const auto& [id, camera] :
              current.world->cameraDefinitions) {
             const auto runtime = liveCameras.find(id);
             const EditorLiveCameraState* state =
                 runtime == liveCameras.end() ? nullptr : runtime->second;
             const EditorCameraHealth health = state
-                ? state->health : EditorCameraHealth::Offline;
+                ? state->health : EditorCameraHealth::Unknown;
             const EditorRgba color = cameraHealthColor(health);
             appendBoxOutline(frame, camera.frustumBounds, color);
             const EditorMesh bounds = boxMesh(camera.frustumBounds);
@@ -2698,12 +2841,14 @@ void EditorApplication::rebuildRenderFrame(
             if (const auto label = projectOverlayPoint(
                     frame, camera.position + Vec3{0.0, 0.25, 0.0})) {
                 std::ostringstream text;
-                text << (state && !state->displayName.empty()
-                             ? state->displayName : id)
-                     << "  |  " << cameraHealthLabel(health)
-                     << "  |  "
-                     << (state && state->calibrated
-                             ? "CALIBRATED" : "UNCALIBRATED");
+                if (state) {
+                    text << (state->displayName.empty() ? state->id : state->displayName)
+                         << "  |  " << cameraHealthLabel(health)
+                         << "  |  " << (state->calibrated ? "CALIBRATED" : "UNCALIBRATED");
+                } else {
+                    text << id << "  |  "
+                         << (runtime == liveCameras.end() ? "NO REPORT" : "BINDING CONFLICT");
+                }
                 if (state && state->reprojectionErrorPixels) {
                     text << "  |  " << std::fixed
                          << std::setprecision(2)
@@ -2721,29 +2866,6 @@ void EditorApplication::rebuildRenderFrame(
                     color,
                     text.str(),
                 });
-            }
-        }
-
-        if (const auto* sight = localSight()) {
-            for (const auto& ray : sight->zones) {
-                if (!current.world->lightZones.contains(ray.zoneId)
-                    || !ray.origin || !ray.target || ray.state == "empty") continue;
-                const auto color = ray.state == "clear" ? kLiveTrack
-                    : ray.state == "blocked" ? kLiveCameraOffline : kLiveCameraDegraded;
-                appendHorizontalDiamond(frame, *ray.origin, 0.08, color);
-                if (ray.reflection) {
-                    appendSceneLine(frame, *ray.origin, *ray.reflection, color);
-                    appendHorizontalDiamond(frame, *ray.reflection, 0.06, color);
-                }
-                appendSceneLine(frame, ray.reflection.value_or(*ray.origin), *ray.target, color);
-                appendHorizontalDiamond(frame, *ray.target, 0.08, color);
-                if (const auto label = projectOverlayPoint(frame, *ray.origin)) {
-                    frame.overlays.push_back({
-                        EditorOverlayKind::Text, *label, {}, 0.0F, 1.0F, color,
-                        "SIGHT  |  " + ray.zoneId + "  |  " + ray.state
-                            + (ray.blockerId.empty() ? "" : "  |  " + ray.blockerId),
-                    });
-                }
             }
         }
 
@@ -2854,11 +2976,12 @@ void EditorApplication::rebuildRenderFrame(
         } else if (!liveRuntime_) {
             status << "WAITING FOR LIVE STATE";
         } else {
+            if (!runtimeCurrent()) status << "LAST KNOWN  |  ";
             status << "EVENT " << liveRuntime_->eventSequence
                    << "  |  WORLD " << liveRuntime_->worldRevision
                    << "  |  CONFIG " << liveRuntime_->configRevision
                    << "  |  "
-                   << (liveRuntime_->edgeReachable
+                   << (runtimeCurrent()
                            ? "EDGE ONLINE"
                            : liveRuntime_->cloudReachable
                                ? "CLOUD ONLINE" : "OFFLINE");

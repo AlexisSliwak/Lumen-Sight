@@ -1,19 +1,20 @@
-import {type Reading, liveGroups, exportStatus} from '../shared/live-status.js';
+import {randomUUID} from 'node:crypto';
+import {controllerDescription, type Reading, liveGroups, exportStatus} from '../shared/live-status.js';
 import {reviewCalibration} from '../shared/calibration-input.js';
 import {cameraAdvice} from '../shared/camera-health.js';
 import {autoReturns, returnChoices, returnDescription, returnLabels, reviewedOverrides, sameOverrides,
   type AutoReturn} from '../shared/light-overrides.js';
-import {occupancyCorrectionProblem, parseOccupancyCount} from '../shared/occupancy.js';
+import {correctionDescription, occupancyCorrectionProblem, parseOccupancyCount} from '../shared/occupancy.js';
 import type {HomeLiveConnectionState, HomeLiveSubscription} from './services/home-live-stream.js';
 import {UnreadableSessionError} from './services/session-store.js';
 import {channelName} from '../shared/preferences.js';
 import {feedbackUrl, runningChannel, runningNotes} from '../shared/releases.js';
 import {lumenVersion} from './runtime.js';
 import {openBrowser} from './services/processes.js';
-import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountSession} from '../shared/account.js';
+import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountSession, type HouseholdAccess} from '../shared/account.js';
 import {activationStep} from '../shared/activation.js';
 import type {ActivationReadiness, CameraStatus, HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
-import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HomeAssistantLightCandidate, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
+import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HomeAssistantLightCandidate, type LocalPauseTarget, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
 
 function householdDetails(h: AccountHousehold) {
   return ['Household ' + h.id, ...h.properties.map(p =>
@@ -22,7 +23,9 @@ function householdDetails(h: AccountHousehold) {
 
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'restartOwnerEnrollment' | 'signInFromDesktop' |
   'prepareAuthenticatorReplacement' | 'checkAuthenticatorReplacement' | 'replaceAuthenticator' | 'cancelAuthenticatorReplacement' |
-  'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteOwner' | 'acceptInvitation' | 'pairedPhones' | 'revokePhone' |
+  'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteMember' | 'householdAccess' | 'removeMember' | 'withdrawInvitation' |
+  'retireLight' | 'acceptInvitation' | 'pairedPhones' | 'revokePhone' |
+  'offlinePauseTargets' | 'reviewLocalPause' | 'localPause' |
   'resetUnreadableSession' | 'lastOpenedHome' | 'beginDesktopLogin' | 'readiness' | 'setWallSwitchReturn' | 'resumeAll'>;
 type Fields = Readonly<Record<string, string>>;
 export interface Input {
@@ -60,7 +63,10 @@ export interface Page {
   actions?: Action[];
   healthy?: boolean;
   recovery?: boolean;
+  localOnly?: boolean;
   expiresAtMs?: number;
+  invitationFor?: string;
+  correction?: {correctionId: string; sectionId: string; requestedCount: number; label: string; cleanupWarning?: string};
   pairingFor?: 'controller' | 'phone';
   retry?: Action;
   telemetry?: {
@@ -118,10 +124,13 @@ const homeNav = [
   action('cameras', 'Cameras'), action('occupancy', 'Occupancy'),
 ];
 const accountNav = action('account', 'Account');
+const localCoordinators = ['http://127.0.0.1:8787', 'http://localhost:8787'];
+const privateStackSignIn = 'For the private stack, choose Sign in or Create an account. Browser approval needs a matching server address.';
 const homesNav = action('homes', 'Properties');
+const stopCapture = 'Local camera capture can continue after release. Stop the old controller service separately to end capture.';
 const settingsNav = action('settings', 'Settings');
 const toolsNav = action('tools', 'Application');
-const readOnly = new Set(['start', 'account', 'identity', 'sessions', 'reviewDeletion', 'homes', 'overview', 'live',
+const readOnly = new Set(['start', 'account', 'identity', 'sessions', 'reviewDeletion', 'reviewLocalPause', 'homes', 'overview', 'live',
   'edge', 'phones', 'lights', 'fixture', 'cameras', 'occupancy', 'readiness']);
 
 function readinessPage(snapshot: RuntimeSnapshot, report: ActivationReadiness): Page {
@@ -183,6 +192,20 @@ function cameraDetail(camera: CameraStatus): string {
     (issue ? ` · ${issue.label}\n${issue.action}` : '');
 }
 
+function retirementIssue({home, edge, configRevision}: RuntimeSnapshot, light: LightRuntimeState) {
+  if (light.managed !== false || light.zoneIds.length || !light.entityId) {
+    return 'To retire this selection, turn off management and remove all zone assignments.';
+  }
+  if (light.overrideMode !== 'auto' || light.overrideId !== undefined || light.overrideUntil !== undefined) {
+    return 'Resume Auto to release the override before retiring this selection.';
+  }
+  if (!edge.id || edge.state !== 'online' || edge.online === false || home.lifecycle !== 'shadow' ||
+      home.appliedLifecycle !== 'shadow' || home.lifecycleStatus !== 'applied' || home.appliedConfigRevision !== configRevision) {
+    return 'To retire this selection, wait for the controller to confirm Shadow and the latest settings.';
+  }
+  return undefined;
+}
+
 function lightDetail(light: LightRuntimeState): string {
   return [
     `Reported ${light.reportedState} · Desired ${light.desiredOn ? 'on' : 'off'} · ${light.connected ? 'connected' : 'disconnected'}`,
@@ -210,6 +233,8 @@ export function modeDescription(home: HomeSummary): string {
 
 export class DesktopWorkspace {
   #client: DesktopClient;
+  #roster: HouseholdAccess | undefined;
+  #retirement: {token: string; snapshot: RuntimeSnapshot; light: LightRuntimeState} | undefined;
   #home: HomeSummary | undefined;
   #signedIn = false;
   #accessLoss: ControlPlaneError | undefined;
@@ -225,6 +250,8 @@ export class DesktopWorkspace {
   #onlyIssues = false;
   #streamLoss: ControlPlaneError | undefined;
   #streamGeneration = 0;
+  readonly #offline = new Map<string, LocalPauseTarget>();
+  #review: {id: string; target: LocalPauseTarget; revision: number; deadline: number} | undefined;
   readonly #pauses = new Map<string, {edgeId: string; revision: number; eventSequence: number}>();
   get selected() { return this.#home; }
   get signedIn() { return this.#signedIn; }
@@ -236,6 +263,8 @@ export class DesktopWorkspace {
   }
 
   close() {
+    this.#offline.clear();
+    this.#review = undefined;
     ++this.#streamGeneration;
     this.#subscription?.stop();
     this.#subscription = undefined;
@@ -342,6 +371,10 @@ export class DesktopWorkspace {
     if (loss) throw loss;
     if (home !== (this.#home?.id ?? '')) throw new Error('The selected property changed. Reopen Properties.');
     if (key !== 'add') this.#fixturePicker = undefined;
+    if (key !== 'retireLight') this.#retirement = undefined;
+    if (key !== 'withdrawInvitation' && key !== 'removeMember') this.#roster = undefined;
+    if (key !== 'reviewLocalPause' && key !== 'confirmLocalPause') this.#offline.clear();
+    if (key !== 'confirmLocalPause') this.#review = undefined;
     if (key === 'server' || key === 'logout') this.#snapshot = undefined;
     if (!this.#restored && this.services.restoreEndpoint && (key === 'start' || key === 'account')) {
       const endpoint = desktopEndpoint(await this.services.restoreEndpoint());
@@ -363,6 +396,23 @@ export class DesktopWorkspace {
         return this.#response(page);
       }
     } catch (error) {
+      if (priorLoss === this.#accessLoss && this.services.studioStream && this.#signedIn && !this.lastSnapshot &&
+          ['start', 'homes', 'select', 'overview'].includes(key)) {
+        const id = key === 'select' ? target : key === 'overview' ? home : undefined;
+        const targets = await this.#client.offlinePauseTargets(error, id);
+        if (targets.length && priorLoss === this.#accessLoss) {
+          this.#home = undefined;
+          this.#snapshot = undefined;
+          return this.#response({
+            title: 'Coordinator unavailable', localOnly: true,
+            description: 'Check a bound controller to pause automation. Only properties last verified as Owner on this computer are listed. ' +
+              'Changes to your access cannot be checked offline.',
+            actions: [homesNav, accountNav],
+            rows: targets.map(item => ({title: item.name, detail: item.homeId + ' · Controller ' + item.edgeId,
+              actions: [this.#reviewAction(item)]})),
+          });
+        }
+      }
       if (priorLoss === this.#accessLoss) throw error;
     }
     // A live access denial wins over any older pending read or form.
@@ -444,11 +494,19 @@ export class DesktopWorkspace {
         this.#signedIn = await client.authenticated();
         return this.#signedIn ? this.#properties(!!this.services.studioStream) : this.#account();
       case 'account': return this.#account();
+      case 'reviewLocalPause': return this.#reviewPause(target);
+      case 'confirmLocalPause': return this.#confirmPause(target);
       case 'device': {
         const authorization = await client.beginDesktopLogin();
         const url = new URL(authorization.verificationUri);
+        // A private stack advertises its controller gateway. Never open that
+        // address on behalf of the desktop or send the approval to another origin.
+        if (localCoordinators.includes(client.endpoint) && url.origin !== client.endpoint &&
+            (url.href === 'https://127.0.0.1:8789/device' || localCoordinators.some(origin => url.href === origin + '/device'))) {
+          return this.#account(true);
+        }
         if (url.origin !== new URL(client.endpoint).origin || url.username || url.password || url.search || url.hash ||
-            url.href.includes(authorization.deviceCode)) {
+            url.href !== client.endpoint + '/device' || url.href.includes(authorization.deviceCode)) {
           throw new Error('The sign-in link points to another server. Check your server address.');
         }
         this.#device = {authorization, expiresAt: Date.now() + authorization.expiresIn * 1000};
@@ -477,15 +535,23 @@ export class DesktopWorkspace {
           }), action('exportAccount', 'Export personal data', {
             target: user.review, confirm: 'Save your email, memberships, session dates and retained activity as a private JSON file? Store it somewhere safe.',
           }), action('acceptInvite', 'Accept invitation', {fields: [secret('invitation', 'One-time invitation')],
-            confirm: 'Accept this household invitation, including Owner responsibilities if offered?'}),
+            confirm: 'Accept access to all current and future properties in this household? ' +
+              'An Owner invitation grants full control. Otherwise, existing members keep their role.'}),
           action('reviewDeletion', 'Review account deletion')],
           rows: user.households.map(h => ({id:h.id, title: h.name + ' · ' + h.role,
             detail: householdDetails(h),
             actions: h.role === 'owner' ? [
               action('create', 'Create property here', {target: h.id, fields: [field('name', 'Property name')],
                 confirm: `Create an empty draft in ${h.name} (${h.id})?`}),
+              action('inviteMember', 'Invite member', {target: h.id,
+                fields: [email, choice('role', 'Household role', ['Viewer', 'Manager'])],
+                confirm: `Invite this person to all current and future properties in ${h.name} (${h.id})?\n` +
+                  'Viewers can read property and device status. Managers can control lights, configure devices, map and correct occupancy.\n' +
+                  'Existing members keep their role.'}),
+              action('householdAccess', 'Manage access', {target: h.id}),
               action('inviteOwner', 'Invite Owner', {target: h.id, fields: [email],
-                confirm: `Give another person full Owner control of ${h.name} (${h.id}) when they accept the invitation?`}),
+                confirm: `Give this person full Owner control of all current and future properties in ${h.name} (${h.id})?\n` +
+                  'Accepting this invitation replaces any Viewer or Manager role and lets them manage access and activate automation.'}),
             ] : []}))};
       }
       case 'prepareReplacement': {
@@ -545,12 +611,84 @@ export class DesktopWorkspace {
         return view(saved ? 'Personal data saved' : 'Export cancelled', saved ?? 'No file was written.', [action('identity', 'Account details')]);
       }
       case 'inviteOwner':
-        return view('Private Owner invitation', (await client.inviteOwner(target, required(input, 'email'))) +
-          '\nShare this one-time code privately. It expires seven days after issue. The recipient must accept it in Account details.',
-          [action('identity', 'Account details')]);
-      case 'acceptInvite':
-        await client.acceptInvitation(required(input, 'invitation'));
-        return view('Invitation accepted', 'Your household access has been updated.', [action('identity', 'Account details'), homesNav]);
+      case 'inviteMember': {
+        const role = key === 'inviteOwner' ? 'owner' : input.role === 'Manager' ? 'manager'
+          : input.role === 'Viewer' ? 'viewer' : undefined;
+        if (!role) throw new Error('Choose a Viewer or Manager role. Owner access requires a separate invitation.');
+        const offer = await client.inviteMember(target, required(input, 'email'), role);
+        const expiresAtMs = Date.parse(offer.expiresAt);
+        const actions = [action('householdAccess', 'Manage access', {target}), action('identity', 'Account details')];
+        if (expiresAtMs <= Date.now()) {
+          return view('Invitation expired', 'This invitation has expired. Review access before sending a new one.', actions);
+        }
+        return {title: 'Private invitation', invitationFor: target, expiresAtMs, actions,
+          description: [offer.invitationCode, offer.email + ' · ' + role + ' · Household ' + target,
+            'Expires ' + new Date(expiresAtMs).toLocaleString() + '. Share this code privately with the recipient.',
+            'Accept in Account details with the invited address. This view closes after ten minutes.'].join('\n')};
+      }
+      case 'acceptInvite': {
+        const accepted = await client.acceptInvitation(required(input, 'invitation'));
+        return view('Invitation accepted', 'Household ' + accepted.householdId + ' · ' + accepted.role,
+          [action('identity', 'Account details'), homesNav]);
+      }
+      case 'householdAccess': {
+        const access = await client.householdAccess(target);
+        this.#roster = access;
+        const household = access.name + ' (' + target + ')';
+        const now = Date.now();
+        const invitations = access.invitations.filter(i => Date.parse(i.expiresAt) > now);
+        const byRecipient = new Map<string, string[]>();
+        for (const offer of invitations) {
+          const offers = byRecipient.get(offer.email) ?? [];
+          offers.push(offer.role + ' invitation · Expires ' + new Date(offer.expiresAt).toLocaleString());
+          byRecipient.set(offer.email, offers);
+        }
+        return {title: 'Manage access', description: household +
+          '\nRemoving a member leaves their account and separate local phone grants intact. Manage paired phones per property.',
+          actions: [action('householdAccess', 'Refresh access', {target}), action('identity', 'Account details')],
+          rows: [
+            ...access.members.map(m => ({id: 'member/' + m.userId, title: m.email,
+              detail: 'Member · ' + m.role,
+              actions: m.role === 'owner' ? [] : [action('removeMember', 'Remove member', {
+                target: access.review + '/' + m.userId,
+                confirm: ['Remove ' + m.email + ' (' + m.role + ') from every property in ' + household + '?',
+                  byRecipient.has(m.email) && 'This also withdraws the following offers.',
+                  ...(byRecipient.get(m.email) ?? []),
+                  'Other households are unchanged. Separately paired phones will retain local access.',
+                ].filter(Boolean).join('\n'),
+              })]})),
+            ...invitations.map(i => ({
+              id: 'offer/' + i.invitationId, title: i.email, detail: 'Invitation · ' + i.role +
+                ' · Expires ' + new Date(i.expiresAt).toLocaleString(),
+              actions: [action('withdrawInvitation', 'Withdraw invitation', {
+                target: access.review + '/' + i.invitationId,
+                confirm: 'Withdraw the ' + i.role + ' invitation for ' + i.email + ' to ' + household + '?\n' +
+                  'Expires ' + new Date(i.expiresAt).toLocaleString() + '. Existing membership stays unchanged.',
+              })],
+            })),
+          ]};
+      }
+      case 'withdrawInvitation':
+      case 'removeMember': {
+        const access = this.#roster;
+        const changed = 'Review current household access again before making this change.';
+        if (!access) throw new Error(changed);
+        const {householdId, review} = access;
+        const actions = [action('householdAccess', 'Review access', {target: householdId}), action('identity', 'Account details')];
+        if (key === 'withdrawInvitation') {
+          const offer = access.invitations.find(i => review + '/' + i.invitationId === target);
+          if (!offer || Date.parse(offer.expiresAt) <= Date.now()) throw new Error(changed);
+          await client.withdrawInvitation(householdId, offer.invitationId, review);
+          this.#roster = undefined;
+          return view('Invitation withdrawn', 'The invitation for ' + offer.email + ' can no longer be used.', actions);
+        }
+        const member = access.members.find(m => review + '/' + m.userId === target);
+        if (!member || member.role === 'owner') throw new Error(changed);
+        await client.removeMember(householdId, member.userId, review);
+        this.#roster = undefined;
+        return view('Member removed', member.email + ' no longer has account access to ' + access.name +
+          '. Check paired phones separately for each property.', actions);
+      }
       case 'reviewDeletion': {
         const user = await client.account();
         const removed = user.households.filter(h => h.outcome === 'remove');
@@ -631,7 +769,7 @@ export class DesktopWorkspace {
         return this.#overview();
       case 'settings': case 'preferences': case 'reset': case 'exportPreferences':
       case 'importPreferences': case 'check': case 'install': case 'openInstaller':
-      case 'cancelUpdate': case 'releases': case 'whatsNew':
+      case 'cancelUpdate': case 'later': case 'releases': case 'whatsNew':
         if (!this.services.settings) throw new Error('Open Application in Studio to manage updates.');
         return this.services.settings(key, target, input);
       case 'tools': {
@@ -721,12 +859,13 @@ export class DesktopWorkspace {
       }
       case 'edge': {
         const {edge, home} = await this.#runtime(id);
-        return view('Property edge', `${edge.state} · Last seen: ${localObservation(edge.lastSeenAt)}`, home.role === 'owner' ? [
+        return view('Property edge', controllerDescription(edge), home.role === 'owner' ? [
           action('pair', 'Generate edge code'),
           action('bind', 'Bind local edge', {fields: [field('url', 'Local HTTPS address'), secret('token', 'Local edge token')]}),
           action('ha', 'Connect Home Assistant', {fields: [field('url', 'Home Assistant URL'), secret('token', 'Access token')]}),
           action('phone', 'Pair a phone'), action('phones', 'Paired phones'),
-          action('release', 'Release edge', {confirm: 'Release the current edge before pairing a replacement?'})] : []);
+          action('release', 'Release edge', {confirm: `Release the controller for ${home.name} (${home.id})? ` +
+            'This ends its authority to control lights and send cloud updates. ' + stopCapture})] : []);
       }
       case 'phones': {
         const phones = await client.pairedPhones(id);
@@ -761,14 +900,20 @@ export class DesktopWorkspace {
         await client.revokePhone(id, target);
         return view('Phone access revoked', 'The controller ended this session. Check for other active sessions with the same fingerprint.', [action('phones', 'Paired phones')]);
       case 'pair': case 'phone': {
-        const p = key === 'pair' ? await client.pairEdge(id, revision) : await client.createMobilePairing(id);
+        const p = key === 'pair' ? await client.pairEdge(id, revision) : await client.createMobilePairing(id).catch((error: unknown) => {
+          if (error instanceof ControlPlaneError && error.code === 'phone_requires_shared_address') return error;
+          throw error;
+        });
+        if (p instanceof ControlPlaneError) return view('Use a shared controller address', p.message,
+          [action('edge', 'Controller'), action('guide', 'Operator guide')]);
         if ('home' in p) this.#home = p.home;
         const expiresAtMs = Date.parse(p.expiresAt);
         if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
           return view('Pairing code unavailable', 'The code is expired or its expiry could not be verified. Check Controller before requesting a new code.',
             [action('edge', 'Controller')]);
         }
-        const identity = 'edgeFingerprint' in p ? `\nLocal address: ${p.endpoint}\nFingerprint: ${p.edgeFingerprint}` : '';
+        const identity = 'edgeFingerprint' in p ? `\nLocal address: ${p.endpoint}\nFingerprint: ${p.edgeFingerprint}` +
+          '\nEnter this exact address on the phone and compare the fingerprint before confirming.' : '';
         return {title:'One-time pairing code', pairingFor:key === 'pair' ? 'controller' : 'phone', expiresAtMs,
           description: `${p.pairingCode}\n${selected.name} · Expires ${new Date(expiresAtMs).toLocaleString()}${identity}`,
           actions:[action('edge', 'Done')]};
@@ -781,7 +926,10 @@ export class DesktopWorkspace {
         const result = await client.configureHomeAssistant({baseUrl: required(input, 'url'), accessToken: required(input, 'token')}, id);
         return view('Home Assistant', result.state, back);
       }
-      case 'release': this.#home = await client.releaseEdge(id, revision); return view('Property edge', 'Edge released.', back);
+      case 'release':
+        this.#home = await client.releaseEdge(id, revision);
+        this.#pauses.delete(id);
+        return view('Controller released', stopCapture, back);
       case 'lights': {
         const snapshot = this.services.studioStream ? await this.#runtime(id) : undefined;
         const lights = snapshot?.lights ?? await client.listLights(id);
@@ -844,13 +992,44 @@ export class DesktopWorkspace {
           const warning = labels.size === reported ? '' :
             ' Some assigned zones have no reading. Check the published model before removing them.';
           controls.push(action('assign', 'Assign zones', {target,
-            confirm: `In Auto, ${l.displayName} (${target}) responds when any selected zone is active.${warning}`, fields: [
+            confirm: `In Auto, ${l.displayName} (${target}) responds when any selected zone has eligible activity.${warning}`, fields: [
             ...Array.from(labels, ([id, name]) => field('zone/' + id, name + ' · ' + id,
               {kind: 'toggle', initial: assigned.has(id) ? 'Yes' : 'No'})),
             choice('managed', 'Enable management', ['No', 'Yes'], l.managed ? 'Yes' : 'No')]}));
         }
+        const problem = retirementIssue(snapshot, l);
+        if (snapshot.home.role === 'owner' && !paused && !problem) {
+          const token = randomUUID();
+          this.#retirement = {token, snapshot, light: l};
+          controls.push(action('retireLight', 'Retire selection', {target: token,
+            confirm: `Retire ${l.displayName} (${l.entityId}) from ${snapshot.home.name} (${id})? Home Assistant and the physical light stay unchanged. You can select it again later.`}));
+        }
         return view(l.displayName, lightDetail(l) + (paused
-          ? '\nLocal Shadow is awaiting sync. Check the controller receipt before changing overrides.' : ''), controls);
+          ? '\nLocal Shadow is awaiting sync. Check the controller receipt before changing overrides.'
+          : snapshot.home.role === 'owner' && problem ? '\n' + problem : ''), controls);
+      }
+      case 'retireLight': {
+        const proposal = this.#retirement;
+        const stale = 'Reopen the fixture and review the current light and controller before retiring this selection.';
+        if (!owner || !proposal || proposal.token !== target || proposal.snapshot !== this.lastSnapshot ||
+            proposal.snapshot.homeId !== id || proposal.snapshot.configRevision !== revision ||
+            !proposal.snapshot.edge.id || this.#pauses.has(id)) throw new Error(stale);
+        const {snapshot, light} = proposal;
+        const matches = (state: RuntimeSnapshot | undefined) => {
+          const current = state?.lights.find(item => item.id === light.id && item.homeId === id);
+          return state?.homeId === id && state.home.role === 'owner' && state.configRevision === revision &&
+            state.worldRevision === snapshot.worldRevision && state.edge.id === snapshot.edge.id &&
+            current?.entityId === light.entityId && current.displayName === light.displayName && !retirementIssue(state, current);
+        };
+        const current = await client.homeStatus(id);
+        if (this.#retirement !== proposal || this.#pauses.has(id) || !matches(current) ||
+            (this.services.studioStream && !matches(this.services.studioStream()))) throw new Error(stale);
+        const receipt = await client.retireLight(light.id, id, {expectedConfigRevision: revision,
+          expectedWorldRevision: snapshot.worldRevision, expectedEdgeId: proposal.snapshot.edge.id,
+          expectedEntityId: light.entityId});
+        this.#retirement = undefined;
+        return view('Selection retired', `${light.displayName} (${light.entityId}) removed from ${snapshot.home.name}. Home Assistant is unchanged. Check Controller for sync.` +
+          (receipt.cleanupWarning ? '\n' + receipt.cleanupWarning : ''), [action('lights', 'Review lights'), action('edge', 'Controller')]);
       }
       case 'add': {
         const review = this.#fixturePicker;
@@ -966,13 +1145,17 @@ export class DesktopWorkspace {
         return view(c.name, `Cloud inference ${c.cloudInferenceEnabled ? 'enabled' : 'disabled'}`, back);
       }
       case 'occupancy': {
-        const {home, occupancy: sections, worldRevision, eventSequence} = await this.#runtime(id);
+        const {home, occupancy: sections, worldRevision, eventSequence, occupancyCorrections} = await this.#runtime(id);
+        const latest = new Map(occupancyCorrections?.filter(item => item.worldRevision === worldRevision)
+          .map(item => [item.sectionId, correctionDescription(item)]));
         const canCorrect = home.role === 'owner' || home.role === 'manager';
         const rows = sections.map(s => {
           const problem = occupancyCorrectionProblem(s.coverage, s.inferredOccupancyEnabled);
+          const result = latest.get(s.sectionId);
           const detail = `${s.count} ${s.count === 1 ? 'person' : 'people'} · ${s.confidence} · ${s.kind}` +
             `\n${s.uncertainCount ?? 'Unknown'} uncertain · ${s.coverage ?? 'unknown'} coverage` +
-            (s.coverageUncertain ? ' · Coverage uncertain' : '') + (canCorrect && problem ? '\n' + problem : '');
+            (s.coverageUncertain ? ' · Coverage uncertain' : '') + (canCorrect && problem ? '\n' + problem : '') +
+            (result ? '\n' + result : '');
           const review = {target: s.sectionId, countReview: {worldRevision, count: s.count}};
           const name = `${s.name} (${s.sectionId})`;
           const actions = canCorrect && s.homeId === id && !problem ? [
@@ -1018,22 +1201,90 @@ export class DesktopWorkspace {
         }
         const receipt = review ? await client.reconcileOccupancy(target, count, id, review)
           : await client.clearOccupancy(target, id);
-        const queued = `Queued for the controller · ${receipt.requestId}\nRequested ${receipt.requestedCount} for ${label}. The count changes when the controller reports it.`;
-        return view('Occupancy correction', receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued,
+        const reference = receipt.correctionId ? '' : ' · ' + receipt.requestId;
+        const queued = `Queued for the controller${reference}\nRequested ${receipt.requestedCount} for ${label}. The count changes when the controller reports it.`;
+        const result = view('Occupancy correction', receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued,
           [action('occupancy', 'Refresh occupancy')]);
+        if (receipt.correctionId) {
+          result.capturedSequence = this.lastSnapshot?.eventSequence ?? selected.eventSequence;
+          result.correction = {correctionId: receipt.correctionId, sectionId: target, requestedCount: count, label,
+            ...(receipt.cleanupWarning && {cleanupWarning: receipt.cleanupWarning})};
+        }
+        return result;
       }
       default: throw new Error('Unknown desktop action.');
     }
   }
 
-  async #account(): Promise<Page> {
+  #reviewAction(target: LocalPauseTarget): Action {
+    const id = randomUUID();
+    this.#offline.set(id, target);
+    return action('reviewLocalPause', 'Review local pause', {target: id});
+  }
+
+  async #reviewPause(id: string): Promise<Page> {
+    const target = this.#offline.get(id);
+    if (!target || this.#home || !this.#signedIn) throw new Error('Reopen Properties to review the local controller.');
+    const {mode, revision, confirmed} = await this.#client.reviewLocalPause(target);
+    if (this.#offline.get(id) !== target) throw new Error('Reopen Properties to review the local controller.');
+    this.#offline.clear();
+    const where = target.name + ' (' + target.homeId + ') · Controller ' + target.edgeId;
+    if (mode === 'shadow') {
+      if (confirmed) this.recordLocalPause(target.homeId, target.edgeId, revision, target.eventSequence);
+      return {title: 'Local controller', localOnly: true, actions: [homesNav],
+        description: where + '\n' + (confirmed ? 'Local pause confirmed. ' : '') +
+          'Shadow · Configuration ' + revision + '. Check Properties when connected to verify sync.'};
+    }
+    const review = {id: randomUUID(), target, revision, deadline: performance.now() + 120_000};
+    this.#review = review;
+    return {title: 'Review local pause', localOnly: true,
+      description: where + '\n' + mode + ' · Configuration ' + revision + ' · Active lease\n' +
+        'Access was last verified online as Owner. Changes to your access cannot be checked offline.',
+      actions: [action('confirmLocalPause', 'Pause locally', {target: review.id, submit: 'Pause locally',
+        confirm: where + '\nPause automation at configuration ' + revision + '? Shadow mode stops automatic commands. ' +
+          'Lights may stay on. Reconnect to resume automation.'}), homesNav]};
+  }
+
+  async #confirmPause(id: string): Promise<Page> {
+    const review = this.#review;
+    this.#review = undefined;
+    if (!review || this.#home || !this.#signedIn || id !== review.id) throw new Error('Review the local controller again.');
+    const {target, revision} = review;
+    const uncertain = (message: string): Page => ({
+      title: 'Pause not confirmed', localOnly: true,
+      description: target.name + ' (' + target.homeId + ') · Controller ' + target.edgeId + '\n' + message,
+      actions: [this.#reviewAction(target), homesNav],
+    });
+    if (performance.now() >= review.deadline) return uncertain('This review expired. Check the current configuration again.');
+    try {
+      const result = await this.#client.localPause(target.homeId, revision, target.edgeId, target);
+      if (typeof result !== 'number') return uncertain('The configuration changed. Review the controller before trying again.');
+      this.recordLocalPause(target.homeId, target.edgeId, result, target.eventSequence);
+      return {title: 'Local pause', localOnly: true, actions: [homesNav],
+        description: target.name + ' (' + target.homeId + ') · Controller ' + target.edgeId +
+          '\nLocal pause confirmed. Shadow · Configuration ' + result +
+          '. Lights may stay on. Check Properties when connected to verify sync.'};
+    } catch (error) {
+      if (isAccessLoss(error) || error instanceof UnreadableSessionError) throw error;
+      if (error instanceof ControlPlaneError && ['local_access_changed', 'local_edge_binding_required'].includes(error.code)) {
+        return {title: 'Pause not confirmed', localOnly: true, actions: [homesNav, accountNav],
+          description: 'Local access changed. Reopen Properties to verify your access and the current controller mode.'};
+      }
+      return uncertain('The current controller response could not be verified. Check its mode before trying again.');
+    }
+  }
+
+  async #account(direct = false): Promise<Page> {
     const change = action('server', 'Change server', {fields: [field('endpoint', 'Control-plane address', {initial: this.#client.endpoint})]});
     this.#signedIn = await this.#client.authenticated();
     if (!this.#signedIn) {
       this.#pauses.clear();
       this.#home = undefined;
-      return view('Account', this.#client.endpoint, [action('login', 'Sign in', {fields: [email, password, code]}),
-        action('device', 'Use browser'),
+      const hint = direct ? 'Browser approval uses a different address. Sign in here using your email, password and authenticator or recovery code.'
+        : localCoordinators.includes(this.#client.endpoint) ? privateStackSignIn : '';
+      return view(direct ? 'Sign in on this computer' : 'Account', [this.#client.endpoint, hint].filter(Boolean).join('\n'),
+        [action('login', 'Sign in', {fields: [email, password, code]}),
+        ...(direct ? [] : [action('device', 'Use browser')]),
         action('register', 'Create owner account', {fields: [email, password, field('household', 'Household name')]}),
         action('verify', 'Finish authenticator enrollment', {fields: [email, password, secret('code', 'Authenticator code')]}),
         action('restartEnrollment', 'Restart authenticator enrollment', {fields: [email, password],
@@ -1050,6 +1301,7 @@ export class DesktopWorkspace {
     this.#home = undefined;
     this.#snapshot = undefined;
     let description = homes.length ? 'Select a property.' : 'No properties yet.';
+    let offline: Action | undefined;
     if (restore && recent && homes.some(home => home.id === recent)) {
       try {
         this.#home = await this.#client.selectHome(recent);
@@ -1058,7 +1310,10 @@ export class DesktopWorkspace {
         this.#home = undefined;
         this.#snapshot = undefined;
         if (isAccessLoss(error)) throw error;
-        description = 'Could not reopen the last property. Select a property to try again.';
+        const [candidate] = await this.#client.offlinePauseTargets(error, recent);
+        if (candidate) offline = this.#reviewAction(candidate);
+        description = 'Could not reopen the last property. Select a property to try again.' +
+          (offline ? ' The coordinator is unavailable. You can check the bound controller for a local pause.' : '');
       }
     }
     return {title: 'Properties', description,
@@ -1066,11 +1321,13 @@ export class DesktopWorkspace {
         field('household', 'Household ID (blank uses the first household you own)', {optional: true})]}),
         action('identity', 'Choose household')],
       rows: homes.toSorted((a, b) => Number(b.id === recent) - Number(a.id === recent)).map(h => {
-        const pause = this.pendingLocalPause(h);
+        // The property list has no writer ID. Reconcile a pause against
+        // applied state only once we have the matching property runtime.
+        const pause = h.role === 'owner' ? this.#pauses.get(h.id)?.revision ?? null : this.pendingLocalPause(h);
         const mode = pause === null ? modeDescription(h) : `Local Shadow · Configuration ${pause} · Awaiting sync`;
         const connection = h.edgeOnline === undefined ? '' : h.edgeOnline ? ' · Controller online' : ' · Controller not online';
         return {title: h.name, detail: `${h.id === recent ? 'Last opened · ' : ''}${h.role} · ${mode}${connection}\n${h.id}`,
-          actions: [action('select', 'Open property', {target: h.id})]};
+          actions: [action('select', 'Open property', {target: h.id}), ...(offline && h.id === recent ? [offline] : [])]};
       })};
   }
 
@@ -1082,8 +1339,9 @@ export class DesktopWorkspace {
     }
     // A live event can overtake the HTTP response. The role comes from the
     // authorized read because incremental events only carry runtime data.
-    const current = this.lastSnapshot;
-    const snapshot = this.#listening && current && current.eventSequence > received.eventSequence
+    const current = this.services.studioStream?.() ?? (this.#listening ? this.lastSnapshot : undefined);
+    const snapshot = current?.homeId === id && current.eventSequence > received.eventSequence &&
+        current.worldRevision >= received.worldRevision && current.configRevision >= received.configRevision
       ? {...current, home: {...current.home, role: received.home.role}}
       : received;
     this.#snapshot = snapshot;

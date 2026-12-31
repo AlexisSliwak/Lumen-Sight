@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {basename, join} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import {test, type TestContext} from 'node:test';
 import {assetUrl, dataFormats, desktopPackageName, formatMarker, latestRelease, releaseFrom, requireAsset, updateInfo} from '../../shared/releases.js';
+import {setTimeout as delay} from 'node:timers/promises';
+import {prepareRestart} from '../services/managed-update.js';
+import {retireInstalledDownload} from '../services/package-runner.js';
+import {cleanPortable, replacePortable, stagePortable, treeDigest} from '../services/portable-update.js';
 import {checkDesktop, installDesktop, readyInstaller, stageInstaller, verifyContents, verifyLocalRelease} from '../services/studio-updates.js';
 
 const stable = '1.0.0';
@@ -92,7 +96,18 @@ async function staged(t: TestContext, version: string) {
   const app = join(directory, folder, mac ? 'Contents/Resources/app' : 'resources/app');
   await mkdir(app, {recursive: true});
   if (mac) await mkdir(join(directory, folder, 'Contents/MacOS'));
-  await writeFile(join(app, 'package.json'), JSON.stringify({version}));
+  const metadata = {platform: process.platform, arch: process.arch, version};
+  const engine = join(dirname(app), 'engine');
+  const runtime = join(engine, process.platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node');
+  await mkdir(dirname(runtime), {recursive: true});
+  await mkdir(join(engine, 'app'));
+  await writeFile(runtime, 'inert runtime fixture');
+  await writeFile(join(engine, 'app/package.json'), JSON.stringify({
+    ...metadata, name: '@lumensight/lumen', desktopFormat: dataFormats.desktop,
+  }));
+  await writeFile(join(app, 'package.json'), JSON.stringify({
+    ...metadata, name: channel === 'nightly' ? 'lumensight-nightly' : 'lumensight',
+  }));
   await writeFile(join(directory, folder, bin), 'fixture only');
   const name = 'LumenSight-Desktop-' + version + '-' + target.platform + '-' + target.arch +
     (target.platform === 'linux' ? '.tar.gz' : '.zip');
@@ -122,6 +137,151 @@ async function staged(t: TestContext, version: string) {
   const offer = await checkDesktop(target, channel, http);
   return {directory, output, name, files, row, http, offer, channel: offer.release.channel, bin};
 }
+
+async function portableSwitch(t: TestContext, version: string) {
+  const running = await staged(t, version === stable ? nightly : stable);
+  const next = await staged(t, version);
+  const device = {...target, portable: true, version: running.offer.release.version};
+  const http: typeof fetch = async (input, options) => {
+    const url = String(input);
+    const fixture = url.includes('/v' + nightly) ?
+      (version === nightly ? next : running) : (version === stable ? next : running);
+    if (url.includes('api.github.com')) {
+      assert.ok(url.endsWith('/tags/' + fixture.row.tag_name));
+      return Response.json(fixture.row);
+    }
+    return fixture.http(input, options);
+  };
+  const root = await realpath(join(running.directory, (version === stable ? 'LumenSight Nightly' : 'LumenSight') +
+    (process.platform === 'darwin' ? '.app' : '')));
+  const executable = join(root, running.bin);
+  const signal = new AbortController().signal;
+  const offer = await checkDesktop(device, next.channel, next.http);
+  assert.equal(offer.installer.name, next.name);
+  const cache = version === stable ? join(next.output, 'nightly') : next.output;
+  const ready = await stageInstaller(offer, cache, signal, () => {}, next.http);
+  assert.deepEqual(await readyInstaller(cache, device, next.channel), ready);
+  assert.equal(await readyInstaller(cache, target, next.channel), undefined);
+  const stage = async () => {
+    const work = await mkdtemp(join(dirname(root), '.lumensight-update-'));
+    return stagePortable({executable, pid: process.pid, version: device.version, target: version,
+      file: ready.file, sha256: ready.sha256}, work, signal, () => {}, http);
+  };
+  return {stage, root, executable, current: device.version, base: next.output, ready, http};
+}
+
+for (const version of [stable, nightly]) {
+  test('portable Studio keeps its shortcut and external drafts when switching to ' + version, async t => {
+    const {stage, root, executable, base, ready} = await portableSwitch(t, version);
+    const draft = join(dirname(root), 'unsaved.lumenworld');
+    await writeFile(draft, 'pending');
+    const plan = await stage();
+    assert.deepEqual(await readdir(plan.portable.work), ['incoming'], 'drop the comparison archive before staging the update');
+    const outcome = await replacePortable(plan, async expected => {
+      assert.equal(expected, version);
+      assert.equal(await readFile(executable, 'utf8'), 'fixture only');
+      return true;
+    });
+    assert.equal(outcome, 'updated');
+    assert.equal(await treeDigest(root), plan.next.sha256);
+    await retireInstalledDownload({...plan, next: {...plan.next, archiveSha256: '0'.repeat(64)}}, base);
+    assert.ok(await readFile(ready.file));
+    await retireInstalledDownload(plan, base);
+    await assert.rejects(readFile(ready.file), {code: 'ENOENT'});
+    await assert.rejects(readFile(join(dirname(ready.file), 'ready.json')), {code: 'ENOENT'});
+    await cleanPortable(plan, outcome);
+    await assert.rejects(readdir(plan.portable.work), {code: 'ENOENT'});
+    assert.equal(await readFile(draft, 'utf8'), 'pending');
+  });
+}
+
+test('a postponed restart needs no running worker and retires its staging copy', async t => {
+  const {root, executable, current, base, ready, http} = await portableSwitch(t, nightly);
+  const profile = process.platform === 'win32' ? 'LOCALAPPDATA' : process.platform === 'darwin' ? 'HOME' : 'XDG_CACHE_HOME';
+  const old = process.env[profile];
+  process.env[profile] = base;
+  t.after(() => { if (old === undefined) delete process.env[profile]; else process.env[profile] = old; });
+  t.mock.method(globalThis, 'fetch', http);
+  const stage = () => prepareRestart({
+    product: 'studio', executable, pid: process.pid, version: current, target: nightly, portable: true,
+    file: ready.file, sha256: ready.sha256, bytes: ready.info.bytes,
+  }, new AbortController().signal, () => {});
+  const copies = async () => (await readdir(dirname(root))).filter(name => name.startsWith('.lumensight-update-'));
+  const before = await treeDigest(root);
+  const restart = await stage();
+  assert.equal((await copies()).length, 1);
+  restart.cancel();
+  await assert.rejects(restart.apply(), /updater/u);
+  for (let i = 0; i < 200 && (await copies()).length; ++i) await delay(10);
+  assert.deepEqual(await copies(), []);
+  assert.equal(await treeDigest(root), before);
+  assert.ok(await readFile(ready.file));
+
+  const changed = await stage();
+  await rm(executable);
+  await assert.rejects(changed.apply(), /installation changed/u);
+  assert.deepEqual(await copies(), []);
+  assert.ok(await readFile(ready.file));
+});
+
+test('portable packages permit internal versioned libraries and reject external or absolute links',
+  {skip: process.platform === 'win32'}, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'LumenSight lib ')));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    await writeFile(join(root, 'libvulkan.so.1.4'), 'inert library');
+    const link = join(root, 'libvulkan.so.1');
+    const original = await treeDigest(root);
+    await symlink('libvulkan.so.1.4', link);
+    assert.notEqual(await treeDigest(root), original);
+    await rm(link);
+    await symlink('../outside', link);
+    await assert.rejects(treeDigest(root), /Unexpected link/);
+    await rm(link);
+    await symlink(join(root, 'libvulkan.so.1.4'), link);
+    await assert.rejects(treeDigest(root), /Unexpected link/);
+  });
+
+test('extra files block portable staging and a later change blocks replacement after quit', async t => {
+  const {stage, root} = await portableSwitch(t, nightly);
+  const project = join(root, '.hidden.lumenworld');
+  await writeFile(project, 'saved locally');
+  await assert.rejects(stage(), /extra or modified files/);
+  assert.equal(await readFile(project, 'utf8'), 'saved locally');
+  await rm(project);
+  const plan = await stage();
+  await writeFile(project, 'changed while closing');
+  const outcome = await replacePortable(plan, async () => assert.fail('must not launch'));
+  assert.equal(outcome, 'interrupted');
+  await cleanPortable(plan, outcome);
+  assert.equal(await readFile(project, 'utf8'), 'changed while closing');
+});
+
+test('a failed portable start restores the original at its shortcut and retains unexpected files', async t => {
+  const {stage, root, current} = await portableSwitch(t, nightly);
+  const plan = await stage();
+  const attempts: string[] = [];
+  const outcome = await replacePortable(plan, async version => {
+    attempts.push(version);
+    if (version !== current) await writeFile(join(root, 'saved.lumenworld'), 'new draft');
+    return version === current;
+  });
+  assert.equal(outcome, 'restored');
+  assert.deepEqual(attempts, [nightly, current]);
+  assert.equal(await treeDigest(root), plan.current.sha256);
+  await cleanPortable(plan, outcome);
+  assert.equal(await readFile(join(plan.portable.work, 'incoming/saved.lumenworld'), 'utf8'), 'new draft');
+});
+
+test('a changed portable archive cannot replace an app and canceled hashing stops before the swap', async t => {
+  const {stage, root} = await portableSwitch(t, stable);
+  const plan = await stage();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(treeDigest(root, controller.signal), {name: 'AbortError'});
+  await writeFile(join(plan.portable.work, 'incoming/extra'), 'changed');
+  assert.equal(await replacePortable(plan, async () => true), 'interrupted');
+  assert.equal(await treeDigest(root), plan.current.sha256);
+});
 
 for (const version of [stable, nightly]) {
   test('a staged installer remains usable offline after Later and is checked again before handoff for ' + version, async t => {

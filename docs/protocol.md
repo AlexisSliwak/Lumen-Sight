@@ -46,9 +46,24 @@ never grants authority.
 | `GET /auth/account` | Returns account identity, memberships, properties, active sessions, the current session marker and a review digest. |
 | `GET /auth/export` | Returns up to 500 retained activity records for this user. Pass the returned `before` cursor until it is null. Restart if the review, account or cursor changes unexpectedly. |
 | `POST /auth/sessions/revoke` | Pass `session_id` for another session of this user. Repeats are safe. Use logout for the current session. |
+| `GET /households/{household_id}/access` | Owner directory of members and outstanding invitations, with a session-bound `review`. No invitation codes. |
+| `POST /households/{household_id}/invitations` | Owner supplies `email` and `role` (viewer, manager or owner). An issued code includes the original `expires_at`. |
+| `POST /invitations/accept` | The invited address submits `invitation_code` and confirms Owner responsibility where applicable. The response gives the effective role. |
+| `POST /households/{household_id}/invitations/{invitation_id}/withdraw` | Pass the current access `review` to cancel one outstanding offer. |
+| `POST /households/{household_id}/members/{user_id}/remove` | Pass the current access `review` to remove a non-Owner and cancel their pending offers in this household. |
 | `POST /auth/account/delete` | Pass the exact `review`, account `email`, current `password` and authenticator or recovery `code`. A changed review or blocked handoff returns 409. |
 
-The review binds the account, session, household disposition, property list
+Household mutations and invitation acceptance use an idempotency key.
+Access reviews bind the Owner and session to the household, current
+memberships, their generations and outstanding offers. A changed directory
+returns 409 `household_changed`. Refresh before confirming again. A replay
+of a withdrawn invitation returns 410 `invitation_removed`. Replaying an
+issue request does not extend a code's lifetime. Check the returned deadline
+before displaying any code. Membership removal invalidates that household
+in connected clients while preserving the user's other households, sessions
+and independently paired phones.
+
+The deletion review binds the account, session, household disposition, property list
 and revisions of worlds to be removed. A final Owner with other members
 needs a verified successor. An otherwise private household with paired
 controllers needs local release or another Owner. An existing member
@@ -216,17 +231,40 @@ The JSON/OpenAPI surface covers:
 - edge pairing and lease status;
 - fixed-camera discovery, binding metadata, calibration, removal, and
   per-camera cloud-inference consent;
-- explicit light add, assignment, classification, manual mode, and Resume
-  Auto;
+- explicit light add, assignment, classification, manual mode, Resume
+  Auto and retirement of an unused selection;
 - section occupancy listing and reconciliation;
 - authorized world snapshot download and edge-scoped optimistic commit; and
 - worker-only inference authorization.
 
+Both `PATCH /homes/{home_id}/lights/{light_id}/classification` and
+`POST /homes/{home_id}/lights/{light_id}/classify` use the reviewed
+configuration. Managers and Owners can classify a fixture. Enabling inferred
+outdoor occupancy requires an Owner.
+
+`POST /homes/{home_id}/lights/{light_id}/retire` requires an Owner,
+`expected_edge_id`, `expected_entity_id`, `expected_world_revision` and
+`expected_config_revision`. The controller must have a current lease,
+confirmed Shadow at the latest configuration and no pending commands.
+The selection must be unmanaged, unassigned, in Auto and absent from the
+published fixtures and zone mappings. Success returns `retired: true`,
+`home_id`, `light_id`, `entity_id` and the next `config_revision`. Confirm
+the subsequent `home.sync` separately. The physical device is unchanged.
+
 Occupancy clear and reconciliation return HTTP 202 with a queued receipt
-(`request_id`, `section_id`, `requested_count`, `status: queued`). Counts must
+(`request_id`, `correction_id`, `section_id`, `requested_count`, `status: queued`). Counts must
 be integers from 0 through 10,000. A paired edge is required; an offline edge
 can receive the request after reconnecting. The reported count changes only
 when edge telemetry confirms the deterministic runtime's state.
+
+Match the opaque `correction_id` to `occupancy_corrections` in the home
+runtime. Each entry includes the section, requested count, world revision
+and a status of `queued`, `applied`, `rejected` or `unconfirmed`. Outcomes
+arrive as `occupancy.changed` events even for a quiet room. The current
+writer's history holds up to 32 requests in acceptance order and evicts
+completed entries first. If all are pending, new requests return 409
+`corrections_pending`. Missing results, including on older servers, cannot
+prove a correction succeeded. Release clears the previous writer's history.
 
 Useful discovery endpoints are:
 
@@ -381,6 +419,12 @@ architecture, and an idempotency key derived from the device key and pairing
 code. A successful response returns an edge ID, home ID, and edge credential.
 The credential is encrypted in the edge-owned secret store; the private key
 never leaves the property.
+
+An unclaimed home stays in `pairing` until the last unused, unexpired
+offer expires or a claim consumes the offers. Clients age the absolute
+`pairing_expires_at` deadline locally without advancing the event sequence.
+A stale request replay cannot extend the deadline. Re-read the controller
+before requesting a fresh code.
 
 One edge lease is active for a home. Commands and inference authorization
 require the active claimed edge. The edge renews its 60-second control-plane
@@ -604,8 +648,10 @@ Cloud-to-edge commands contain:
 
 The edge records command results and deduplicates retries. Runtime events enter
 the SQLite outbox before transmission. Cloud acknowledgements name exact
-outbox IDs. Consecutive Protobuf readings already waiting on one connection
-can commit together. The coordinator applies them in edge sequence order,
+outbox IDs. The coordinator decodes event fields before queuing a write.
+For embedded adapter JSON, both `homeId` and `home_id`, when present, must
+match the envelope. Consecutive Protobuf readings already waiting on one
+connection can commit together. The coordinator applies them in edge sequence order,
 acknowledges all accepted IDs and publishes one property event per committed
 batch. Command results, local pauses, recovery snapshots and sequence gaps
 separate batches. The property event cursor advances independently of the
@@ -643,10 +689,15 @@ The common runtime snapshot exposes:
 - `HomeSummary`;
 - `EdgeStatus`;
 - `CameraStatus`;
-- `SectionOccupancy`;
+- `SectionOccupancy` and coordinator-owned `OccupancyCorrection` outcomes;
 - `ZoneRuntimeState`;
 - `LightRuntimeState`; and
 - the three independent revisions.
+
+Binary clients read the optional `EdgeStatus.pairing_expires_at_unix_ms`
+(field 9) and repeated `RuntimeSnapshot.occupancy_corrections` (field 15).
+Older snapshots can omit both. Controller telemetry cannot supply its own
+coordinator history.
 
 Camera connection values are:
 

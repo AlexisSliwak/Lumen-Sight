@@ -14,6 +14,7 @@ import type {
   HomeSummary,
   HouseholdRole,
   LightRuntimeState,
+  OccupancyCorrection,
   RuntimeEvent,
   SectionOccupancy,
   ZoneRuntimeState,
@@ -21,7 +22,8 @@ import type {
 import type {SessionClient} from '../shared/account.js';
 import type {PasswordHash} from './security.js';
 import {
-  appendedFrom, applyRecords, droppedRows, recordChanges, recordLineage, runtimeScope, type PersistedRow,
+  appendedFrom, applyRecords, droppedRows, recordChanges, recordCommandReplacement, recordLineage,
+  replacedCommand, runtimeScope, type PersistedRow,
 } from './control-records.js';
 import {databasePoolConfig} from './database.js';
 import {runMigrations} from './migration-runner.js';
@@ -46,6 +48,8 @@ export interface HouseholdRecord {
 }
 
 export interface MembershipRecord {
+  /** A fresh grant after removal never inherits review or stream identity from the old one. */
+  readonly generation?: string;
   readonly userId: string;
   readonly householdId: string;
   readonly role: HouseholdRole;
@@ -153,6 +157,7 @@ export interface HomeRecord {
   readonly edge: EdgeStatus;
   readonly cameras: readonly CameraStatus[];
   readonly occupancy: readonly SectionOccupancy[];
+  readonly occupancyCorrections?: readonly OccupancyCorrection[];
   readonly zones: readonly ZoneRuntimeState[];
   readonly lights: readonly LightRuntimeState[];
   readonly discoveries: readonly {
@@ -367,7 +372,11 @@ export class PostgresStatePersistence implements StatePersistence {
       if (warm && body && typeof body === 'object') freezeParsedRecord(body);
       return {...row, body};
     });
-    return {state: applyRecords(base ?? emptyControlState(), rows), version};
+    const state = applyRecords(base ?? emptyControlState(), rows);
+    if (base && warm && state.edgeCommands !== base.edgeCommands) {
+      prepareReplicaCommand(base.edgeCommands, state.edgeCommands, rows);
+    }
+    return {state, version};
   }
 
   async save(state: ControlState, expectedVersion: number, prior?: ControlState, edgeId?: string): Promise<number> {
@@ -506,7 +515,7 @@ const dispatchQueues = new WeakMap<readonly EdgeCommandRecord[], {
   pending: EdgeCommandRecord[];
   scanned: number;
 }>();
-const edgeCommandIndexes = new WeakMap<readonly EdgeCommandRecord[], Map<string, EdgeCommandRecord>>();
+const edgeCommandIndexes = new WeakMap<readonly EdgeCommandRecord[], Map<string, number>>();
 const edgeCommandKey = (edgeId: string, idempotencyKey: string) => `${edgeId}\0${idempotencyKey}`;
 
 // Stop scanning at a ready head. Leases, ownership and sent heads stay live.
@@ -532,19 +541,30 @@ function carryDispatchQueue(
 ): void {
   if (next === prior) return;
   const queue = dispatchQueues.get(prior);
-  if (!queue || droppedRows(next, prior) !== 0) return;
+  if (!queue) return;
+  const index = replacedCommand(next, prior);
+  if (index === undefined) {
+    if (droppedRows(next, prior) !== 0) return;
+  } else if (index < queue.scanned) {
+    const before = prior[index], after = next[index];
+    if (!before || !after || before.completedAt !== null) return;
+    const slot = queue.pending.indexOf(before);
+    if (slot < 0) return;
+    if (after.completedAt === null) queue.pending[slot] = after;
+    else queue.pending.splice(slot, 1);
+  }
   dispatchQueues.delete(prior);
   dispatchQueues.set(next, queue);
 }
 
-function edgeCommandIndex(rows: readonly EdgeCommandRecord[]): Map<string, EdgeCommandRecord> | undefined {
+function edgeCommandIndex(rows: readonly EdgeCommandRecord[]): Map<string, number> | undefined {
   if (!frozenRecords.get(rows)) return undefined;
   let index = edgeCommandIndexes.get(rows);
   if (!index) {
     index = new Map();
-    for (const row of rows) {
+    for (const [position, row] of rows.entries()) {
       const id = edgeCommandKey(row.edgeId, row.idempotencyKey);
-      if (!index.has(id)) index.set(id, row);
+      if (!index.has(id)) index.set(id, position);
     }
     edgeCommandIndexes.set(rows, index);
   }
@@ -557,15 +577,42 @@ function carryEdgeCommandIndex(
 ): void {
   if (next === prior) return;
   const index = edgeCommandIndexes.get(prior);
-  if (!index || droppedRows(next, prior) !== 0) return;
+  if (!index || (droppedRows(next, prior) !== 0 && replacedCommand(next, prior) === undefined)) return;
   edgeCommandIndexes.delete(prior);
   for (let i = prior.length; i < next.length; ++i) {
     const row = next[i];
     if (!row) continue;
     const id = edgeCommandKey(row.edgeId, row.idempotencyKey);
-    if (!index.has(id)) index.set(id, row);
+    if (!index.has(id)) index.set(id, i);
   }
   edgeCommandIndexes.set(next, index);
+}
+
+// A warm PostgreSQL read copies the base and overwrites exactly the returned
+// ordinals. Multiple changes, a trim or a new identity need the normal rebuild.
+function prepareReplicaCommand(
+  prior: EdgeCommandRecord[], next: EdgeCommandRecord[], rows: readonly PersistedRow[],
+): void {
+  const changes = rows.filter(row => row.collection === 'edgeCommands');
+  const change = changes[0];
+  if (changes.length !== 1 || !change || !frozenRecords.get(prior)) return;
+  const index = Number(change.ordinal);
+  const after = next[index];
+  if (!after || after !== change.body || !frozenRecords.get(after)) return;
+  if (index === prior.length && next.length === prior.length + 1) {
+    recordLineage(next, prior, 0);
+  } else {
+    const before = prior[index];
+    if (next.length !== prior.length || before?.completedAt !== null ||
+        before.edgeId !== after.edgeId || before.homeId !== after.homeId ||
+        before.idempotencyKey !== after.idempotencyKey) return;
+    recordCommandReplacement(next, prior, index);
+  }
+  Object.freeze(next);
+  frozenRecords.set(next, true);
+  if (compacted.has(prior) && (after.completedAt === null || after.payloadDigest !== undefined)) {
+    compacted.add(next);
+  }
 }
 
 /** Keep permanent retry identities without copying completed catalog snapshots. */
@@ -593,17 +640,19 @@ export function compactCompletedEdgeCommands(state: ControlState): void {
     if (frozenRecords.get(commands)) compacted.add(commands);
     return;
   }
-  state.edgeCommands = commands.map((record) => {
-    if (record.completedAt === null || record.payloadDigest !== undefined) return record;
-    const result = record.result;
-    const failed = typeof result === 'object' && result !== null &&
-      'ok' in result && result.ok === false;
-    return {...record,
-      payloadDigest: edgeCommandPayloadDigest(record.command.payload),
-      command: {action: record.command.action, payload: null},
-      result: {ok: !failed},
-    };
-  });
+  state.edgeCommands = commands.map(compactCommand);
+}
+
+function compactCommand(record: EdgeCommandRecord): EdgeCommandRecord {
+  if (record.completedAt === null || record.payloadDigest !== undefined) return record;
+  const result = record.result;
+  const failed = typeof result === 'object' && result !== null &&
+    'ok' in result && result.ok === false;
+  return {...record,
+    payloadDigest: edgeCommandPayloadDigest(record.command.payload),
+    command: {action: record.command.action, payload: null},
+    result: {ok: !failed},
+  };
 }
 
 export interface EdgeDispatchSnapshot {
@@ -615,7 +664,7 @@ export interface EdgeDispatchSnapshot {
 
 /** Data needed to authenticate a user and read one property's runtime. */
 export type RuntimeHomeRecord = Pick<HomeRecord,
-  'summary' | 'edge' | 'cameras' | 'occupancy' | 'zones' | 'lights'>;
+  'summary' | 'edge' | 'cameras' | 'occupancy' | 'occupancyCorrections' | 'zones' | 'lights'>;
 
 export type HomeAccessState<Home extends Pick<HomeRecord, 'summary'> = HomeRecord> =
   Pick<ControlState, 'users' | 'refreshSessions' | 'memberships'> & {homes: Home[]};
@@ -825,22 +874,87 @@ export function appendEdgeCommand(
   else draft.edgeCommands.push(row);
 }
 
+interface ScopedCommands {
+  readonly base: EdgeCommandRecord[];
+  readonly matches: (row: EdgeCommandRecord) => boolean;
+  change?: {index: number; before: EdgeCommandRecord; after: EdgeCommandRecord};
+}
+const commandScopes = new WeakMap<object, ScopedCommands>();
+
+function indexedCommand(rows: readonly EdgeCommandRecord[], edgeId: string, key: string) {
+  const index = edgeCommandIndex(rows);
+  if (!index) return rows.find(c => c.edgeId === edgeId && c.idempotencyKey === key);
+  const position = index.get(edgeCommandKey(edgeId, key));
+  return position === undefined ? undefined : rows[position];
+}
+
 export function findEdgeCommand(
   state: Pick<ControlState, 'edgeCommands'>, edgeId: string, idempotencyKey: string,
 ): EdgeCommandRecord | undefined {
+  const scope = commandScopes.get(state);
+  if (scope && !scope.change) {
+    const found = indexedCommand(scope.base, edgeId, idempotencyKey);
+    if (!found || scope.matches(found)) return found;
+  }
   const journal = draftJournals.get(state)?.edgeCommands;
   const committed = journal?.untrimmed;
   if (journal && committed) {
-    const indexed = edgeCommandIndex(committed);
-    const found = indexed
-      ? indexed.get(edgeCommandKey(edgeId, idempotencyKey))
-      : committed.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
-    return found ?? journal.added.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
+    return indexedCommand(committed, edgeId, idempotencyKey) ??
+      journal.added.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
   }
-  const rows = state.edgeCommands;
-  const indexed = edgeCommandIndex(rows);
-  if (indexed) return indexed.get(edgeCommandKey(edgeId, idempotencyKey));
-  return rows.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
+  return indexedCommand(state.edgeCommands, edgeId, idempotencyKey);
+}
+
+export function firstPendingEdgeCommand(
+  state: Pick<ControlState, 'edgeCommands'>, edgeId: string, homeId: string,
+): EdgeCommandRecord | undefined {
+  const scope = commandScopes.get(state);
+  if (scope && !scope.change && frozenRecords.get(scope.base)) {
+    for (const row of pendingCommands(scope.base)) {
+      if (row.edgeId === edgeId && row.homeId === homeId && scope.matches(row)) return row;
+    }
+    return;
+  }
+  return state.edgeCommands.find(c => c.completedAt === null && c.edgeId === edgeId && c.homeId === homeId);
+}
+
+/** Reserve or settle one command. Concurrent withdrawals and mixed edits still
+ * see the complete property queue when they request the mutable array. */
+export function updatePendingEdgeCommand(
+  state: EdgeDraft, before: EdgeCommandRecord,
+  update: {dispatchStarted: true} | {completedAt: string; result: unknown},
+): void {
+  if (before.completedAt !== null) throw new Error('Cannot change a completed command.');
+  const after = 'completedAt' in update
+    ? {...before, completedAt: update.completedAt, result: update.result}
+    : {...before, dispatchStarted: true};
+  const scope = commandScopes.get(state);
+  if (scope && !scope.change && scope.matches(before)) {
+    const index = edgeCommandIndex(scope.base)?.get(edgeCommandKey(before.edgeId, before.idempotencyKey));
+    if (index !== undefined && scope.base[index] === before) {
+      scope.change = {index, before, after};
+      return;
+    }
+  }
+  const index = state.edgeCommands.indexOf(before);
+  if (index < 0) throw new Error('Command does not belong to the current property queue.');
+  state.edgeCommands[index] = after;
+}
+
+function commitCommandChange(scope: ScopedCommands): EdgeCommandRecord[] {
+  const {base, change} = scope;
+  if (!change) return base;
+  const row = compactCommand(change.after);
+  // Spreading a frozen array uses Node's fast copy path.
+  const next = [...base];
+  next[change.index] = row;
+  if (frozenRecords.get(base) && freezeRecord(row, false)) {
+    Object.freeze(next);
+    frozenRecords.set(next, true);
+    if (compacted.has(base)) compacted.add(next);
+    recordCommandReplacement(next, base, change.index);
+  }
+  return next;
 }
 
 /** Checks whether any pending command exists for this edge/home without
@@ -860,9 +974,7 @@ export function hasPendingEdgeCommand(
       c => c.completedAt === null && c.edgeId === edgeId && c.homeId === homeId,
     );
   }
-  return state.edgeCommands.some(
-    c => c.completedAt === null && c.edgeId === edgeId && c.homeId === homeId,
-  );
+  return firstPendingEdgeCommand(state, edgeId, homeId) !== undefined;
 }
 
 export function findReceipt(
@@ -1010,6 +1122,7 @@ async function updateEdge<T>(
   const idempotency = new DraftRows(base.idempotency);
   const matches = (row: {edgeId: string; homeId: string}) =>
     row.edgeId === edgeId && row.homeId === selected?.summary.id;
+  const scope: ScopedCommands = {base: base.edgeCommands, matches};
   const commands = edgeRows(base.edgeCommands, matches);
   const sequences = edgeRows(base.edgeSequences, matches);
   const edit: EdgeDraft = {
@@ -1020,10 +1133,22 @@ async function updateEdge<T>(
     set audit(records) { audit.rows = records; },
     get idempotency() { return idempotency.rows; },
     set idempotency(records) { idempotency.rows = records; },
-    get edgeCommands() { return commands.records; },
+    get edgeCommands() {
+      commandScopes.delete(edit);
+      const rows = commands.records;
+      if (scope.change) {
+        const {before, after} = scope.change;
+        const position = rows.indexOf(before);
+        if (position < 0) throw new Error('Command does not belong to the current property queue.');
+        rows[position] = after;
+        delete scope.change;
+      }
+      return rows;
+    },
   };
   Object.freeze(edit.edgeCredentials);
   draftJournals.set(edit, {audit, idempotency});
+  commandScopes.set(edit, scope);
   const result = await operation(edit);
   const home = edit.homes[0];
   if (edit.homes.length !== 1 || !home || home.edge.id !== edgeId || selected?.summary.id !== home.summary.id ||
@@ -1031,7 +1156,7 @@ async function updateEdge<T>(
     throw new Error('Edge mutation cannot change property ownership.');
   }
   const draft = {...base, homes: base.homes.map(item => item === selected ? home : item),
-    edgeCommands: commands.merge(), edgeSequences: sequences.merge(),
+    edgeCommands: scope.change ? commitCommandChange(scope) : commands.merge(), edgeSequences: sequences.merge(),
     audit: audit.commit(), idempotency: idempotency.commit()};
   pruneExpiredAuthorizations(draft, Date.now());
   return {draft, result, edgeId};
@@ -1164,6 +1289,7 @@ export class ControlRepository {
     const runtime = home && {
       summary: home.summary, edge: home.edge, cameras: home.cameras,
       occupancy: home.occupancy, zones: home.zones, lights: home.lights,
+      ...(home.occupancyCorrections && {occupancyCorrections: home.occupancyCorrections}),
     };
     return operation(structuredClone({
       ...this.#accessRecords(),
@@ -1250,7 +1376,6 @@ export class ControlRepository {
     // Keep the loader's outer snapshot intact, even when it is frozen.
     const state = {...loaded.state};
     freezeCollections(state, base);
-    // Another refresh can follow without an intervening projection.
     freezeRecord(state);
     return {state, version: loaded.version};
   }
@@ -1268,6 +1393,9 @@ export class ControlRepository {
         const loaded = this.#persistence.changes
           ? await this.#changes(cached.version, cached.state) ?? cached
           : await this.#persistence.load() ?? {state: emptyControlState(), version: 0};
+        // Only adoption transfers the indexes. Keep confirmed remote work
+        // visible even if this operation rejects or retries a stale revision.
+        if (loaded.version > this.#version) this.#adopt(loaded.state, loaded.version);
         const {draft, result, edgeId} = await operation(loaded.state);
         compactCompletedEdgeCommands(draft);
         freezeCollections(draft, loaded.state);
@@ -1335,16 +1463,24 @@ class StateVersionConflict extends Error {
 export interface EventBus {
   initialize(): Promise<void>;
   publish(event: RuntimeEvent): Promise<void>;
+  /** Wake subscription checks without changing a home's event sequence or carrying account data. */
+  publishAccessChange(): Promise<void>;
+  onAccessChange(listener: (reason?: 'reconnected') => void): () => void;
   subscribe(listener: (event: RuntimeEvent) => void, homeId?: string): Promise<() => Promise<void>>;
   ready(): Promise<boolean>;
   close(): Promise<void>;
 }
 
 export class MemoryEventBus implements EventBus {
+  readonly #access = new Set<(reason?: 'reconnected') => void>();
   readonly #wildcard = new Set<(event: RuntimeEvent) => void>();
   readonly #byHome = new Map<string, Set<(event: RuntimeEvent) => void>>();
 
   async initialize(): Promise<void> {}
+
+  async publishAccessChange(): Promise<void> {
+    for (const wake of this.#access) wake();
+  }
 
   async publish(event: RuntimeEvent): Promise<void> {
     const scoped = this.#byHome.get(event.homeId);
@@ -1354,6 +1490,11 @@ export class MemoryEventBus implements EventBus {
     if (scoped) {
       for (const listener of [...scoped]) listener(copy);
     }
+  }
+
+  onAccessChange(listener: (reason?: 'reconnected') => void): () => void {
+    this.#access.add(listener);
+    return () => { this.#access.delete(listener); };
   }
 
   async subscribe(
@@ -1381,6 +1522,7 @@ export class MemoryEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
+    this.#access.clear();
     this.#wildcard.clear();
     this.#byHome.clear();
   }
@@ -1389,6 +1531,7 @@ export class MemoryEventBus implements EventBus {
 export class RedisEventBus implements EventBus {
   readonly #publisher: RedisClientType;
   readonly #subscriber: RedisClientType;
+  readonly #access = new Set<(reason?: 'reconnected') => void>();
   readonly #wildcard = new Set<(event: RuntimeEvent) => void>();
   readonly #byHome = new Map<string, Set<(event: RuntimeEvent) => void>>();
 
@@ -1401,6 +1544,8 @@ export class RedisEventBus implements EventBus {
     const onError = options.onError ?? (() => {});
     this.#publisher.on('error', onError);
     this.#subscriber.on('error', onError);
+    // A disconnected subscriber can miss changes while an idle room remains open.
+    this.#subscriber.on('ready', () => { for (const wake of this.#access) wake('reconnected'); });
   }
 
   async initialize(): Promise<void> {
@@ -1408,6 +1553,9 @@ export class RedisEventBus implements EventBus {
       this.#publisher.connect(),
       this.#subscriber.connect(),
     ]);
+    await this.#subscriber.subscribe('lumen:access', message => {
+      if (message === 'changed') for (const wake of this.#access) wake();
+    });
     await this.#subscriber.subscribe('lumen:runtime', (message) => {
       try {
         const event = JSON.parse(message) as RuntimeEvent;
@@ -1424,6 +1572,15 @@ export class RedisEventBus implements EventBus {
 
   async publish(event: RuntimeEvent): Promise<void> {
     await this.#publisher.publish('lumen:runtime', JSON.stringify(event));
+  }
+
+  async publishAccessChange(): Promise<void> {
+    await this.#publisher.publish('lumen:access', 'changed');
+  }
+
+  onAccessChange(listener: (reason?: 'reconnected') => void): () => void {
+    this.#access.add(listener);
+    return () => { this.#access.delete(listener); };
   }
 
   async subscribe(
@@ -1451,6 +1608,7 @@ export class RedisEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
+    this.#access.clear();
     this.#wildcard.clear();
     this.#byHome.clear();
     if (this.#subscriber.isOpen) this.#subscriber.destroy();

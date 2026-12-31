@@ -80,6 +80,7 @@ export interface EdgeStatus {
   readonly lastSeenAt: string | null;
   readonly lastSeen?: string | null;
   readonly leaseExpiresAt: string | null;
+  readonly pairingExpiresAt?: string;
   readonly version: string | null;
   readonly architecture: string | null;
 }
@@ -126,8 +127,18 @@ export interface OccupancyReconciliationReceipt {
   readonly homeId: string;
   readonly sectionId: string;
   readonly requestId: string;
+  /** Older coordinators only confirm queue acceptance. */
+  readonly correctionId?: string;
   readonly requestedCount: number;
   readonly status: 'queued';
+}
+
+export interface OccupancyCorrection {
+  readonly correctionId: string;
+  readonly sectionId: string;
+  readonly requestedCount: number;
+  readonly worldRevision: number;
+  readonly status: 'queued' | 'applied' | 'rejected' | 'unconfirmed';
 }
 
 export interface ZoneRuntimeState {
@@ -167,6 +178,7 @@ export interface RuntimeSnapshot extends LifecycleReceipt {
   readonly edge: EdgeStatus;
   readonly cameras: readonly CameraStatus[];
   readonly occupancy: readonly SectionOccupancy[];
+  readonly occupancyCorrections?: readonly OccupancyCorrection[];
   readonly zones: readonly ZoneRuntimeState[];
   readonly lights: readonly LightRuntimeState[];
 }

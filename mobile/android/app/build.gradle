@@ -7,6 +7,11 @@ react { autolinkLibrariesWithApp() }
 
 def appManifest = file("../../package.json")
 def appMetadata = new groovy.json.JsonSlurper().parse(appManifest)
+def directApk = System.getenv("LUMEN_DIRECT_APK") == "true"
+if (directApk && (!(appMetadata.androidRelease.signer ==~ /[0-9a-f]{64}/) ||
+        !(appMetadata.androidRelease.mobileFormat?.toString() ==~ /[1-9][0-9]{0,8}/))) {
+    throw new GradleException("The direct APK needs its publisher certificate digest and data format.")
+}
 
 // Metro reads version and signing metadata and imports contracts outside mobile/.
 tasks.withType(com.facebook.react.tasks.BundleHermesCTask).configureEach {
@@ -43,7 +48,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    if (directApk) {
+        sourceSets.release.manifest.srcFile("src/direct/AndroidManifest.xml")
+    }
+
     defaultConfig {
+        buildConfigField "String", "DIRECT_SIGNER", '""'
         applicationId = "dev.lumensight.mobile"
         minSdk = 26
         targetSdk = rootProject.ext.targetSdkVersion
@@ -67,6 +77,10 @@ android {
 
     buildTypes {
         release {
+            if (directApk) {
+                buildConfigField "String", "DIRECT_SIGNER", '"' + appMetadata.androidRelease.signer + '"'
+                manifestPlaceholders.lumenMobileFormat = appMetadata.androidRelease.mobileFormat.toString()
+            }
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.release
             }

@@ -4,6 +4,7 @@ export const projectUrl = 'https://github.com/AlexisSliwak/Lumen-Sight';
 const api = 'https://api.github.com/repos/AlexisSliwak/Lumen-Sight/releases';
 export const releaseHeaders = {Accept: 'application/vnd.github+json', 'User-Agent': 'LumenSight-Updates'};
 export const releasesUrl = projectUrl + '/releases';
+export const localFeedMaximumBytes = 1024 * 1024;
 export const installerDownloadTimeoutMs = 15 * 60_000;
 
 // Ship the highlights with the clients so reading them never needs network consent.
@@ -15,7 +16,7 @@ export const runningNotes = [
   'On the phone, return to count edits, prepare three survey positions and check a missing mapping result.',
   'Compare service checks, review update activity and return to the exact setup step after troubleshooting offline.',
   'Replace a lost authenticator using a spare recovery code, review sessions and retire paired phones.',
-  'Review Stable or Nightly releases in the app. Studio can save a verified installer for later.',
+  'Review Stable or Nightly releases in the app. Choose Later or Update and Restart on desktop. The same shortcut opens the new build.',
 ].join('\n\n');
 
 // Each number identifies a mutually readable family of persisted data. Change it before
@@ -23,6 +24,9 @@ export const runningNotes = [
 export const dataFormats = Object.freeze({desktop: 1, mobile: 3});
 export const formatMarker = `<!-- lumensight-data desktop=${dataFormats.desktop} mobile=${dataFormats.mobile} -->`;
 type Client = keyof typeof dataFormats;
+/** Only use app-authored messages here. These can be shown during restart without exposing file paths. */
+export class ReleaseError extends Error {}
+
 export const incompatibleBuild = 'This build cannot be verified with your saved data and drafts. Keep the current version and check another release or channel.';
 
 export function desktopPackageName(version: string, platform: string, arch: string, extension: string) {
@@ -186,13 +190,21 @@ export function releaseFrom(value: unknown, channel: Channel): Release {
 
 export function requireAsset(release: Release, name: string): ReleaseAsset {
   const asset = release.assets.find(a => a.name === name);
-  if (!asset) throw new Error('No matching package was published for this device. Check GitHub Releases.');
+  if (!asset) throw new ReleaseError('No matching package was published for this device. Check again when a compatible build is available.');
   return asset;
 }
 
 export function assetUrl(release: Release, asset: ReleaseAsset): string {
   // Construct from the fixed project and validated names. Never launch an API-supplied URL.
   return releasesUrl + '/download/' + release.tag + '/' + asset.name;
+}
+
+/** Re-read an exact published tag before replacing an installation or preparing recovery. */
+export async function releaseByVersion(version: string, read: (url: string) => Promise<unknown>): Promise<Release> {
+  const channel = runningChannel(version);
+  const release = releaseFrom(await read(api + '/tags/v' + version), channel);
+  if (release.version !== version) throw new ReleaseError('The published version changed. Check for updates again.');
+  return release;
 }
 
 export async function latestRelease(

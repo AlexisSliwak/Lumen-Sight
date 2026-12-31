@@ -21,6 +21,11 @@ try {
   });
   if (created.statusCode !== 201) throw new Error('Could not create the test property.');
   process.on('message', async request => {
+    if (request.kind === 'guest') {
+      const guest = await registerOwner(app, request.email);
+      process.send({code: generateTotp(guest.totpSecret)});
+      return;
+    }
     if (request.kind === 'observation') {
       // Keep the reported hall and its published policy consistent as the controller changes.
       await repository.mutate(state => {

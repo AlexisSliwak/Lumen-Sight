@@ -1,8 +1,9 @@
 // The native lock tests load this module directly before the service build.
 import {acquireDirectory} from './directory-lock.ts';
 import {spawn} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {
+  appendFile,
   chmod,
   mkdir,
   readFile,
@@ -14,9 +15,22 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {existsSync} from 'node:fs';
 import type {AuthTokens} from '../../shared/contracts.js';
 
+export interface LocalPauseGrant {
+  readonly login: string;
+  readonly coordinator: string;
+  readonly homeId: string;
+  readonly householdId: string;
+  readonly edgeId: string;
+  readonly name: string;
+  readonly eventSequence: number;
+}
+
 export interface LocalEdgeSessionBinding {
   readonly endpoint: string;
   readonly token: string;
+  readonly generation?: string;
+  // Absent on older bindings. An explicit denial requires a fresh bind.
+  readonly pause?: LocalPauseGrant | null;
 }
 
 export interface CliSession {
@@ -29,6 +43,17 @@ export interface CliSession {
   readonly tokens?: AuthTokens;
   readonly selectedHomeId?: string;
   readonly localEdges?: Readonly<Record<string, LocalEdgeSessionBinding>>;
+  // Only an outstanding bind with this generation can publish a new grant.
+  readonly pendingBindings?: Readonly<Record<string, string>>;
+}
+
+export interface SessionUpdateOptions {
+  readonly resetCorruptMetadata?: boolean;
+  readonly denyOnStorageFailure?: readonly string[];
+}
+
+function deniedGeneration(generation: string) {
+  return createHash('sha256').update(generation).digest('hex');
 }
 
 export type SessionProtection =
@@ -92,32 +117,44 @@ function validPendingRequests(pending: unknown, scoped = false): boolean {
       pattern.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)));
 }
 
+function validBinding(homeId: string, value: unknown): value is LocalEdgeSessionBinding {
+  if (!homeId || !value || typeof value !== 'object' ||
+      !('endpoint' in value) || typeof value.endpoint !== 'string' || !value.endpoint ||
+      !('token' in value) || typeof value.token !== 'string' || !value.token ||
+      ('generation' in value && (typeof value.generation !== 'string' || !value.generation))) return false;
+  if (!('pause' in value) || value.pause === null) return true;
+  const grant = value.pause;
+  return 'generation' in value && !!grant && typeof grant === 'object' &&
+    'login' in grant && typeof grant.login === 'string' && !!grant.login &&
+    'coordinator' in grant && typeof grant.coordinator === 'string' && !!grant.coordinator &&
+    'homeId' in grant && grant.homeId === homeId &&
+    'householdId' in grant && typeof grant.householdId === 'string' && !!grant.householdId &&
+    'name' in grant && typeof grant.name === 'string' && !!grant.name.trim() &&
+    'edgeId' in grant && typeof grant.edgeId === 'string' && !!grant.edgeId.trim() &&
+    'eventSequence' in grant && typeof grant.eventSequence === 'number' &&
+    Number.isSafeInteger(grant.eventSequence) && grant.eventSequence >= 0;
+}
+
 function isSession(value: unknown): value is CliSession {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
   const localEdges = record.localEdges;
+  const pending = record.pendingBindings;
   return (
     typeof record.endpoint === 'string' &&
     validPendingRequests(record.pendingHomeCreations) && validPendingRequests(record.pendingMutations) &&
     validPendingRequests(record.pendingCountReviews, true) &&
     (record.authGeneration === undefined || typeof record.authGeneration === 'string') &&
+    (pending === undefined || (pending !== null && typeof pending === 'object' && !Array.isArray(pending) &&
+      Object.entries(pending).every(([homeId, id]) => !!homeId && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)))) &&
     (record.tokens === undefined || isTokens(record.tokens)) &&
     (record.selectedHomeId === undefined ||
       typeof record.selectedHomeId === 'string') &&
     (localEdges === undefined ||
       (typeof localEdges === 'object' &&
         localEdges !== null &&
-        Object.entries(localEdges).every(
-          ([homeId, binding]) =>
-            homeId.length > 0 &&
-            typeof binding === 'object' &&
-            binding !== null &&
-            typeof (binding as Record<string, unknown>).endpoint === 'string' &&
-            ((binding as Record<string, unknown>).endpoint as string).length >
-              0 &&
-            typeof (binding as Record<string, unknown>).token === 'string' &&
-            ((binding as Record<string, unknown>).token as string).length > 0,
-        )))
+        !Array.isArray(localEdges) &&
+        Object.entries(localEdges).every(([id, binding]) => validBinding(id, binding))))
   );
 }
 
@@ -372,20 +409,65 @@ export class SessionStore {
   async update(
     defaultEndpoint: string,
     update: (session: CliSession) => CliSession,
-    options: {readonly resetCorruptMetadata?: boolean} = {},
+    options: SessionUpdateOptions = {},
   ): Promise<CliSession> {
     return this.#locked(async () => {
       let current: CliSession;
       try {
         current = await this.#load(defaultEndpoint);
       } catch (error) {
-        if (!options.resetCorruptMetadata || !(error instanceof CorruptSessionMetadataError)) throw error;
+        if (!options.resetCorruptMetadata || !(error instanceof CorruptSessionMetadataError)) {
+          await this.#recordDenials(options.denyOnStorageFailure);
+          throw error;
+        }
         current = {endpoint: defaultEndpoint};
       }
       const session = update(current);
-      await this.#save(session);
+      try {
+        await this.#save(session);
+      } catch (error) {
+        await this.#recordDenials(options.denyOnStorageFailure);
+        throw error;
+      }
       return session;
     });
+  }
+
+  // A locked credential provider can still allow reads of the previous
+  // session. Preserve only digests of invalidated random generations until
+  // the next successful protected write, independent of native token refresh.
+  async #recordDenials(generations: readonly string[] | undefined) {
+    if (!generations?.length) return;
+    const existing = await this.#readDenials();
+    const retired = generations.map(deniedGeneration).filter(id => !existing?.has(id));
+    if (retired.length) await appendFile(this.#path + '.pause-denials', retired.join('\n') + '\n', {mode: 0o600});
+  }
+
+  async #readDenials() {
+    try {
+      const text = await readFile(this.#path + '.pause-denials', 'utf8');
+      return new Set(text.trim().split('\n'));
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+      throw new UnreadableSessionError('Cannot verify local access. Check the desktop session folder.', {cause: error});
+    }
+  }
+
+  async #applyDenials(session: CliSession): Promise<CliSession> {
+    if (!session.localEdges && !session.pendingBindings) return session;
+    const retired = await this.#readDenials();
+    if (!retired) return session;
+    const incomplete = [...retired].some(digest => !/^[a-f0-9]{64}$/u.test(digest));
+    const blocked = (id: string) => incomplete || retired.has(deniedGeneration(id));
+    const localEdges = {...session.localEdges};
+    for (const [homeId, binding] of Object.entries(localEdges)) {
+      if (binding.generation && blocked(binding.generation)) localEdges[homeId] = {...binding, pause: null};
+    }
+    const pendingBindings = {...session.pendingBindings};
+    for (const [homeId, id] of Object.entries(pendingBindings)) {
+      if (blocked(id)) delete pendingBindings[homeId];
+    }
+    return {...session, localEdges, pendingBindings};
   }
 
   async resetUnreadable(defaultEndpoint: string): Promise<void> {
@@ -458,14 +540,17 @@ export class SessionStore {
           'The operating-system credential provider returned an invalid desktop session.',
         );
       }
-      return session;
+      return this.#applyDenials(session);
     }
 
     if (isSession(decoded)) {
       // One-time migration: provider success is required before the atomic
       // envelope replaces the legacy plaintext file.
-      await this.#save(decoded);
-      return decoded;
+      // Legacy plaintext has never established offline Owner authority.
+      const migrated = decoded.localEdges ? {...decoded, localEdges: Object.fromEntries(
+        Object.entries(decoded.localEdges).map(([id, {endpoint, token}]) => [id, {endpoint, token}]))} : decoded;
+      await this.#save(migrated);
+      return migrated;
     }
     throw new CorruptSessionMetadataError(
       'The desktop session is invalid; sign out and sign in again.',
@@ -473,7 +558,7 @@ export class SessionStore {
   }
 
   async save(session: CliSession): Promise<void> {
-    await this.#locked(() => this.#save(session));
+    await this.#locked(async () => this.#save(await this.#applyDenials(session)));
   }
 
   async #save(session: CliSession): Promise<void> {
@@ -541,15 +626,22 @@ export class SessionStore {
       const obsolete = published ? previousReference : reference;
       if (obsolete) await this.#protector.delete?.(obsolete).catch(() => undefined);
       if (!published) await unlink(temporary).catch(() => undefined);
+      else if (existsSync(this.#path + '.pause-denials')) await unlink(this.#path + '.pause-denials').catch(() => undefined);
     }
   }
 
   /** A delayed deletion receipt must never sign out a newer login or another server. */
-  async clearIfCurrent(expected: Pick<CliSession, 'endpoint' | 'authGeneration'>): Promise<void> {
+  async clearIfCurrent(expected: Pick<CliSession, 'endpoint' | 'authGeneration'>,
+    retired?: readonly string[]): Promise<void> {
     await this.#locked(async () => {
-      const current = await this.#load(expected.endpoint);
-      if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration) return;
-      await this.#save({endpoint: expected.endpoint, authGeneration: randomUUID()});
+      try {
+        const current = await this.#load(expected.endpoint);
+        if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration) return;
+        await this.#save({endpoint: expected.endpoint, authGeneration: randomUUID()});
+      } catch (error) {
+        await this.#recordDenials(retired);
+        throw error;
+      }
     });
   }
 

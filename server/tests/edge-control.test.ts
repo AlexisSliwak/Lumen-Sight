@@ -10,7 +10,7 @@ import {
   CameraConnectionState, EdgeEnvelope, HomeLifecycle, LightOverrideMode, ReportedLightState,
   SectionClassification, SectionOccupancyConfidence, ZoneTransitionState, type EdgeCommand,
 } from '../../shared/generated/lumen_v2.js';
-import {decodeLiveEnvelope, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL,
+import {decodeLiveEnvelope, edgeEnvelopeToControlMessage, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL,
   encodeLiveRuntimeEvent, encodeLiveSnapshot} from '../../shared/protocol-v2.js';
 import type {RuntimeEvent, RuntimeSnapshot} from '../../shared/contracts.js';
 import {createControlPlane} from '../app.js';
@@ -86,8 +86,8 @@ function authoredBundle(confirmed = true): Buffer {
     Buffer.alloc((512 - records.length % 512) % 512), bundle.subarray(offset + 512)]);
 }
 
-async function property(t: TestContext, active = false) {
-  const control = await coordinator(t);
+async function property(t: TestContext, active = false, eventBus = new MemoryEventBus()) {
+  const control = await coordinator(t, undefined, undefined, eventBus);
   const {app, repository} = control;
   const {accessToken} = await registerOwner(app);
   const created = await app.inject({method: 'POST', url: `${api}/homes`,
@@ -139,6 +139,7 @@ async function property(t: TestContext, active = false) {
       edge: {state: string; lease_expires_at: string | null};
       zones: {id: string; active: boolean}[];
       occupancy: {section_id: string; count: number}[];
+      occupancy_corrections?: {correction_id: string; status: string}[];
       cameras: Array<{calibrated: boolean; eye_calibrated: boolean | null; health_issue?: string | null;
         calibration_status: string; calibration_error: string | null;
         cloud_inference_active: boolean | null; cloud_inference_enabled: boolean; state: string;
@@ -150,7 +151,7 @@ async function property(t: TestContext, active = false) {
   return {...control, homeId, identity, accessToken, path, post, upload, read};
 }
 
-async function connect(
+async function beginConnection(
   t: TestContext, app: FastifyInstance, homeId: string, edge = writer, cursor = 0, configRevision = 1,
 ) {
   if (!app.server.listening) await app.listen({host: '127.0.0.1', port: 0});
@@ -166,8 +167,6 @@ async function connect(
   send(EdgeEnvelope.create({edgeId: edge.id, payload: {$case: 'hello', value: {
     protocolVersion: 2, edgeId: edge.id, homes: [{homeId, eventSequence: cursor, configRevision}],
   }}}));
-  const ready = await next();
-  assert.equal(ready.payload?.$case, 'ready');
   const command = async (action: string) => {
     const result = (await next()).payload;
     assert.ok(result?.$case === 'command');
@@ -187,6 +186,14 @@ async function connect(
   return {socket, url, next, command, send, respond};
 }
 
+async function connect(
+  t: TestContext, app: FastifyInstance, homeId: string, edge = writer, cursor = 0, configRevision = 1,
+) {
+  const connection = await beginConnection(t, app, homeId, edge, cursor, configRevision);
+  assert.equal((await connection.next()).payload?.$case, 'ready');
+  return connection;
+}
+
 async function committed(repository: ControlRepository, key: string) {
   for (let i = 0; i < 200; i++) {
     const saved = repository.read((state) => state.edgeCommands.find((row) =>
@@ -196,6 +203,322 @@ async function committed(repository: ControlRepository, key: string) {
   }
   assert.fail('Timed out waiting for a committed edge receipt.');
 }
+
+async function withSpareLight(t: TestContext) {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => {
+      const source = home.lights[0];
+      assert.ok(source);
+      return {...home, lights: [...home.lights, {...source, id: 'old', entityId: 'light.spare',
+        managed: false, zoneIds: [], connected: false, reportedState: 'unavailable'}]};
+    });
+  });
+  const review = {expected_config_revision: 1, expected_world_revision: 0, expected_edge_id: writer.id,
+    expected_entity_id: 'light.spare'};
+  const retire = (body: Record<string, unknown> = review, key?: string) => f.post('/lights/old/retire', body, key);
+  return {...f, review, retire};
+}
+
+test('retirement syncs only the reviewed catalog change in confirmed Shadow and survives reconnect', async t => {
+  const f = await withSpareLight(t);
+  const original = await f.read();
+  const result = await f.retire(f.review, 'retirement-unique');
+  assert.equal(result.statusCode, 200, result.body);
+  assert.deepEqual(result.json(), {home_id: f.homeId, light_id: 'old', entity_id: 'light.spare',
+    retired: true, config_revision: 2});
+  const changed = await f.read();
+  assert.equal(changed.config_revision, 2);
+  assert.equal(changed.lifecycle_status, 'queued');
+  assert.equal(changed.world_revision, original.world_revision);
+  assert.equal(changed.event_sequence, original.event_sequence + 1);
+  assert.deepEqual(changed.lights, original.lights.slice(0, 1));
+  assert.deepEqual(changed.cameras, original.cameras);
+  const replay = await f.retire(f.review, 'retirement-unique');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), result.json());
+  const restarted = await coordinator(t, f.persistence, f.snapshots);
+  const edge = await connect(t, restarted.app, f.homeId);
+  const sync = await edge.command('home.sync');
+  assert.equal(sync.expectedConfigRevision, 2);
+  const catalog: {lights: {id: string}[]; home: {lifecycle: string}} =
+    JSON.parse(Buffer.from(sync.payloadJson).toString());
+  assert.equal(catalog.home.lifecycle, 'shadow');
+  assert.deepEqual(catalog.lights.map(row => row.id), ['selected-light']);
+  edge.respond(sync, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  await committed(restarted.repository, sync.idempotencyKey);
+  assert.equal(restarted.repository.read(s => s.edgeCommands.length), 1);
+  const settled = await f.read(restarted.app);
+  assert.equal(settled.lifecycle_status, 'applied');
+  assert.equal(settled.applied_config_revision, 2);
+  assert.deepEqual(settled.lights, changed.lights);
+  const late = await restarted.app.inject({method: 'POST', url: api + '/edges/' + writer.id + '/runtime',
+    headers: {authorization: 'Edge ' + writer.credential, 'idempotency-key': 'late-retired-report'},
+    payload: {lights: [{light_id: 'old', reported_state: 'on', connected: true}]}});
+  assert.equal(late.statusCode, 200, late.body);
+  assert.deepEqual((await f.read(restarted.app)).lights, changed.lights);
+});
+
+test('retirement refuses changed reviews, a missing writer, pending work and non-Owners', async t => {
+  const f = await withSpareLight(t);
+  const original = await f.read();
+  for (const field of Object.keys(f.review)) {
+    const response = await f.retire({...f.review, [field]: undefined});
+    assert.equal(response.statusCode, 428, response.body);
+  }
+  for (const changed of [{expected_config_revision: 0}, {expected_world_revision: 1},
+    {expected_edge_id: 'previous'}, {expected_entity_id: 'light.other'}]) {
+    const result = await f.retire({...f.review, ...changed});
+    assert.equal(result.statusCode, 409, result.body);
+  }
+  assert.deepEqual(await f.read(), original);
+  const lease = original.edge.lease_expires_at;
+  await f.repository.mutate(s => {
+    s.homes = s.homes.map(h => ({...h, edge: {...h.edge, leaseExpiresAt: new Date(0).toISOString()}}));
+  });
+  assert.equal((await f.retire()).statusCode, 409);
+  await f.repository.mutate(s => {
+    s.homes = s.homes.map(h => ({...h, edge: {...h.edge, leaseExpiresAt: lease}}));
+  });
+  const pending = await f.post('/lights/selected-light/set', {mode: 'forced_on'});
+  assert.equal(pending.statusCode, 200, pending.body);
+  const blocked = await f.retire();
+  assert.equal(blocked.statusCode, 409, blocked.body);
+  assert.match(blocked.body, /pending/i);
+  await f.repository.mutate(s => {
+    s.memberships = s.memberships.map(m => ({...m, role: 'manager'}));
+  });
+  assert.equal((await f.retire()).statusCode, 403);
+  assert.equal((await f.read()).lights.length, 2);
+});
+
+test('retirement blocks overrides, assignments, active modes and both authored fixture identities', async t => {
+  const f = await withSpareLight(t);
+  const home = f.repository.read(s => s.homes[0]);
+  assert.ok(home?.worldConfiguration);
+  const world = home.worldConfiguration;
+  const fixture = world.fixtures[0];
+  assert.ok(fixture);
+  for (const mutation of [
+    {...home, summary: {...home.summary, lifecycle: 'active' as const}},
+    {...home, summary: {...home.summary, appliedLifecycle: 'active' as const}},
+    {...home, summary: {...home.summary, appliedConfigRevision: 0}},
+    {...home, summary: {...home.summary, lifecycleStatus: 'unconfirmed' as const}},
+    {...home, worldConfiguration: null},
+    ...[{managed: true}, {zoneIds: ['zone-entry']}, {overrideMode: 'forced_off' as const},
+      {overrideMode: 'external_override' as const}, {overrideId: 'unsettled'}].map(change =>
+      ({...home, lights: home.lights.map(light => light.id === 'old' ? {...light, ...change} : light)})),
+    ...[{id: 'old'}, {entityBindingId: 'light.spare'}].map(change =>
+      ({...home, worldConfiguration: {...world, fixtures: [{...fixture, ...change}]}})),
+    {...home, worldConfiguration: {...world, zones: world.zones.map(zone => ({...zone, fixtureIds: ['old']}))}},
+  ]) {
+    await f.repository.mutate(s => { s.homes = [mutation]; });
+    const result = await f.retire();
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal((await f.read()).lights.length, 2);
+  }
+  assert.equal(f.repository.read(s => s.edgeCommands.length), 0);
+  await f.repository.mutate(s => { s.homes = [home]; });
+  assert.equal((await f.retire()).statusCode, 200);
+});
+
+test('phone and desktop classification use the same documented review, roles and fields', async t => {
+  const {app} = await coordinator(t);
+  const response = await app.inject({url: api + '/openapi.json'});
+  const {paths} = response.json<{paths: Record<string, Record<string, {
+    parameters: {$ref: string}[]; description: string;
+    requestBody: {content: {'application/json': {schema: {required: string[];
+      properties: {classification: {enum: string[]}; inferred_occupancy_eligible: {type: string}}}}}};
+    responses: Record<string, unknown>;
+  }>>}>();
+  const light = api + '/homes/{home_id}/lights/{light_id}/';
+  const phone = paths[light + 'classification']?.patch;
+  assert.ok(phone);
+  assert.deepEqual(phone, paths[light + 'classify']?.post);
+  assert.ok(paths[light + 'mode']?.patch);
+  assert.match(phone.description, /Manager/i);
+  assert.match(phone.description, /Owner/);
+  assert.deepEqual(phone.parameters.map(p => p.$ref.split('/').at(-1)), ['HomeId', 'LightId', 'IdempotencyKey']);
+  const schema = phone.requestBody.content['application/json'].schema;
+  assert.deepEqual(schema.required, ['classification', 'expected_config_revision']);
+  assert.deepEqual(schema.properties.classification.enum, ['indoor', 'outdoor_property']);
+  assert.equal(schema.properties.inferred_occupancy_eligible.type, 'boolean');
+  for (const code of ['200', '400', '403', '409', '428']) assert.ok(phone.responses[code]);
+});
+
+test('pairing expires at the last valid offer across quiet reads, replay and reconnect', async t => {
+  const {app, repository} = await coordinator(t);
+  const {accessToken} = await registerOwner(app);
+  const headers = authenticated(accessToken);
+  const created = await app.inject({method: 'POST', url: api + '/homes',
+    headers: authenticated(accessToken, randomUUID()), payload: {name: 'Home'}});
+  const path = api + '/homes/' + created.json<{home_id: string}>().home_id;
+  const read = async () => {
+    const reply = await app.inject({url: path + '/runtime', headers});
+    assert.equal(reply.statusCode, 200, reply.body);
+    const runtime = reply.json<{event_sequence: number; config_revision: number;
+      edge: {state: string; pairing_expires_at?: string; lease_expires_at: null}}>();
+    const status = await app.inject({url: path + '/edge', headers});
+    assert.equal(status.statusCode, 200, status.body);
+    assert.partialDeepStrictEqual(runtime.edge, status.json());
+    return runtime;
+  };
+  const pair = (revision: number, key = randomUUID()) => app.inject({method: 'POST',
+    url: path + '/edge/pair', headers: authenticated(accessToken, key), payload: {expected_config_revision: revision}});
+  const start = Date.now();
+  t.mock.timers.enable({apis: ['Date'], now: start});
+  const first = await pair((await read()).config_revision);
+  assert.equal(first.statusCode, 201, first.body);
+  const oldDeadline = first.json<{expires_at: string}>().expires_at;
+  const pending = await read();
+  assert.equal(pending.edge.pairing_expires_at, oldDeadline);
+  assert.equal(pending.edge.lease_expires_at, null);
+  t.mock.timers.tick(20_000);
+  const key = randomUUID();
+  const second = await pair(pending.config_revision, key);
+  const deadline = second.json<{expires_at: string}>().expires_at;
+  assert.notEqual(deadline, oldDeadline);
+  t.mock.timers.setTime(Date.parse(oldDeadline));
+  assert.equal((await read()).edge.pairing_expires_at, deadline);
+  t.mock.timers.setTime(Date.parse(deadline) - 1);
+  const last = await read();
+  assert.equal(last.edge.state, 'pairing');
+  t.mock.timers.tick(1);
+  const expired = await read();
+  assert.equal(expired.edge.state, 'unpaired');
+  assert.equal(expired.edge.pairing_expires_at, undefined);
+  assert.equal(expired.config_revision, last.config_revision);
+  assert.equal(expired.event_sequence, last.event_sequence);
+  assert.equal(repository.read(s => s.edgePairings.length), 2, 'no write required for expiry');
+  const retried = await pair(pending.config_revision, key);
+  assert.equal(retried.statusCode, 410, retried.body);
+  assert.doesNotMatch(retried.body, /pairing_code/);
+  await app.listen({host: '127.0.0.1', port: 0});
+  const address = app.server.address();
+  assert.ok(address && typeof address !== 'string');
+  const viewer = new WebSocket(`ws://127.0.0.1:${address.port}${path}/events?after_sequence=${last.event_sequence}`,
+    LIVE_PROTOBUF_SUBPROTOCOL, {headers});
+  t.after(() => viewer.terminate());
+  const messages: ReturnType<typeof decodeLiveEnvelope>[] = [];
+  viewer.on('message', data => {
+    assert.ok(Buffer.isBuffer(data));
+    messages.push(decodeLiveEnvelope(data));
+  });
+  await once(viewer, 'message');
+  await received(viewer);
+  const live = messages.at(-1)?.payload;
+  assert.ok(live?.$case === 'runtimeSnapshot');
+  assert.equal(live.value.edge?.diagnostic, 'unpaired');
+  assert.equal(live.value.eventSequence, last.event_sequence);
+  assert.equal((await pair(last.config_revision)).statusCode, 201);
+  assert.equal((await read()).edge.state, 'pairing');
+});
+
+test('correction receipts settle independently of reported counts, later edits and reconnect', async t => {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({
+      occupancy: [{sectionId: 'entry', kind: 'indoor', count: 3, confidence: 'confirmed'}],
+    })}));
+  });
+  const submit = (key: string) => f.post('/occupancy/entry/reconcile',
+    {count: 2, expected_count: 3, expected_edge_id: writer.id, expected_world_revision: 0}, key);
+  const first = await submit('count-first-review');
+  assert.equal(first.statusCode, 202, first.body);
+  const second = await submit('count-later-review');
+  assert.equal(second.statusCode, 202, second.body);
+  const ids = [first, second].map(response => response.json<{correction_id: string}>().correction_id);
+  assert.ok(ids[0] && ids[1] && ids[0] !== ids[1]);
+  const check = async (statuses: string[], instance = f.app) => {
+    const current = await f.read(instance);
+    assert.equal(current.occupancy[0]?.count, 3);
+    assert.deepEqual(current.occupancy_corrections?.map(row => row.status), statuses);
+    assert.deepEqual(current.occupancy_corrections?.map(row => row.correction_id), ids);
+    for (const row of current.occupancy_corrections ?? []) {
+      assert.partialDeepStrictEqual(row, {section_id: 'entry', requested_count: 2, world_revision: 0});
+    }
+    assert.doesNotMatch(JSON.stringify(current), /PRIVATE_SOURCE_MARKER|count-first-review|count-later-review/);
+  };
+  await check(['queued', 'queued']);
+  const edge = await connect(t, f.app, f.homeId);
+  const rejected = await edge.command('occupancy.reconcile');
+  edge.respond(rejected, false, 1, {});
+  await committed(f.repository, rejected.idempotencyKey);
+  await check(['rejected', 'queued']);
+  const replay = await submit('count-first-review');
+  assert.deepEqual(replay.json(), first.json());
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  const accepted = await edge.command('occupancy.reconcile');
+  edge.respond(accepted, true, 1, {completed: true});
+  await committed(f.repository, accepted.idempotencyKey);
+  await check(['rejected', 'applied']);
+  assert.equal(f.repository.read(s => s.edgeCommands.length), 2);
+  const restarted = await coordinator(t, f.persistence, f.snapshots);
+  await check(['rejected', 'applied'], restarted.app);
+  const viewer = new WebSocket(edge.url + '/homes/' + f.homeId + '/events',
+    LIVE_PROTOBUF_SUBPROTOCOL, {headers: authenticated(f.accessToken)});
+  t.after(() => viewer.terminate());
+  const messages: ReturnType<typeof decodeLiveEnvelope>[] = [];
+  viewer.on('message', data => {
+    assert.ok(Buffer.isBuffer(data));
+    messages.push(decodeLiveEnvelope(data));
+  });
+  await once(viewer, 'message');
+  await received(viewer);
+  const live = messages.at(-1)?.payload;
+  assert.ok(live?.$case === 'runtimeSnapshot');
+  assert.deepEqual(live.value.occupancyCorrections.map(row => row.correctionId), ids);
+  assert.deepEqual(live.value.occupancyCorrections.map(row => row.status), ['rejected', 'applied']);
+});
+
+test('a full correction queue protects pending work, rejects ambiguous success and clears on release', async t => {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({
+      occupancy: [{sectionId: 'entry', kind: 'indoor', count: 3, confidence: 'confirmed'}],
+    })}));
+  });
+  const submit = (index: number) => f.post('/occupancy/entry/clear',
+    {expected_count: 3, expected_edge_id: writer.id, expected_world_revision: 0}, 'correction-' + index);
+  const ids: string[] = [];
+  for (let index = 0; index < 32; ++index) {
+    const response = await submit(index);
+    assert.equal(response.statusCode, 202, response.body);
+    ids.push(response.json<{correction_id: string}>().correction_id);
+  }
+  assert.equal(new Set(ids).size, 32);
+  const full = await f.read();
+  const refused = await submit(32);
+  assert.equal(refused.statusCode, 409, refused.body);
+  assert.equal(refused.json<{error: {code: string}}>().error.code, 'corrections_pending');
+  assert.equal((await submit(0)).headers['idempotency-replayed'], 'true');
+  assert.deepEqual(await f.read(), full);
+  const edge = await connect(t, f.app, f.homeId);
+  const command = await edge.command('occupancy.reconcile');
+  assert.equal(command.idempotencyKey, 'correction-0');
+  edge.respond(command, true, 1, {completed: true, diagnostic: 'PRIVATE_SOURCE_MARKER'});
+  await committed(f.repository, command.idempotencyKey);
+  const uncertain = await f.read();
+  assert.equal(uncertain.occupancy[0]?.count, 3);
+  assert.equal(uncertain.occupancy_corrections?.[0]?.status, 'unconfirmed');
+  assert.doesNotMatch(JSON.stringify(uncertain), /PRIVATE_SOURCE_MARKER/);
+  const replacement = await submit(32);
+  assert.equal(replacement.statusCode, 202, replacement.body);
+  const expected = [...ids.slice(1), replacement.json<{correction_id: string}>().correction_id];
+  const remaining = (await f.read()).occupancy_corrections;
+  assert.deepEqual(remaining?.map(row => row.correction_id), expected);
+  assert.ok(remaining?.every(row => row.status === 'queued'));
+  assert.equal((await submit(0)).headers['idempotency-replayed'], 'true');
+  assert.deepEqual((await f.read()).occupancy_corrections, remaining);
+  const release = await f.post('/edge/release', {
+    release_attestation: edgeReleaseAttestation(f.identity, f.homeId, writer.id),
+    expected_config_revision: 1,
+  }, 'release-after-corrections');
+  assert.equal(release.statusCode, 200, release.body);
+  assert.deepEqual((await f.read()).occupancy_corrections ?? [], []);
+  const restarted = await coordinator(t, f.persistence, f.snapshots);
+  assert.deepEqual((await f.read(restarted.app)).occupancy_corrections ?? [], []);
+});
 
 test('activation binds the reviewed world even when configuration has not changed', async t => {
   const f = await property(t);
@@ -921,9 +1244,7 @@ test('camera receipt allowlists reject unexpected local metadata without copying
   assert.equal((await f.read()).cameras[0]?.cloud_inference_enabled, false);
 });
 
-test('signed release resets proof and private bindings, then replacement bootstraps only in Shadow', async (t) => {
-  const f = await property(t, true);
-  assert.equal((await f.upload(authoredBundle(), 0, 'old-publication')).statusCode, 200);
+async function replaceWriter(f: Awaited<ReturnType<typeof property>>) {
   const released = await f.post('/edge/release', {
     release_attestation: edgeReleaseAttestation(f.identity, f.homeId, writer.id),
     expected_config_revision: 1,
@@ -949,7 +1270,60 @@ test('signed release resets proof and private bindings, then replacement bootstr
     }});
   assert.equal(claim.statusCode, 201, claim.body);
   const replacement = claim.json<{edge_id: string; edge_credential: string}>();
-  const peer = {id: replacement.edge_id, credential: replacement.edge_credential};
+  return {id: replacement.edge_id, credential: replacement.edge_credential};
+}
+
+for (const handoff of ['joining', 'ready'] as const) {
+  test('a released writer cannot finish a delayed hello while its replacement is ' + handoff, async t => {
+    const f = await property(t, true);
+    const replica = await coordinator(t, f.persistence, f.snapshots, f.eventBus);
+    const publish = f.eventBus.publish.bind(f.eventBus);
+    const pause = () => ({entered: Promise.withResolvers<void>(), resume: Promise.withResolvers<void>()});
+    const old = pause(), replacement = pause();
+    let blocking: ReturnType<typeof pause> | undefined = old;
+    t.mock.method(f.eventBus, 'publish', async (event: RuntimeEvent) => {
+      const gate = blocking;
+      if (gate && event.kind === 'edge.changed' && event.homeId === f.homeId) {
+        blocking = undefined;
+        await publish(event);
+        gate.entered.resolve();
+        await gate.resume.promise;
+      } else await publish(event);
+    });
+    try {
+      const first = await beginConnection(t, replica.app, f.homeId);
+      await old.entered.promise;
+      const result = Promise.race([
+        once(first.socket, 'message').then(() => 'unexpected acknowledgement'),
+        once(first.socket, 'close').then(([code]) => code),
+      ]);
+      const peer = await replaceWriter(f);
+      if (handoff === 'joining') blocking = replacement;
+      const second = await beginConnection(t, replica.app, f.homeId, peer);
+      if (handoff === 'joining') await replacement.entered.promise;
+      else assert.equal((await second.next()).payload?.$case, 'ready');
+      old.resume.resolve();
+      const retired = await result;
+      replacement.resume.resolve();
+      if (handoff === 'joining') assert.equal((await second.next()).payload?.$case, 'ready');
+      const sync = await second.command('home.sync');
+      second.respond(sync, true, 3, {lifecycle: 'shadow', config_revision: 3});
+      await committed(replica.repository, sync.idempotencyKey);
+      const requested = await f.post('/cameras/camera-1/calibrate', calibration(3), 'new-writer-calibration');
+      assert.equal(requested.statusCode, 202, requested.body);
+      assert.equal((await second.command('camera.calibrate')).idempotencyKey, 'new-writer-calibration');
+      assert.equal(retired, 4403);
+    } finally {
+      old.resume.resolve();
+      replacement.resume.resolve();
+    }
+  });
+}
+
+test('signed release resets proof and private bindings, then replacement bootstraps only in Shadow', async (t) => {
+  const f = await property(t, true);
+  assert.equal((await f.upload(authoredBundle(), 0, 'old-publication')).statusCode, 200);
+  const peer = await replaceWriter(f);
   const edge = await connect(t, f.app, f.homeId, peer);
   const sync = await edge.command('home.sync');
   const payload = JSON.parse(Buffer.from(sync.payloadJson).toString()) as {
@@ -971,6 +1345,31 @@ test('signed release resets proof and private bindings, then replacement bootstr
   assert.ok(blockers.includes('managed_fixture_unavailable'));
   assert.equal((await f.upload(authoredBundle(), 0, 'old-publication')).statusCode, 401);
   assert.equal((await f.upload(authoredBundle(), 0, 'old-publication', f.app, peer)).statusCode, 409);
+});
+
+test('binary adapter JSON preserves property scope and normalizes nested fields once', () => {
+  const homeId = 'entry-home';
+  const decode = (fields: Record<string, unknown>) => {
+    const packet = EdgeEnvelope.create({
+      homeId, edgeId: writer.id, sequence: 10, outboxId: 17,
+      payload: {$case: 'runtimeEvent', value: {
+        homeId, sequence: 10, kind: 'home_lifecycle',
+        payload: {$case: 'adapterPayloadJson', value: Buffer.from(JSON.stringify({
+          ...fields, config_revision: 5, details: [{zone_id: 'entry'}],
+        }))},
+      }},
+    });
+    return edgeEnvelopeToControlMessage(EdgeEnvelope.encode(packet).finish(), writer.id);
+  };
+  const normalized = decode({homeId});
+  assert.deepEqual(normalized.events, [{
+    outboxId: 17, homeId, eventSequence: 10, eventType: 'home_lifecycle', observedAt: 0,
+    payload: {homeId, configRevision: 5, details: [{zoneId: 'entry'}]},
+  }]);
+  assert.deepEqual(decode({home_id: homeId}), normalized);
+  for (const fields of [{homeId: 'other'}, {home_id: 'other'}, {home_id: 'other', homeId}, {homeId: 'other', home_id: homeId}]) {
+    assert.throws(() => decode(fields), /scoped incorrectly/u);
+  }
 });
 
 function roomEvent(homeId: string, sequence: number, count = sequence) {
@@ -1072,6 +1471,107 @@ test('queued binary telemetry commits once per burst and preserves exact acknowl
     assert.ok(event?.$case === 'runtimeEvent' && event.value.payload?.$case === 'snapshot');
     assert.equal(event.value.payload.value.occupancy[0]?.count, 16);
   });
+
+test('a property change wakes only its connected controller, including after replacement', async t => {
+  const f = await property(t, true);
+  const other = {id: 'other-controller', credential: 'other-controller-fixture'};
+  const homeId = 'different-home';
+  await f.repository.mutate(state => {
+    const home = state.homes[0];
+    const credential = state.edgeCredentials[0];
+    assert.ok(home && credential);
+    state.homes.push({...home, summary: {...home.summary, id: homeId}, edge: {...home.edge, id: other.id, homeId},
+      cameras: [], occupancy: [], lights: [], zones: [], events: []});
+    state.edgeCredentials.push({...credential, edgeId: other.id, homeId, credentialHash: sha256(other.credential)});
+  });
+  const first = await connect(t, f.app, f.homeId);
+  const second = await connect(t, f.app, homeId, other);
+  const scans = t.mock.method(f.repository, 'edgeDispatch');
+  const refresh = t.mock.method(f.repository, 'refresh');
+  const change = (id: string) => f.eventBus.publish({kind: 'edge.changed', homeId: id, sequence: 1,
+    worldRevision: 0, configRevision: 1, occurredAt: new Date().toISOString(), payload: {state: 'online'}});
+  await change('a-remote-property');
+  await received(first.socket);
+  assert.equal(scans.mock.callCount(), 0);
+  assert.equal(refresh.mock.callCount(), 0);
+  await change(homeId);
+  await received(second.socket);
+  assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), [[other.id]]);
+  scans.mock.resetCalls();
+  refresh.mock.mockImplementationOnce(async () => { throw new Error('transient read failure'); });
+  await change(f.homeId);
+  await received(first.socket);
+  assert.equal(scans.mock.callCount(), 0);
+  await change(homeId);
+  await received(second.socket);
+  assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), [[writer.id, other.id]]);
+  const replacement = await connect(t, f.app, f.homeId);
+  await received(replacement.socket);
+  scans.mock.resetCalls();
+  await change(f.homeId);
+  await received(replacement.socket);
+  assert.deepEqual(scans.mock.calls.map(call => call.arguments[0]), [[writer.id]]);
+  const closed = once(second.socket, 'close', {signal: AbortSignal.timeout(2000)});
+  second.socket.close();
+  await closed;
+  await received(replacement.socket);
+  scans.mock.resetCalls();
+  await change(homeId);
+  await received(replacement.socket);
+  assert.equal(scans.mock.callCount(), 0);
+});
+
+for (const during of ['publication', 'subscriber reconnect'] as const) {
+  test('an edge joining during ' + during + ' receives a concurrent hold immediately after ready', async t => {
+    const bus = new MemoryEventBus();
+    const subscriptions = t.mock.method(bus, 'onAccessChange');
+    const f = await property(t, true, bus);
+    const wake = subscriptions.mock.calls[0]?.arguments[0];
+    assert.ok(wake);
+    const peer = await coordinator(t, f.persistence, f.snapshots, during === 'publication' ? bus : new MemoryEventBus());
+    const publish = bus.publish.bind(bus);
+    let inserted = false;
+    t.mock.method(bus, 'publish', async (event: RuntimeEvent) => {
+      await publish(event);
+      if (inserted || event.kind !== 'edge.changed' || event.homeId !== f.homeId) return;
+      inserted = true;
+      const hold = await peer.app.inject({method: 'POST', url: f.path + '/lights/selected-light/hold',
+        headers: authenticated(f.accessToken, 'joining-hold'), payload: {
+          mode: 'forced_on', return_to_auto: '15m', expected_config_revision: 1,
+        }});
+      assert.equal(hold.statusCode, 200, hold.body);
+      if (during === 'subscriber reconnect') wake('reconnected');
+    });
+    const edge = await connect(t, f.app, f.homeId);
+    assert.equal(inserted, true);
+    const command = await edge.command('light.hold');
+    assert.equal(command.idempotencyKey, 'joining-hold');
+    edge.respond(command, true, 1, {completed: true});
+    assert.deepEqual((await committed(f.repository, 'joining-hold')).result, {ok: true});
+  });
+}
+
+test('a live subscriber reconnect delivers a command missed during the outage', async t => {
+  const bus = new MemoryEventBus();
+  const subscriptions = t.mock.method(bus, 'onAccessChange');
+  const f = await property(t, true, bus);
+  const edge = await connect(t, f.app, f.homeId);
+  const wake = subscriptions.mock.calls[0]?.arguments[0];
+  assert.ok(wake);
+  const scans = t.mock.method(f.repository, 'edgeDispatch');
+  // Simulate a disconnected subscriber by publishing the command to a separate bus.
+  const remote = await coordinator(t, f.persistence, f.snapshots);
+  const response = await remote.app.inject({method: 'POST', url: f.path + '/lights/selected-light/hold',
+    headers: authenticated(f.accessToken, 'missed-hold'), payload: {
+      mode: 'forced_on', return_to_auto: '15m', expected_config_revision: 1,
+    }});
+  assert.equal(response.statusCode, 200, response.body);
+  await bus.publishAccessChange();
+  await received(edge.socket);
+  assert.equal(scans.mock.callCount(), 0);
+  wake('reconnected');
+  assert.equal((await edge.command('light.hold')).idempotencyKey, 'missed-hold');
+});
 
 test('telemetry avoids command scans while commands from another coordinator still reach the edge', async t => {
   const f = await property(t, true);

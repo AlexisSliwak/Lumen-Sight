@@ -23,6 +23,7 @@ class LumenPlatformModule(private val context: ReactApplicationContext) : Native
     private val storage by lazy { DurableStorage(File(context.filesDir, "lumensight")) }
     private val worker = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32))
     private val http = BoundedHttp()
+    private val updates = AndroidUpdates(context)
     private val networkWorker = ThreadPoolExecutor(4, 4, 0L, TimeUnit.MILLISECONDS, SynchronousQueue())
     private var capture: CapturePlugin? = null
     override fun getName() = NAME
@@ -35,6 +36,10 @@ class LumenPlatformModule(private val context: ReactApplicationContext) : Native
         }
         val args = try { require(argumentsJson.length <= 48 * 1024 * 1024); JSONObject(argumentsJson) } catch (_: Exception) {
             promise.reject("invalid_arguments", "Platform arguments must be a JSON object."); return
+        }
+        if (operation.startsWith("update.")) {
+            updates.invoke(operation, args, result)
+            return
         }
         if (operation.startsWith("capture.")) {
             UiThreadUtil.runOnUiThread {
@@ -126,6 +131,7 @@ class LumenPlatformModule(private val context: ReactApplicationContext) : Native
             (context.currentActivity as? MainActivity)?.let { if (it.capturePlugin === capture) it.capturePlugin = null }
             capture = null
         }
+        updates.cancel()
         http.close()
         networkWorker.shutdown()
         worker.shutdown()

@@ -7,9 +7,9 @@ import {
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
-import {liveGroups, matchWords} from '../../shared/live-status';
+import {controllerDescription, liveGroups, matchWords} from '../../shared/live-status';
 import {reviewedOverrides, sameOverrides} from '../../shared/light-overrides';
-import {occupancyCorrectionProblem} from '../../shared/occupancy';
+import {correctionDescription, occupancyCorrectionProblem} from '../../shared/occupancy';
 import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
 import {categories, destinations, searchDestinations, type Category, type Destination} from './destinations';
@@ -36,7 +36,7 @@ const icons = new globalThis.Map<string, LucideIcon>([
   ['pair', Radio], ['doctor', Activity], ['check', RefreshCw], ['install', Hammer], ['phone', Radio],
 ]);
 const pages = new Set(['overview','live','homes','lights','cameras','occupancy','edge','account','tools']);
-const inventories = new Set(['homes','lights','cameras','occupancy','identity','sessions','phones','candidates','discover']);
+const inventories = new Set(['homes','lights','cameras','occupancy','identity','householdAccess','sessions','phones','candidates','discover']);
 const controller = nav('edge','Controller');
 const live = nav('live', 'Live status');
 const allItems = {find: '', limited: false};
@@ -47,17 +47,18 @@ const listShortcuts = new globalThis.Map([
   ['sessions', {label:'Other sign-ins', empty:'No other sign-ins.', action:'revokeSession'}],
   ['identity', {label:'Owner only', empty:'You do not own any of these households.', action:'create'}],
 ]);
-const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
+const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','inviteMember','acceptInvite',
+  'householdAccess','removeMember','withdrawInvitation',
   'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
-  'connect','calibrate','pair','release','pause','restore','clear','reconcile','wallSwitch','resumeAll']);
+  'connect','calibrate','pair','release','pause','restore','clear','reconcile','wallSwitch','resumeAll','retireLight']);
 const modeActions = new Set(['on','off','auto','wallSwitch']);
 const fixtureActions = new Set([...modeActions,'assign','classify']);
 const backToRoom = new Set([...fixtureActions,'model','active','shadow','resumeAll']);
 
 function parentSection(screen: string): Action | undefined {
   if (accountPages.has(screen)) return account;
-  if (fixtureActions.has(screen) || ['fixture','candidates','add'].includes(screen)) return nav('lights','Lights');
+  if (fixtureActions.has(screen) || ['fixture','candidates','add','retireLight'].includes(screen)) return nav('lights','Lights');
   if (['discover','connect','calibrate','remove','cloud-on','cloud-off'].includes(screen)) return nav('cameras','Cameras');
   if (['phones','revokePhone','pair','phone','bind','ha','release'].includes(screen)) return controller;
   if (screen === 'clear' || screen === 'reconcile') return nav('occupancy','Occupancy');
@@ -97,7 +98,8 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
         </div>
         <div className="endpoint">
           {page.endpoint.startsWith('https://') ? <LockKeyhole size={13}/> : <Server size={13}/>}
-          {page.endpoint}
+          <span>{page.endpoint}{page.description?.startsWith(page.endpoint + '\n') &&
+            <><br/>{page.description.slice(page.endpoint.length + 1)}</>}</span>
         </div>
       </div>
       <Atelier open={() => act(study)}/>
@@ -119,7 +121,8 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
 function Buttons({items = [], act, primary = false}: {items: Action[] | undefined; act: Act; primary?: boolean}) {
   return <div className="row wrap">
     {items.map((a,i) => <button onClick={() => act(a)} data-action={a.key} key={a.key + (a.target ?? '')}
-      className={primary && !i ? 'primary' : ['remove','release','deleteAccount','revokeSession','revokePhone'].includes(a.key) ? 'danger' : 'ghost'}>
+      className={primary && !i ? 'primary' : ['remove','release','deleteAccount','revokeSession','revokePhone',
+        'withdrawInvitation','removeMember','retireLight'].includes(a.key) ? 'danger' : 'ghost'}>
       {icons.has(a.key) && icon(a.key,15)}{a.label}
     </button>)}
   </div>;
@@ -241,22 +244,33 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
   const fallback = parentSection(screen) ??
     (page.home ? nav('overview','Overview') : page.signedIn ? nav('homes','Properties') : welcome);
   const refreshesCount = (screen === 'clear' || screen === 'reconcile') && page.actions?.some(a => a.key === 'occupancy');
-  const detailPage = !pages.has(screen) && !refreshesCount;
+  const detailPage = !page.localOnly && !pages.has(screen) && !refreshesCount;
   // These service pages also include a plain back action for the native editor.
-  const hasBackAction = fixtureActions.has(screen) || ['phones','add','connect','exportSnapshot'].includes(screen);
+  const hasBackAction = fixtureActions.has(screen) || ['phones','add','connect','exportSnapshot','retireLight'].includes(screen);
   const actions = hasBackAction ? page.actions?.filter(item => item.key !== fallback.key) : page.actions;
   const fixture = screen === 'fixture' ? page.actions?.find(a => fixtureActions.has(a.key))?.target : undefined;
-  const sensitive = page.pairingFor || ['device','register','restartEnrollment','prepareReplacement','inviteOwner'].includes(screen);
+  const sensitive = page.pairingFor || page.invitationFor || ['device','register','restartEnrollment','prepareReplacement'].includes(screen);
   const compact = !['edge','tools','account','fixture'].includes(screen) && (actions?.length ?? 0) <= 2;
+  let description = screen === 'edge' && snapshot?.homeId === page.home ? controllerDescription(snapshot.edge) : page.description;
+  const correction = page.correction;
+  if (correction && snapshot?.homeId === page.home) {
+    const outcome = snapshot.occupancyCorrections?.find(item => item.correctionId === correction.correctionId &&
+      item.sectionId === correction.sectionId && item.requestedCount === correction.requestedCount);
+    if (outcome || newer) {
+      description = correction.label + ' · ' + (outcome ? correctionDescription(outcome)
+        : 'Correction accepted. Controller result unavailable. Review the current count.') +
+        (correction.cleanupWarning ? '\n' + correction.cleanupWarning : '');
+    }
+  }
   const body = <>
-    {page.description && <p className={sensitive ? 'sensitive' : 'description'}>{page.description}</p>}
+    {description && <p role={correction ? 'status' : undefined} className={sensitive ? 'sensitive' : 'description'}>{description}</p>}
     {!compact || empty ? <Buttons act={act} items={actions} primary={screen !== 'fixture'}/> : null}
   </>;
   return <section className="content workspace">
     <div className="row spread wrap">
       <div>
         {detailPage ? <button className="crumb" onClick={() => act(fallback)}>{fallback.label} <ChevronRight size={12}/></button> :
-          <span className="eyebrow">{page.homeName || (accountPage ? 'Connect' : 'Workspace')}</span>}
+          <span className="eyebrow">{page.homeName || (page.localOnly ? 'Local access' : accountPage ? 'Connect' : 'Workspace')}</span>}
         <h1>{page.title}</h1>
       </div>
       {!empty && compact && <Buttons act={act} items={actions} primary/>}
@@ -265,7 +279,7 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
       <h2>Property controller</h2></div>{body}
       {owner && <div className="guide-row">
         <h3>Run the controller here</h3>
-        <p>Generate a pairing code, then choose this computer or enter the HTTPS address of an existing controller.</p>
+        <p>Generate a pairing code for this computer, or bind an existing controller. For a phone, use a trusted HTTPS address both devices can reach. The default address works only on this computer.</p>
         <Buttons act={act} items={[setup, {key:'rebind',label:'Reconnect this computer',
           confirm:'Verify the controller on this computer and reconnect its protected credentials to this account?'}, services]}/>
       </div>}
@@ -499,6 +513,11 @@ function App() {
         fields.reviewedManaged = String(review.fixture.managed);
         fields.reviewedRole = review.role;
       }
+      if (key === 'retireLight' && (!signed || !owner || !home || connection !== 'live' || localPause !== null ||
+          snapshot?.homeId !== home || snapshot.home.role !== 'owner' || snapshot.edge.state !== 'online' ||
+          !review?.edgeId || snapshot.edge.id !== review.edgeId || snapshot.worldRevision !== review.worldRevision)) {
+        throw new Error('Reconnect and review the current light and controller before retiring a selection.');
+      }
       if (key === 'resumeAll') {
         const overrides = review?.overrides && reviewedOverrides(review.overrides);
         if (!signed || !home || snapshot?.homeId !== home || connection !== 'live' || localPause !== null ||
@@ -625,6 +644,7 @@ function App() {
         : await request(key === 'welcome' ? 'account' : key, home, target, fields);
       if (!result) return;
       let next = key;
+      if (key === 'retireLight') selectObject(undefined);
       const login = key === 'login' || key === 'verify' || key === 'deviceComplete';
       if (login || backToRoom.has(key)) {
         // The receipt unmounts Room. Keep the accepted target even when the
@@ -648,8 +668,10 @@ function App() {
       } else if (key === 'select' || key === 'create' || localAction) next = 'overview';
       else if (result.page.recovery) next = 'recovery';
       else if (key === 'start') next = result.page.home && result.snapshot ? 'overview' : result.page.signedIn ? 'homes' : 'welcome';
-      else if (key === 'logout' || key === 'server') next = 'account';
+      else if (key === 'logout' || key === 'server' ||
+          (key === 'device' && result.page.actions?.some(a => a.key === 'login'))) next = 'account';
       if (!result) return;
+      if (result.page.localOnly) next = 'offline';
       focusRow(key === 'cameras' || key === 'occupancy' || key === 'lights' ? target : '');
       set(result);
       show(next);
@@ -677,7 +699,10 @@ function App() {
     const discardSetup = () => {
       set(prior => {
         if (!prior || prior.page.expiresAtMs !== until) return prior;
-        const {expiresAtMs: _expired, pairingFor, ...cleared} = prior.page;
+        const {expiresAtMs: _expired, pairingFor, invitationFor, ...cleared} = prior.page;
+        if (invitationFor) return {...prior, page: {...cleared, title: 'Invitation closed',
+          description: 'The private code is hidden. Check household access to review any outstanding invitations.',
+          actions: [{key: 'householdAccess', label: 'Manage access', target: invitationFor}, nav('identity', 'Account details')]}};
         if (pairingFor) return {...prior, page: {...cleared, title: 'Pairing code closed',
           description: 'Check Controller before requesting a new code. Closing this view leaves existing pairings in place.',
           actions: []}};
@@ -688,11 +713,12 @@ function App() {
       ask(undefined);
     };
     // Some local views share the last workspace response. Drop the setup when leaving it.
-    const setupScreen = page?.pairingFor === 'controller' ? 'pair' : page?.pairingFor === 'phone' ? 'phone' : 'prepareReplacement';
-    if (screen !== setupScreen) {discardSetup(); return;}
+    const inSetup = page?.invitationFor ? screen === 'inviteOwner' || screen === 'inviteMember'
+      : screen === (page?.pairingFor === 'controller' ? 'pair' : page?.pairingFor === 'phone' ? 'phone' : 'prepareReplacement');
+    if (!inSetup) {discardSetup(); return;}
     const timeout = setTimeout(discardSetup, Math.max(0, Math.min(until - Date.now(), 10 * 60_000)));
     return () => clearTimeout(timeout);
-  }, [page?.expiresAtMs, page?.pairingFor, screen]);
+  }, [page?.expiresAtMs, page?.pairingFor, page?.invitationFor, screen]);
 
   useEffect(() => {
     const unsubscribe = window.lumen.watch(feed => {
@@ -774,7 +800,9 @@ function App() {
     <header>
       <div className="logo"><img src="mark.svg" alt="" width="32" height="32"/>LumenSight</div>
       <button className="icon sidebar-button" aria-label="Toggle sidebar" aria-pressed={collapsed} onClick={() => settings.change({collapsedSidebar:!collapsed})}><PanelLeft size={16}/></button>
-      <button className="context" onClick={() => act(signed ? nav('homes','Properties') : account)}>
+      <button className="context" title={page?.homeName || undefined}
+        aria-label={page?.homeName ? 'Switch property · ' + page.homeName : signed ? 'Choose property' : 'Workspace account'}
+        onClick={() => act(signed ? nav('homes','Properties') : account)}>
         <House size={16}/><span>{page?.homeName || (signed ? 'Properties' : 'This workspace')}</span><ChevronsUpDown size={14}/>
       </button>
       <div className="spacer"/>
@@ -785,7 +813,7 @@ function App() {
         disabled={busy} aria-label={`Open live status · ${connection} · ${snapshot.edge.state} · ${mode}`}>
         <span className={snapshot.edge.state === 'online' && connection === 'live' ? 'dot online' : 'dot'}/>
         {connection === 'live' ? snapshot.edge.state : connection} <span className="pill">{mode}</span>
-      </button> : <div className="connection"><LockKeyhole size={14}/> {signed ? 'Signed in' : 'Local workspace'}</div>}
+      </button> : <div className="connection"><LockKeyhole size={14}/> {page?.localOnly ? 'Offline' : signed ? 'Signed in' : 'Local workspace'}</div>}
       <button className="icon" aria-label="Open account" onClick={() => act(account)}><UserRound size={18}/></button>
     </header>
     <nav aria-label="Studio">
@@ -817,8 +845,11 @@ function App() {
         <Server size={17}/><span>{serviceDesk.busy}…</span>
         <button className="plain" onClick={() => act(services)}>View Services</button>
       </div>}
-      {screen === 'overview' && snapshot && connection !== 'live' && localPause === null &&
-        <div className="banner alert" role="status">Last known state · {connection}. Waiting for the coordinator.</div>}
+      {snapshot && (connection !== 'live' || snapshot.edge.state !== 'online') && localPause === null &&
+        (screen === 'overview' || screen === 'fixture' || screen === 'edge' || page?.capturedSequence !== undefined) &&
+        <div className="banner alert" role="status">Last known state · {connection === 'live'
+          ? 'Controller ' + snapshot.edge.state + '. Check its connection.'
+          : connection + '. Waiting for the coordinator.'}</div>}
       {content}
     </div>
     {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot} connection={connection}/>}

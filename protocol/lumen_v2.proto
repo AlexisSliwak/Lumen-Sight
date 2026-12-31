@@ -117,6 +117,8 @@ message EdgeStatus {
   string diagnostic = 7;
   // Absent on older senders. A live socket alone never renews this deadline.
   optional sint64 lease_expires_at_unix_ms = 8;
+  // Last unclaimed offer, never authority to control a property.
+  optional sint64 pairing_expires_at_unix_ms = 9;
 }
 
 message CameraStatus {
@@ -182,6 +184,15 @@ message LightRuntimeState {
   optional string wall_switch_return = 18;
 }
 
+// Coordinator receipts are separate from controller observations.
+message OccupancyCorrection {
+  string correction_id = 1;
+  string section_id = 2;
+  uint32 requested_count = 3;
+  uint64 world_revision = 4;
+  string status = 5;
+}
+
 message RuntimeSnapshot {
   string home_id = 1;
   uint64 world_revision = 2;
@@ -198,6 +209,7 @@ message RuntimeSnapshot {
   optional string lifecycle_status = 12;
   optional uint64 applied_config_revision = 13;
   optional string lifecycle_error = 14;
+  repeated OccupancyCorrection occupancy_corrections = 15;
 }
 
 message RuntimeEvent {

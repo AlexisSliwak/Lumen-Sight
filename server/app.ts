@@ -22,6 +22,7 @@ import type {
   LifecycleReceipt,
   HouseholdRole,
   LightRuntimeState,
+  OccupancyCorrection,
   RuntimeEvent,
   RuntimeEventKind,
   RuntimeSnapshot,
@@ -36,8 +37,8 @@ import {
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
-import {occupancyCorrectionProblem, occupancyDetails} from '../shared/occupancy.js';
-import {accountOverview, activityPage, removeAccount} from './account.js';
+import {correctionHistoryLimit, occupancyCorrectionProblem, occupancyDetails} from '../shared/occupancy.js';
+import {accountOverview, activityPage, householdAccess, invitationRemoved, removeAccount, withdrawInvitations} from './account.js';
 import {devicePage} from './device-page.js';
 import {fromWire, toWire, toWireJson} from '../shared/wire.js';
 import {EdgeEnvelope} from '../shared/generated/lumen_v2.js';
@@ -80,6 +81,8 @@ import {
   edgeCommandPayloadDigest,
   findEdgeCommand,
   findEdgeReceipt,
+  firstPendingEdgeCommand,
+  updatePendingEdgeCommand,
   findReceipt,
   hasPendingEdgeCommand,
   type EdgeCommandRecord,
@@ -293,7 +296,7 @@ function readableWorldHome(
   repository: ControlRepository,
   homeId: string,
   signingSecret: string,
-): WorldHome {
+): WorldHome & {membership?: MembershipRecord} {
   const requestedEdgeId = request.headers['x-lumen-edge-id'];
   const legacyEdgeCredential = edgeToken(request);
   const derivedEdgeId = typeof requestedEdgeId === 'string' ? requestedEdgeId :
@@ -311,8 +314,8 @@ function readableWorldHome(
   }
   return repository.project(homeId, state => {
     const actor = actorFor(request, state, signingSecret);
-    const {summary, edge, snapshotDigest} = requireHomeRole(state, actor.userId, homeId, 'viewer');
-    return {summary, edge, snapshotDigest};
+    const {home, membership} = authorizedHome(state, actor.userId, homeId, 'viewer');
+    return {summary: home.summary, edge: home.edge, snapshotDigest: home.snapshotDigest, membership};
   });
 }
 
@@ -399,12 +402,17 @@ function requireHouseholdRole(
   return membership.role;
 }
 
+function sameMembership(a: MembershipRecord, b: MembershipRecord, refreshesRole = false): boolean {
+  return a.userId === b.userId && a.householdId === b.householdId &&
+    (refreshesRole || a.role === b.role) && a.generation === b.generation;
+}
+
 function authorizedHome<Home extends Pick<HomeRecord, 'summary'>>(
   state: Pick<HomeAccessState<Home>, 'memberships' | 'homes'>,
   userId: string,
   homeId: string,
   minimum: HouseholdRole,
-): {home: Home; role: HouseholdRole} {
+): {home: Home; role: HouseholdRole; membership: MembershipRecord} {
   const home = state.homes.find((candidate) => candidate.summary.id === homeId);
   if (!home) throw new HttpError(404, 'home_not_found', 'Home not found.');
   const membership = membershipCandidates(
@@ -418,7 +426,7 @@ function authorizedHome<Home extends Pick<HomeRecord, 'summary'>>(
   if (!membership || roleRank(membership.role) < roleRank(minimum)) {
     throw new HttpError(403, 'forbidden', 'This household role is not allowed.');
   }
-  return {home, role: membership.role};
+  return {home, role: membership.role, membership};
 }
 
 function requireHomeRole<Home extends Pick<HomeRecord, 'summary'>>(
@@ -565,6 +573,7 @@ function liveSnapshot(
     },
     cameras: cameraReports(home),
     occupancy: home.occupancy,
+    ...(home.occupancyCorrections?.length && {occupancyCorrections: home.occupancyCorrections}),
     zones: home.zones,
     lights: home.lights,
   };
@@ -978,6 +987,7 @@ function uncommissionedHome(home: HomeRecord): HomeRecord {
     localPause: null,
     discoveries: [],
     occupancy: [],
+    occupancyCorrections: [],
     zones: [],
     cameras: home.cameras.map((camera) => ({
       homeId: home.summary.id,
@@ -1143,27 +1153,47 @@ function confirmLocalPause(
   return paused;
 }
 
+// Do not put an operator's retry key or the controller's diagnostic on a shared stream.
+function correctionId(homeId: string, edgeId: string, key: string): string {
+  return sha256(JSON.stringify([homeId, edgeId, key]));
+}
+
 function settleEdgeCommand(
   state: EdgeDraft,
   home: HomeRecord,
   command: EdgeCommandRecord,
-  index: number,
   message: Readonly<Record<string, unknown>>,
 ): RuntimeEvent | undefined {
   const {action, payload} = command.command;
   const receipt = publicReceipt(command, message);
   const failure = receipt.kind === 'rejected' ? receipt.code : null;
   const actorId = `edge:${command.edgeId}`;
-  state.edgeCommands[index] = {
-    ...command,
+  const index = action === 'camera.calibrate' ? state.edgeCommands.indexOf(command) : -1;
+  updatePendingEdgeCommand(state, command, {
     completedAt: new Date().toISOString(),
     result: {ok: !failure},
-  };
+  });
   if (failure) {
     audit(state, actorId, 'edge.command_rejected', {
       action, code: failure, expectedConfigRevision: command.expectedConfigRevision,
       idempotencyKey: command.idempotencyKey,
     }, home);
+  }
+
+  if (action === 'occupancy.reconcile') {
+    const id = correctionId(command.homeId, command.edgeId, command.idempotencyKey);
+    const history = home.occupancyCorrections ?? [];
+    const queued = history.find(item => item.correctionId === id && item.status === 'queued');
+    if (queued) {
+      const outcome: OccupancyCorrection = {...queued, status: receipt.kind === 'completed'
+        ? 'applied' : message.ok === false ? 'rejected' : 'unconfirmed'};
+      const changed = eventfulHome(home, 'occupancy.changed', outcome, {
+        occupancyCorrections: history.map(item => item === queued ? outcome : item),
+      });
+      replaceHome(state, changed.home);
+      return changed.event;
+    }
+    // Commands queued before the upgrade have no public correlation ID.
   }
 
   const revision = commandRevision(command);
@@ -1652,12 +1682,14 @@ export async function createControlPlane(
   // Closing a session must also stop an already connected live view. Never
   // disconnect sockets until the corresponding storage transaction commits.
   const sessionSockets = new Map<string, Set<WebSocket>>();
-  function trackSession(id: string, socket: WebSocket): void {
+  function trackSession(id: string, socket: WebSocket, grant: MembershipRecord): void {
     if (socket.readyState !== socket.OPEN) return;
     const sockets = sessionSockets.get(id) ?? new Set<WebSocket>();
     sockets.add(socket);
     sessionSockets.set(id, sockets);
+    viewing.set(socket, grant);
     socket.once('close', () => {
+      viewing.delete(socket);
       sockets.delete(socket);
       if (!sockets.size) sessionSockets.delete(id);
     });
@@ -1666,8 +1698,52 @@ export async function createControlPlane(
     for (const socket of sessionSockets.get(id) ?? []) socket.close(4401, 'signed out');
   }
 
+  // A grant is specific to a household and one uninterrupted membership. The same
+  // account can keep another property's room open after losing this one.
+  const viewing = new Map<WebSocket, MembershipRecord>();
+  function recheckViewers(): void {
+    if (!viewing.size) return;
+    repository.projectReadOnly(undefined, state => {
+      for (const [socket, grant] of viewing) {
+        const current = membershipCandidates(state.memberships, grant.userId).find(m =>
+          m.userId === grant.userId && m.householdId === grant.householdId);
+        if ((!current || !sameMembership(current, grant)) && socket.readyState === socket.OPEN)
+          socket.close(4403, 'property access changed');
+      }
+    });
+  }
+  const refreshViewers = new CoalescedWork(async () => {
+    if (!viewing.size) return;
+    try {
+      await repository.refresh();
+      recheckViewers();
+    } catch {
+      for (const socket of viewing.keys()) socket.close(4403, 'check property access');
+    }
+  });
+  function accessChanged(): void {
+    recheckViewers();
+    // A lost notification must never turn a committed change into a failed write.
+    void eventBus.publishAccessChange().catch(() => app.log.warn('Could not notify other live subscriptions.'));
+  }
+
   const edgeSockets = new Map<string, WebSocket>();
-  const readyEdgeSockets = new Set<string>();
+  const readyByHome = new Map<string, string>();
+  const joiningByHome = new Map<string, {edgeId: string; latest: number}>();
+  const pendingHomes = new Set<string>();
+  const forgetReady = (homeId: string, edgeId: string) => {
+    // A previous connection may close after the property has a new writer.
+    if (joiningByHome.get(homeId)?.edgeId === edgeId) joiningByHome.delete(homeId);
+    if (readyByHome.get(homeId) !== edgeId) return;
+    readyByHome.delete(homeId);
+    pendingHomes.delete(homeId);
+  };
+  const retireWriter = (homeId: string, edgeId: string) => {
+    const socket = edgeSockets.get(edgeId);
+    edgeSockets.delete(edgeId);
+    forgetReady(homeId, edgeId);
+    socket?.close(4403, 'edge lease released');
+  };
   const dispatchedCommand = new WeakMap<WebSocket, string>();
   const preparingMode = new Set<string>();
   const sendEdgeMessage = (
@@ -1681,26 +1757,25 @@ export async function createControlPlane(
       sendSocketPayload(socket, JSON.stringify(toWire(value)));
     }
   };
-  const flushEdgeCommands = (edgeIds: readonly string[]) => {
+  const flushHomeCommands = (homeIds: readonly string[]) => {
+    const requested = new Map<string, string>();
     const sent = new Map<string, string>();
-    for (const edgeId of edgeIds) {
+    for (const homeId of homeIds) {
+      const edgeId = readyByHome.get(homeId);
+      if (!edgeId) continue;
+      requested.set(edgeId, homeId);
       const socket = edgeSockets.get(edgeId);
       const key = socket && dispatchedCommand.get(socket);
       if (key !== undefined) sent.set(edgeId, key);
     }
-    const snapshots = repository.edgeDispatch(edgeIds, 1, sent);
-    for (const edgeId of edgeIds) {
+    if (!requested.size) return;
+    const snapshots = repository.edgeDispatch([...requested.keys()], 1, sent);
+    for (const [edgeId, homeId] of requested) {
       const socket = edgeSockets.get(edgeId);
-      if (
-        !socket ||
-        !readyEdgeSockets.has(edgeId) ||
-        socket.readyState !== socket.OPEN
-      ) {
-        continue;
-      }
+      if (!socket || socket.readyState !== socket.OPEN) continue;
       const snapshot = snapshots.get(edgeId);
-      if (!snapshot) {
-        readyEdgeSockets.delete(edgeId);
+      if (snapshot?.homeId !== homeId) {
+        forgetReady(homeId, edgeId);
         continue;
       }
       // A still-authenticated connection can renew its lease via heartbeat.
@@ -1720,15 +1795,14 @@ export async function createControlPlane(
         void repository.mutateEdge(edgeId, state => {
           const home = state.homes[0];
           if (!home || !hasActiveEdgeLease(home, edgeId) || edgeSockets.get(edgeId) !== socket ||
-              socket.readyState !== socket.OPEN || !readyEdgeSockets.has(edgeId)) return;
-          const index = state.edgeCommands.findIndex(row => row.completedAt === null);
-          const head = state.edgeCommands[index];
+              socket.readyState !== socket.OPEN || readyByHome.get(homeId) !== edgeId) return;
+          const head = firstPendingEdgeCommand(state, edgeId, homeId);
           if (head?.idempotencyKey === command.idempotencyKey && head.dispatchStarted === false) {
-            state.edgeCommands[index] = {...head, dispatchStarted: true};
+            updatePendingEdgeCommand(state, head, {dispatchStarted: true});
           }
         }).then(() => {
           preparingMode.delete(edgeId);
-          flushEdgeCommands([edgeId]);
+          flushHomeCommands([homeId]);
         }).catch((error: unknown) => {
           preparingMode.delete(edgeId);
           app.log.error({err: error}, 'could not reserve light command');
@@ -1747,18 +1821,36 @@ export async function createControlPlane(
     }
   };
   const commandDispatch = new CoalescedWork(async () => {
-    if (readyEdgeSockets.size === 0) return;
+    if (!pendingHomes.size) return;
+    const homes = [...pendingHomes];
+    pendingHomes.clear();
     try {
       await repository.refresh();
-      flushEdgeCommands([...readyEdgeSockets]);
+      flushHomeCommands(homes);
     } catch (error: unknown) {
+      // Retry on the next notification without spinning during a storage outage.
+      for (const homeId of homes) if (readyByHome.has(homeId)) pendingHomes.add(homeId);
       app.log.error({err: error}, 'edge command dispatch failed');
     }
   });
   const stopCommandDispatch = await eventBus.subscribe(event => {
     // Ordinary observations never queue commands. A confirmed local pause
     // is handled on the reporting connection after its transaction commits.
-    if (event.kind !== 'snapshot') commandDispatch.request();
+    if (event.kind === 'snapshot') return;
+    const joining = joiningByHome.get(event.homeId);
+    if (joining) joining.latest = Math.max(joining.latest, event.sequence);
+    if (!readyByHome.has(event.homeId)) return;
+    pendingHomes.add(event.homeId);
+    commandDispatch.request();
+  });
+  const stopAccessChecks = eventBus.onAccessChange(reason => {
+    refreshViewers.request();
+    // A subscriber outage can also hide a pending command on another replica.
+    if (reason === 'reconnected') {
+      for (const joining of joiningByHome.values()) joining.latest = Infinity;
+      for (const homeId of readyByHome.keys()) pendingHomes.add(homeId);
+      if (pendingHomes.size) commandDispatch.request();
+    }
   });
   const attachEdgeSocket = (
     socket: WebSocket,
@@ -1772,9 +1864,15 @@ export async function createControlPlane(
       socket.close(4403, 'forbidden');
       return;
     }
+    // A release on another replica can overtake publication of the old
+    // writer's hello. Only the authenticated replacement may finish joining.
+    for (const prior of [joiningByHome.get(boundHomeId)?.edgeId, readyByHome.get(boundHomeId)]) {
+      if (prior && prior !== edgeId) retireWriter(boundHomeId, prior);
+    }
     const previous = edgeSockets.get(edgeId);
     edgeSockets.set(edgeId, socket);
-    readyEdgeSockets.delete(edgeId);
+    forgetReady(boundHomeId, edgeId);
+    joiningByHome.set(boundHomeId, {edgeId, latest: 0});
     previous?.close(4000, 'connection replaced');
     const isCurrentConnection = () => edgeSockets.get(edgeId) === socket;
     let receivedHello = false;
@@ -1859,9 +1957,8 @@ export async function createControlPlane(
             (validRevision(configRevision) && configRevision < home.summary.configRevision) ||
             (validRevision(worldRevision) && worldRevision < home.summary.worldRevision);
           const ahead = validRevision(configRevision) && configRevision > home.summary.configRevision;
-          const pending = state.edgeCommands.some((command) =>
-            command.edgeId === edgeId && command.homeId === boundHomeId && command.completedAt === null);
-          if (!receivedHello && needsSync && !ahead && !pending) {
+          if (!receivedHello && needsSync && !ahead &&
+              !hasPendingEdgeCommand(state, edgeId, boundHomeId)) {
             enqueueEdgeCommand(state, changed.home, 'home.sync', homeSyncPayload(changed.home));
           }
           replaceHome(state, changed.home);
@@ -1869,6 +1966,8 @@ export async function createControlPlane(
         });
         await eventBus.publish(connected.event);
         if (!isCurrentConnection() || socket.readyState !== socket.OPEN) return;
+        const joining = joiningByHome.get(boundHomeId);
+        if ((receivedHello ? readyByHome.get(boundHomeId) : joining?.edgeId) !== edgeId) return;
         const reportedSequence = reported?.eventSequence;
         const resettingSequence = !receivedHello &&
           typeof reportedSequence === 'number' &&
@@ -1892,7 +1991,8 @@ export async function createControlPlane(
             },
           ],
         });
-        readyEdgeSockets.add(edgeId);
+        if (joining?.edgeId === edgeId) joiningByHome.delete(boundHomeId);
+        readyByHome.set(boundHomeId, edgeId);
         if (resettingSequence || (connected.ahead && reportedSequence === connected.sequence)) {
           send({
             type: 'resync_required',
@@ -1903,7 +2003,12 @@ export async function createControlPlane(
             reason: resettingSequence ? 'edge_sequence_reset' : 'configuration_ahead',
           });
         }
-        flushEdgeCommands([edgeId]);
+        // The hello commit already includes its own online notification.
+        // Only a newer event or a subscription gap requires another read.
+        if (joining && joining.latest > connected.event.sequence) {
+          pendingHomes.add(boundHomeId);
+          commandDispatch.request();
+        } else flushHomeCommands([boundHomeId]);
         return;
       }
       if (message.type === 'runtime_events') {
@@ -1924,7 +2029,7 @@ export async function createControlPlane(
           let accepted = 0;
           let resyncExpected: number | undefined;
           for (const rawEvent of values) {
-            const edgeEvent = recordValue(fromWire(rawEvent));
+            const edgeEvent = recordValue(rawEvent);
             if (!edgeEvent) continue;
             const outboxId = edgeEvent.outboxId;
             const homeId = edgeEvent.homeId;
@@ -1997,7 +2102,7 @@ export async function createControlPlane(
           send({type: 'outbox_ack', outboxIds: outcome.acknowledged});
         }
         if (outcome.event) await eventBus.publish(outcome.event);
-        if (outcome.paused) flushEdgeCommands([edgeId]);
+        if (outcome.paused) flushHomeCommands([boundHomeId]);
         if (outcome.resyncExpected !== undefined) {
           send({
             type: 'resync_required',
@@ -2076,7 +2181,7 @@ export async function createControlPlane(
           await eventBus.publish(outcome.event);
         }
         send({type: 'runtime_snapshot_ack', homeId, eventSequence: outcome.sequence});
-        if (outcome.event && outcome.paused) flushEdgeCommands([edgeId]);
+        if (outcome.event && outcome.paused) flushHomeCommands([boundHomeId]);
         return;
       }
       if (message.type === 'command_result') {
@@ -2089,17 +2194,15 @@ export async function createControlPlane(
         const commandOutcome = await repository.mutateEdge(edgeId, (state) => {
           requireCurrentConnection();
           const home = activeEdgeHomeFor(request, state, edgeId);
-          const index = state.edgeCommands.findIndex((candidate) =>
-            candidate.edgeId === edgeId && candidate.homeId === home.summary.id &&
-            candidate.idempotencyKey === idempotencyKey);
-          const command = state.edgeCommands[index];
+          const command = findEdgeCommand(state, edgeId, idempotencyKey);
           if (!command || command.completedAt !== null) return {event: undefined};
           if (command.command.action !== 'camera.discover') {
             if (dispatchedCommand.get(socket) !== idempotencyKey) {
               throw new HttpError(409, 'unexpected_command_result', 'Command is not in flight.');
             }
-            return {event: settleEdgeCommand(state, home, command, index, message)};
+            return {event: settleEdgeCommand(state, home, command, message)};
           }
+          const index = state.edgeCommands.indexOf(command);
           let discoveries: DiscoveredCamera[] | undefined;
           let failureCode: string | undefined;
           if (
@@ -2164,7 +2267,7 @@ export async function createControlPlane(
           return {event: changed.event};
         });
         if (commandOutcome.event) await eventBus.publish(commandOutcome.event);
-        flushEdgeCommands([edgeId]);
+        flushHomeCommands([boundHomeId]);
         return;
       }
       sendError('unsupported_message', 'Edge message type is not supported.');
@@ -2230,7 +2333,7 @@ export async function createControlPlane(
       messageQueue.stop();
       if (edgeSockets.get(edgeId) === socket) {
         edgeSockets.delete(edgeId);
-        readyEdgeSockets.delete(edgeId);
+        forgetReady(boundHomeId, edgeId);
       }
     });
     scheduleSocketReconnect(socket);
@@ -2925,6 +3028,7 @@ export async function createControlPlane(
       return sessions;
     });
     for (const id of retired) disconnectSession(id);
+    accessChanged();
     return {deleted: true};
   });
 
@@ -2934,6 +3038,70 @@ export async function createControlPlane(
       return currentUser(state, actor.userId);
     }),
   );
+
+  app.get(`${API_PREFIX}/households/:householdId/access`, async request => {
+    const householdId = pathId(request, 'householdId');
+    return repository.project(undefined, state => {
+      const actor = actorFor(request, state, config.signingSecret);
+      requireHouseholdRole(state, actor.userId, householdId, 'owner');
+      return householdAccess(state, householdId, actor.userId, actor.sessionId, Date.now());
+    });
+  });
+
+  function changedHousehold(): never {
+    throw new HttpError(409, 'household_changed', 'Household access changed. Refresh the roster and review again.');
+  }
+  function reviewedAccess(request: FastifyRequest, state: ControlState, actor: AuthenticatedActor, householdId: string) {
+    const review = stringField(objectBody(request), 'review');
+    const current = householdAccess(state, householdId, actor.userId, actor.sessionId, Date.now());
+    if (current.review !== review) return changedHousehold();
+    return current;
+  }
+  function endOffers(state: ControlState, householdId: string, ids: string[], removedUser?: string): void {
+    withdrawInvitations(state, householdId, new Set(ids), removedUser,
+      value => openIdempotencyResponse<unknown>(value, config.signingSecret),
+      value => sealIdempotencyResponse(value, config.signingSecret));
+  }
+
+  app.post(`${API_PREFIX}/households/:householdId/invitations/:invitationId/withdraw`, async (request, reply) => {
+    const householdId = pathId(request, 'householdId');
+    const invitationId = pathId(request, 'invitationId');
+    const result = await idempotentMutation(
+      request, repository, config.signingSecret, `households.${householdId}.invitations.${invitationId}.withdraw`,
+      (state, actor) => requireHouseholdRole(state, actor.userId, householdId, 'owner'),
+      (state, actor) => {
+        const current = reviewedAccess(request, state, actor, householdId);
+        if (!current.invitations.some(i => i.invitationId === invitationId)) return changedHousehold();
+        endOffers(state, householdId, [invitationId]);
+        audit(state, actor.userId, 'household.invitation_withdrawn', {householdId, invitationId});
+        return {statusCode: 200, data: {withdrawn: true, householdId, invitationId}};
+      },
+    );
+    return sendMutation(reply, result);
+  });
+
+  app.post(`${API_PREFIX}/households/:householdId/members/:userId/remove`, async (request, reply) => {
+    const householdId = pathId(request, 'householdId');
+    const userId = pathId(request, 'userId');
+    const result = await idempotentMutation(
+      request, repository, config.signingSecret, `households.${householdId}.members.${userId}.remove`,
+      (state, actor) => requireHouseholdRole(state, actor.userId, householdId, 'owner'),
+      (state, actor) => {
+        const current = reviewedAccess(request, state, actor, householdId);
+        const member = current.members.find(m => m.userId === userId);
+        if (!member || member.role === 'owner' || userId === actor.userId) return changedHousehold();
+        const ids = current.invitations.filter(i => i.email === member.email).map(i => i.invitationId);
+        endOffers(state, householdId, ids, userId);
+        state.memberships = state.memberships.filter(m => m.userId !== userId || m.householdId !== householdId);
+        audit(state, actor.userId, 'household.member_removed', {householdId, role: member.role, withdrawn: ids.length});
+        return {statusCode: 200, data: {removed: true, householdId, userId}};
+      },
+    );
+    if (!result.replayed) accessChanged();
+    else if (repository.projectReadOnly(undefined, state => state.memberships.some(m =>
+      m.householdId === householdId && m.userId === userId))) return changedHousehold();
+    return sendMutation(reply, result);
+  });
 
   app.post(
     `${API_PREFIX}/households/:householdId/invitations`,
@@ -2979,6 +3147,7 @@ export async function createControlPlane(
           return {
             statusCode: 201,
             data: {
+              householdId,
               invitationId: invitation.id,
               invitationCode: code,
               expiresAt: invitation.expiresAt,
@@ -2988,6 +3157,20 @@ export async function createControlPlane(
           };
         },
       );
+      if (result.statusCode === 201) {
+        const offer = result.data;
+        const current = repository.projectReadOnly(undefined, state => {
+          const actor = actorFor(request, state, config.signingSecret);
+          requireHouseholdRole(state, actor.userId, householdId, 'owner');
+          return state.invitations.some(i => i.id === offer.invitationId && i.householdId === householdId &&
+            i.createdBy === actor.userId && i.email === offer.email && i.role === offer.role &&
+            i.consumedAt === null && i.expiresAt === offer.expiresAt && Date.parse(i.expiresAt) > Date.now() &&
+            i.codeHash === sha256(offer.invitationCode));
+        });
+        if (!current) return sendMutation(reply, {...result, statusCode: 410, data: invitationRemoved});
+        // Receipts issued before the directory existed omitted the household ID.
+        return sendMutation(reply, {...result, data: {...offer, householdId}});
+      }
       return sendMutation(reply, result);
     },
   );
@@ -3033,6 +3216,7 @@ export async function createControlPlane(
         } else if (!membership) {
           state.memberships.push({
             userId: actor.userId,
+            generation: invitation.id,
             householdId: invitation.householdId,
             role,
           });
@@ -3056,6 +3240,15 @@ export async function createControlPlane(
         };
       },
     );
+    if (!result.replayed) accessChanged();
+    else if (result.statusCode === 200) {
+      const current = repository.projectReadOnly(undefined, state => {
+        const actor = actorFor(request, state, config.signingSecret);
+        return state.memberships.some(m => m.userId === actor.userId &&
+          m.householdId === result.data.householdId && m.role === result.data.role);
+      });
+      if (!current) return sendMutation(reply, {...result, statusCode: 410, data: invitationRemoved});
+    }
     return sendMutation(reply, result);
   });
 
@@ -3177,13 +3370,29 @@ export async function createControlPlane(
 
   function readViewerHome<T>(
     request: FastifyRequest,
-    select: (home: RuntimeHomeRecord, role: HouseholdRole, sessionId: string) => T,
+    select: (home: RuntimeHomeRecord, role: HouseholdRole, sessionId: string, membership: MembershipRecord,
+      pairingExpired: boolean) => T,
   ): T {
     const homeId = pathId(request, 'homeId');
     return repository.projectReadOnly(homeId, state => {
       const {userId, sessionId} = actorFor(request, state, config.signingSecret);
-      const {home, role} = authorizedHome(state, userId, homeId, 'viewer');
-      return select(home, role, sessionId);
+      const {home, role, membership} = authorizedHome(state, userId, homeId, 'viewer');
+      // Persisted pairing is a hint. Derive the last usable deadline even for
+      // properties created before deadlines were included in snapshots.
+      if (home.edge.id === null && home.edge.state === 'pairing') {
+        const now = Date.now();
+        let last = now;
+        for (const offer of state.edgePairings) {
+          if (offer.homeId !== homeId || offer.consumedAt !== null) continue;
+          const deadline = Date.parse(offer.expiresAt);
+          if (deadline > last) last = deadline;
+        }
+        const edge: HomeRecord['edge'] = last === now
+          ? {...home.edge, state: 'unpaired'}
+          : {...home.edge, pairingExpiresAt: new Date(last).toISOString()};
+        return select({...home, edge}, role, sessionId, membership, last === now);
+      }
+      return select(home, role, sessionId, membership, false);
     });
   }
 
@@ -3326,6 +3535,14 @@ export async function createControlPlane(
         };
       },
     );
+    if (result.replayed && !repository.projectReadOnly(homeId, state => {
+      const {userId} = actorFor(request, state, config.signingSecret);
+      const home = requireHomeRole(state, userId, homeId, 'owner');
+      return !home.edge.id && state.edgePairings.some(offer => offer.id === result.data.pairingId &&
+        offer.homeId === homeId && offer.consumedAt === null && Date.parse(offer.expiresAt) > Date.now());
+    })) {
+      throw new HttpError(410, 'pairing_expired', 'This code is no longer available. Refresh the controller and review pairing again.');
+    }
     if (result.event) await eventBus.publish(result.event);
     return sendMutation(reply, result);
   });
@@ -3401,12 +3618,7 @@ export async function createControlPlane(
         },
       );
       if (result.event) await eventBus.publish(result.event);
-      if (releasedEdgeId) {
-        const socket = edgeSockets.get(releasedEdgeId);
-        if (socket) socket.close(4403, 'edge lease released');
-        edgeSockets.delete(releasedEdgeId);
-        readyEdgeSockets.delete(releasedEdgeId);
-      }
+      if (releasedEdgeId) retireWriter(homeId, releasedEdgeId);
       return sendMutation(reply, result);
     },
   );
@@ -4392,6 +4604,61 @@ export async function createControlPlane(
       }),
   );
 
+  app.post(`${API_PREFIX}/homes/:homeId/lights/:lightId/retire`, async (request, reply) => {
+    const homeId = pathId(request, 'homeId');
+    const lightId = pathId(request, 'lightId');
+    const result = await idempotentMutation(
+      request, repository, config.signingSecret,
+      `homes.${homeId}.lights.${lightId}.retire`,
+      (state, actor) => requireHomeRole(state, actor.userId, homeId, 'owner'),
+      (state, actor, home) => {
+        const body = objectBody(request);
+        requireConfigRevision(body, home);
+        if (body.expectedWorldRevision === undefined || body.expectedEdgeId === undefined ||
+            body.expectedEntityId === undefined) {
+          throw new HttpError(428, 'review_required', 'Review the current layout, controller and selected entity.');
+        }
+        checkReview(body.expectedWorldRevision, home.summary.worldRevision, 'World revision');
+        checkReviewedEdge(body.expectedEdgeId, home);
+        const light = home.lights.find(candidate => candidate.id === lightId);
+        if (!light) throw new HttpError(404, 'light_not_found', 'Light not found.');
+        if (!light.entityId || light.entityId !== body.expectedEntityId) {
+          throw new HttpError(409, 'revision_conflict', 'The selected entity changed. Review the light again.');
+        }
+        const {summary, edge, worldConfiguration: world} = home;
+        if (!edge.id || edge.state !== 'online' || !currentLease(home) ||
+            summary.lifecycle !== 'shadow' || summary.appliedLifecycle !== 'shadow' ||
+            summary.lifecycleStatus !== 'applied' || summary.appliedConfigRevision !== summary.configRevision) {
+          throw new HttpError(409, 'shadow_required', 'Wait for the current controller to confirm Shadow and the latest settings.');
+        }
+        if (hasPendingEdgeCommand(state, edge.id, homeId)) {
+          throw new HttpError(409, 'commands_pending', 'Wait for pending controller commands to finish.');
+        }
+        if (light.managed || light.zoneIds.length || light.overrideMode !== 'auto' ||
+            light.overrideId !== undefined || light.overrideUntil !== undefined) {
+          throw new HttpError(409, 'light_in_use', 'Resume Auto, disable management and clear all zone assignments first.');
+        }
+        // Imported models can use the selection ID directly, even after the entity is rebound.
+        if (!world || world.fixtures.some(fixture => fixture.id === light.id || fixture.entityBindingId === light.entityId) ||
+            world.zones.some(zone => zone.fixtureIds.includes(light.id))) {
+          throw new HttpError(409, 'light_referenced',
+            'Remove the old fixture and its zone mappings in the editor, then publish the layout before retiring this light.');
+        }
+        const retired = {lightId, entityId: light.entityId, retired: true};
+        const changed = eventfulHome({...home, summary: {...summary, lifecycleStatus: 'queued'}},
+          'light.changed', retired, {lights: home.lights.filter(row => row.id !== lightId)}, {config: true});
+        replaceHome(state, changed.home);
+        // The ordinary Shadow sync replaces the selection catalog, never the HA device.
+        enqueueEdgeCommand(state, changed.home, 'home.sync', homeSyncPayload(changed.home), requireIdempotencyKey(request));
+        audit(state, actor.userId, 'light.retired', retired, changed.home);
+        return {statusCode: 200, data: {homeId, ...retired, configRevision: changed.home.summary.configRevision},
+          event: changed.event};
+      },
+    );
+    if (result.event) await eventBus.publish(result.event);
+    return sendMutation(reply, result);
+  });
+
   app.post(`${API_PREFIX}/homes/:homeId/lights/:lightId/wall-switch`, (request, reply) =>
     mutateLight(request, reply, 'wall_switch', (light, body) => {
       if (!isAutoReturn(body.returnToAuto) ||
@@ -4504,10 +4771,29 @@ export async function createControlPlane(
         if (!home.edge.id) {
           throw new HttpError(409, 'edge_required', 'Pair an edge before reconciling occupancy.');
         }
-        const receipt = {homeId, sectionId, requestId: requireIdempotencyKey(request),
+        const requestId = requireIdempotencyKey(request);
+        if (findEdgeCommand(state, home.edge.id, requestId)) {
+          throw new HttpError(409, 'idempotency_conflict',
+            'This controller has already received the request. Review the section before trying again.');
+        }
+        const correction: OccupancyCorrection = {
+          correctionId: correctionId(homeId, home.edge.id, requestId), sectionId,
+          requestedCount: count, worldRevision: home.summary.worldRevision, status: 'queued',
+        };
+        const history = [...home.occupancyCorrections ?? []];
+        if (history.length >= correctionHistoryLimit) {
+          const oldest = history.findIndex(item => item.status !== 'queued');
+          if (oldest < 0) {
+            throw new HttpError(409, 'corrections_pending',
+              'Wait for the controller to process pending corrections before sending more.');
+          }
+          history.splice(oldest, 1);
+        }
+        history.push(correction);
+        const receipt = {homeId, sectionId, requestId, correctionId: correction.correctionId,
           requestedCount: count, status: 'queued' as const};
         // Reported occupancy changes only when the edge emits a runtime frame.
-        const changed = eventfulHome(home, 'occupancy.changed', receipt, {});
+        const changed = eventfulHome(home, 'occupancy.changed', correction, {occupancyCorrections: history});
         replaceHome(state, changed.home);
         enqueueEdgeCommand(state, changed.home, 'occupancy.reconcile', {
           sectionId, count,
@@ -4692,6 +4978,13 @@ export async function createControlPlane(
       throw new HttpError(404, 'snapshot_not_found', 'No world snapshot exists.');
     }
     const content = await snapshots.get(home.snapshotDigest);
+    if (home.membership) {
+      // Snapshot I/O can outlast a membership, including a remove and rejoin.
+      await repository.refresh();
+      const current = readableWorldHome(request, repository, homeId, config.signingSecret).membership;
+      if (!current || !sameMembership(home.membership, current))
+        throw new HttpError(403, 'forbidden', 'Refresh property access before reading this world.');
+    }
     if (!content) throw new HttpError(404, 'snapshot_not_found', 'Snapshot is missing.');
     reply.type('application/octet-stream');
     reply.header('ETag', `"${home.snapshotDigest}"`);
@@ -4717,18 +5010,18 @@ export async function createControlPlane(
           Number.isSafeInteger(parsedAfter) && parsedAfter >= 0 ? parsedAfter : 0;
         const protobuf = socket.protocol === LIVE_PROTOBUF_SUBPROTOCOL;
         let streamSequence = afterSequence;
-        const {sequence, snapshot: initial, sessionId} = readViewerHome(request, (home, role, sessionId) => {
+        const {sequence, snapshot: initial, sessionId, grant} = readViewerHome(request, (home, role, sessionId, grant, pairingExpired) => {
           const sequence = home.summary.eventSequence;
-          // Lease expiry is derived at read time, without an artificial event.
-          const expiredAtCursor = sequence === afterSequence && home.edge.id !== null &&
-            effectiveEdge(home.edge).state === 'offline';
+          // Pairing and lease expiry can change the view at the same cursor.
+          const expiredAtCursor = sequence === afterSequence && (pairingExpired ||
+            (home.edge.id !== null && effectiveEdge(home.edge).state === 'offline'));
           const send = expiredAtCursor || (protobuf ? sequence !== afterSequence : sequence > afterSequence);
           const snapshot = !send ? undefined : protobuf
             ? encodeLiveSnapshot(liveSnapshot(home, role))
             : JSON.stringify(toWire({snapshot: runtimeSnapshot(home, role)}));
-          return {sequence, snapshot, sessionId};
+          return {sequence, snapshot, sessionId, grant};
         });
-        trackSession(sessionId, socket);
+        trackSession(sessionId, socket, grant);
         if (protobuf) {
           sendSocketPayload(socket,
             encodeLiveReady(homeId, sequence),
@@ -4766,7 +5059,9 @@ export async function createControlPlane(
               await repository.refresh();
               if (closed || socket.readyState !== socket.OPEN) return;
               // Reauthorize even a duplicate, but don't materialize an unused snapshot.
-              const update = readViewerHome(request, (home, role) => {
+              const update = readViewerHome(request, (home, role, _session, current) => {
+                // A JSON snapshot carries the newly authorized role. Binary snapshots omit it.
+                if (!sameMembership(grant, current, !protobuf)) throw new Error('Property access changed.');
                 if (!protobuf) return JSON.stringify(toWire({snapshot: runtimeSnapshot(home, role)}));
                 if (event.sequence <= streamSequence) return undefined;
                 return liveFrames.encode(home, event, liveSnapshot(home, role), streamSequence);
@@ -4840,14 +5135,14 @@ export async function createControlPlane(
             typeof message.afterSequence === 'number' ? message.afterSequence : 0;
           const replay = repository.project(homeId, state => {
             const actor = actorForToken(accessToken, state, config.signingSecret);
-            const home = requireHomeRole(state, actor.userId, homeId, 'viewer');
+            const {home, membership} = authorizedHome(state, actor.userId, homeId, 'viewer');
             return {
-              sessionId: actor.sessionId,
+              sessionId: actor.sessionId, membership,
               latestSequence: home.summary.eventSequence,
               events: home.events.filter(event => event.sequence > afterSequence),
             };
           });
-          trackSession(replay.sessionId, socket);
+          trackSession(replay.sessionId, socket, replay.membership);
           clearTimeout(timer);
           authenticated = true;
           sendSocketPayload(socket,
@@ -4875,7 +5170,8 @@ export async function createControlPlane(
                 if (closed || socket.readyState !== socket.OPEN) return;
                 repository.projectReadOnly(homeId, state => {
                   const actor = actorForToken(accessToken, state, config.signingSecret);
-                  requireHomeRole(state, actor.userId, homeId, 'viewer');
+                  const {membership} = authorizedHome(state, actor.userId, homeId, 'viewer');
+                  if (!sameMembership(replay.membership, membership)) throw new Error('Property access changed.');
                 });
                 sendSocketPayload(socket, JSON.stringify(toWire(event)));
               });
@@ -4899,13 +5195,17 @@ export async function createControlPlane(
   });
 
   app.addHook('onClose', async () => {
+    stopAccessChecks();
+    await refreshViewers.settled();
     await stopCommandDispatch();
     await commandDispatch.settled();
     for (const socket of edgeSockets.values()) {
       socket.close(1001, 'server shutdown');
     }
     edgeSockets.clear();
-    readyEdgeSockets.clear();
+    readyByHome.clear();
+    joiningByHome.clear();
+    pendingHomes.clear();
     await Promise.all([
       repository.close(),
       eventBus.close(),

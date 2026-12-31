@@ -18,6 +18,15 @@ if ! grep -Fq "package: name='dev.lumensight.mobile' versionCode='$code' version
   echo "Android package identity does not match $version (build $code)." >&2
   exit 1
 fi
+if [[ -n $signer ]]; then
+  grep -Fq "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'" "$private/badging" || {
+    echo 'The signed direct APK is missing Android update support.' >&2
+    exit 1
+  }
+elif grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' "$private/badging"; then
+  echo 'Source and store builds must leave update installation to their distributor.' >&2
+  exit 1
+fi
 # apksigner labels certificates by signer or signing scheme depending on the SDK.
 if [[ -n $signer ]] && { ! grep -Fxq 'Number of signers: 1' "$private/signature" ||
     [[ $(awk '/ certificate SHA-256 digest: / { print $NF }' "$private/signature" | sort -u) != "$signer" ]]; }; then

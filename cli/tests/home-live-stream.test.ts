@@ -310,6 +310,44 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   assert.equal(states.at(-1), 'stopped');
 });
 
+test('a reviewed HTTP refresh at the live cursor preserves the socket and subsequent events', async t => {
+  const base = runtimeSnapshot();
+  const harness = socketHarness();
+  const states: HomeLiveConnectionState[] = [];
+  const snapshots: RuntimeSnapshot[] = [];
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: base.homeId,
+    initialSnapshot: base, accessToken: async () => 'token',
+    fullResync: async () => { throw new Error('No resync required.'); },
+    handlers: {onSnapshot: value => snapshots.push(value), onState: state => states.push(state)},
+    socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  assert.equal(stream.refreshAtCursor(base), undefined, 'the subscription still needs a ready frame');
+  socket.binary(encodeLiveReady(base.homeId, 1));
+  const fresh = {...base, home: {...base.home, name: 'New property name'}};
+  for (const invalid of [runtimeSnapshot(2), runtimeSnapshot(1, 4), runtimeSnapshot(1, 3, 3),
+    {...base, homeId: 'other'}, {...base, home: {...base.home, role: 'viewer' as const}},
+    {...base, edge: {...base.edge, id: 'replacement'}}]) {
+    assert.equal(stream.refreshAtCursor(invalid), undefined);
+  }
+  assert.equal(stream.refreshAtCursor(fresh)?.home.name, fresh.home.name);
+  assert.deepEqual(states, ['connecting', 'live']);
+  assert.equal(harness.connections.length, 1);
+  assert.equal(snapshots.length, 0, 'an HTTP read does not invent a live event');
+  const next = runtimeSnapshot(2);
+  socket.binary(encodeLiveRuntimeEvent(runtimeEvent(next), next));
+  assert.equal(snapshots[0]?.home.name, fresh.home.name, 'HTTP-only fields survive a binary event');
+  assert.equal(snapshots[0]?.eventSequence, 2);
+  assert.equal(stream.refreshAtCursor(base), undefined, 'a late read must not rewind the event cursor');
+  stream.stop();
+  assert.equal(stream.refreshAtCursor(next), undefined);
+});
+
 test('sequence, revision, and home-scope violations force complete resyncs', async t => {
   const harness = socketHarness();
   const snapshots: RuntimeSnapshot[] = [];
@@ -658,6 +696,74 @@ test('failed resync retains HTTP recovery and stop fences its late completion', 
   await tick();
   assert.equal(snapshots.length, 0);
   assert.equal(harness.sockets.length, 1);
+});
+
+test('idle pairing expires at the latest offer and never disconnects a newly paired controller', async t => {
+  const now = Date.parse('2026-07-20T00:00:00Z');
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now});
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1',
+    initialSnapshot: runtimeSnapshot(), accessToken: async () => 'token',
+    fullResync: async () => { throw new Error('No resync required.'); },
+    handlers: {onSnapshot: value => snapshots.push(value)}, socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  socket.binary(encodeLiveReady('home-1', 1));
+  const pending = (sequence: number, timeout: number) => {
+    const base = runtimeSnapshot(sequence);
+    const updated: RuntimeSnapshot = {...base, edge: {...base.edge, id: null, edgeId: '', state: 'pairing',
+      online: false, leaseExpiresAt: null, pairingExpiresAt: new Date(now + timeout).toISOString()}};
+    socket.binary(encodeLiveRuntimeEvent(runtimeEvent(updated), updated));
+  };
+  pending(2, 5_000);
+  pending(3, 12_000);
+  assert.equal(snapshots.at(-1)?.edge.pairingExpiresAt, new Date(now + 12_000).toISOString());
+  t.mock.timers.tick(11_999);
+  assert.equal(snapshots.at(-1)?.edge.state, 'pairing');
+  t.mock.timers.tick(1);
+  assert.equal(snapshots.at(-1)?.edge.state, 'unpaired');
+  assert.equal(snapshots.at(-1)?.edge.pairingExpiresAt, undefined);
+  assert.equal(snapshots.at(-1)?.eventSequence, 3);
+  pending(4, 15_000);
+  const online = runtimeSnapshot(5);
+  socket.binary(encodeLiveRuntimeEvent(runtimeEvent(online), online));
+  t.mock.timers.tick(3_000);
+  assert.equal(snapshots.at(-1)?.edge.state, 'online');
+  assert.equal(snapshots.at(-1)?.edge.pairingExpiresAt, undefined);
+});
+
+test('live correction receipts preserve queue order and never replace a reported headcount', async t => {
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1',
+    initialSnapshot: runtimeSnapshot(), accessToken: async () => 'token',
+    fullResync: async () => { throw new Error('No resync required.'); },
+    handlers: {onSnapshot: value => snapshots.push(value)}, socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  socket.binary(encodeLiveReady('home-1', 1));
+  const report = runtimeSnapshot(2);
+  const section = report.occupancy[0];
+  assert.ok(section);
+  const correction = {sectionId: section.sectionId, requestedCount: section.count + 1, worldRevision: report.worldRevision};
+  const updated: RuntimeSnapshot = {...report, occupancyCorrections: [
+    {...correction, correctionId: 'A'.repeat(43), status: 'rejected'},
+    {...correction, correctionId: 'B'.repeat(43), status: 'queued'},
+  ]};
+  socket.binary(encodeLiveRuntimeEvent(runtimeEvent(updated), updated));
+  assert.deepEqual(snapshots.at(-1)?.occupancyCorrections, updated.occupancyCorrections);
+  assert.equal(snapshots.at(-1)?.occupancy[0]?.count, section.count);
 });
 
 test('an idle viewer expires health and lease independently, without inventing an event or a frame', async t => {

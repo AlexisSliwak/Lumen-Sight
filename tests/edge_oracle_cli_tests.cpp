@@ -114,6 +114,57 @@ void verifyAuthoredSurfaces(
                     + frame);
         }
     }
+    world.surfaces.erase("partition");
+    lumen::SpatialEntity pane;
+    pane.id = "pane";
+    pane.kind = lumen::EntityKind::Window;
+    pane.dynamic = false;
+    pane.closedBounds = {{2.95, 0, 0}, {3.05, 2, 1}};
+    pane.openOffset = {0, 0, 1.5};
+    const auto queryPane = [&] {
+        world.entities[pane.id] = pane;
+        const auto project = directory / "pane.lumenworld";
+        lumen::WorldProjectStore::save(project, lumen::InMemoryWorldStore(world).snapshot());
+        require(runOracle(executable, project, commands, output, errors) == 0,
+            "failed to query authored components");
+        std::ifstream response(output);
+        std::string frame;
+        std::getline(response, frame);
+        return frame;
+    };
+    const auto expectClear = [&] {
+        const auto result = queryPane();
+        require(result.find(R"("rejected":[])") != std::string::npos
+                && result.find(R"("state":"clear")") != std::string::npos
+                && result.find(R"("desired_on":true)") != std::string::npos,
+            "an authored window must transmit eye and camera rays: " + result);
+    };
+    expectClear();
+    pane.parameter = 1;
+    expectClear();
+    pane.parameter = 0;
+    pane.active = false;
+    expectClear();
+    pane.active = true;
+    auto wall = pane;
+    wall.id = "wall";
+    wall.kind = lumen::EntityKind::Furniture;
+    wall.closedBounds = {{3.15, 0, 0}, {3.25, 2, 1}};
+    world.entities.emplace(wall.id, wall);
+    const auto blocked = queryPane();
+    require(blocked.find(R"("blocker_id":"wall")") != std::string::npos
+            && blocked.find(R"("desired_on":false)") != std::string::npos,
+        "a pane cannot cut an opening in an authored wall: " + blocked);
+    world.entities.clear();
+    pane.closedBounds = {{0.95, 0, 0}, {1.05, 2, 1}};
+    expectClear();
+    pane.kind = lumen::EntityKind::Mirror;
+    const auto mirror = queryPane();
+    require(mirror.find("camera_ray_hits_mirror") != std::string::npos
+            && mirror.find(R"("desired_on":false)") != std::string::npos,
+        "mirrors must continue to reject camera rays: " + mirror);
+    world.entities.clear();
+
     const lumen::InMemoryWorldStore store(world);
     const auto alongFloor = lumen::SpatialQuery(store.snapshot()).firstHit(
         {-2, 0, 0}, {0, 0, 0});

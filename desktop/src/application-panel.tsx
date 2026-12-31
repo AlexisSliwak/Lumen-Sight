@@ -69,6 +69,12 @@ export function UpdateBanner({settings, busy, review}: {
       <button className="primary" disabled={saving} onClick={() => change({automaticChecks: true})}>Enable checks</button>
     </div>
   </section>;
+  if (state.outcome) return <section className="update-banner" aria-label="Update result">
+    <RefreshCw size={18}/>
+    <strong className="grow" role="status">{state.outcome}</strong>
+    <button className="icon" aria-label="Dismiss result" disabled={saving}
+      onClick={() => void perform('dismissOutcome')}><X size={16}/></button>
+  </section>;
   if (!state.notification) return null;
   const dismiss = () => void perform('dismiss');
   return <section className="update-banner" aria-label="Software update">
@@ -227,7 +233,7 @@ export function ApplicationPanel({version, settings, act}: {
   const {value, info, phase, checkedAt} = state;
   const channel = runningChannel(version);
   const busy = saving || phase !== 'idle';
-  const lockSettings = saving || phase === 'installing';
+  const lockSettings = saving || phase === 'installing' || phase === 'restarting';
   const offered = info?.state === 'available';
   const downloading = phase === 'installing' || phase === 'downloading';
   const pending = value.channel !== channel;
@@ -262,13 +268,13 @@ export function ApplicationPanel({version, settings, act}: {
             </div>
             <small>{value.channel === 'stable' ? 'Recommended for everyday lighting.' :
               'Preview changes in a separate profile. Use a test property in Shadow.'}</small>
-            {pending && <div className="switch-note">Switch pending · Open a {channelName(value.channel)} build to finish.</div>}
+            {pending && <div className="switch-note">Switch pending · Update and restart to use {channelName(value.channel)}.</div>}
             <div className="version-state" aria-live="polite">
               {phase === 'checking' ? 'Checking GitHub Releases…' :
                 phase === 'verifying' ? 'Verifying the package…' :
                 downloading ? <><progress value={state.progress} max={100} aria-label="Update progress"/>
-                  {state.progress < 100 ? 'Downloading · ' + state.progress + '%' :
-                    phase === 'installing' ? 'Verifying and unpacking…' : 'Verifying installer…'}</> :
+                  {state.progress < 100 ? (phase === 'installing' ? 'Recovery package · ' : 'Downloading · ') + state.progress + '%' :
+                    phase === 'installing' ? 'Checking recovery package…' : 'Verifying installer…'}</> :
                 info?.state === 'blocked' ? <div className="error">v{info.version} · {info.blockedReason}</div> :
                 (state.failure || state.status === cancelledUpdate) && info && !state.ready ?
                   <span className="amber">Last known release · {channelName(info.channel)} v{info.version}</span> :
@@ -281,12 +287,11 @@ export function ApplicationPanel({version, settings, act}: {
             </div>
             {info && info.version !== version && <ReleaseNotes key={info.version} version={info.version} notes={info.notes}/>}
             <div className="row wrap">
-              {phase !== 'idle' ? <button disabled={saving} onClick={() => void perform('cancel')}>Cancel update</button> : <>
+              {phase === 'restarting' ? null : phase !== 'idle' ? <button disabled={saving} onClick={() => void perform('cancel')}>Cancel update</button> : <>
                 {offered && (state.ready ? <>
-                  <button className="primary" disabled={busy} onClick={() => void perform('openInstaller')}>
-                    <ArrowUpRight size={16}/> Open installer</button>
+                  <button className="primary" disabled={busy} onClick={() => void perform('restart')}>
+                    <RefreshCw size={16}/> Update and Restart</button>
                   <button disabled={busy} onClick={() => void perform('later')}>Later</button>
-                  <button className="plain" disabled={busy} onClick={() => void perform('reveal')}>Show file</button>
                 </> : <button className="primary" disabled={busy} onClick={() => void perform('download')}>
                   <Download size={16}/> Download installer</button>)}
                 <button className={offered ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}
@@ -295,8 +300,8 @@ export function ApplicationPanel({version, settings, act}: {
                 <button className="plain" onClick={() => void support('releases')}>Releases <ArrowUpRight size={14}/></button>
               </>}
             </div>
-            {offered && <small>Your system installer handles installation and removal. Keep device protections on.
-              Reopen LumenSight after installing to use the new version.</small>}
+            {offered && <small>Studio verifies the update and a recovery package before closing. Your system may ask for permission.
+              You choose when to restart.</small>}
             <UpdateHistory entries={activity} clear={() => { clearActivity(); setNote(''); }} useInTemplate={() => {
               // Keep the reviewed text stable if another check finishes while the user copies it.
               setNote(activityNote(activity));
@@ -311,9 +316,9 @@ export function ApplicationPanel({version, settings, act}: {
               <button disabled={lockSettings} onClick={() => change({automaticChecks: false})}>Keep checks manual</button>
             </div>}
             <Toggle title={choices.downloads.title} terms="updates installer background" detail={value.automaticChecks
-              ? 'Save verified installers in the background. You choose when to open them.'
+              ? 'Save verified updates in the background. You choose when to restart.'
               : 'Enable automatic checks first. Downloads are off.'}
-              checked={state.automaticDownloads} disabled={saving || !value.automaticChecks}
+              checked={state.automaticDownloads} disabled={lockSettings || !value.automaticChecks}
               onChange={allowed => void perform(allowed ? 'allowDownloads' : 'stopDownloads')}/>
             <details className="release-notes" data-setting="Offline and portable options"
               data-terms="verify local release archive installer checksum">
@@ -321,8 +326,6 @@ export function ApplicationPanel({version, settings, act}: {
               <button className="plain" disabled={busy} onClick={() => void perform('verify')}>
                 <FolderCheck size={16}/> Verify a local release</button>
               <small>Keep the installer or archive, build.json and SHA256SUMS together.</small>
-              {offered && !state.ready && <button className="plain" disabled={busy} onClick={() => void perform('install')}>
-                <Download size={16}/> Save a portable copy</button>}
             </details>
           </div>
         </section>

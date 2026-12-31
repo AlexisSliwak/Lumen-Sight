@@ -871,6 +871,37 @@ test('repeated confirmation keys start only one check and one reconciliation', a
   assert.deepEqual(actions, ['stream:home-1', 'occupancy:home-1:section-hall']);
 });
 
+test('live reconciliation results follow the accepted correction, including after a failed follow-up read', async () => {
+  const {press, frame, stream, control} = await managedDashboard();
+  await press('\r', 'o');
+  const base = runtime(mainHome);
+  const clear = control.clearOccupancy;
+  const correction = {sectionId: 'section-hall', correctionId: 'x'.repeat(43), requestedCount: 0,
+    worldRevision: base.worldRevision};
+  control.clearOccupancy = async (...args) => {
+    const receipt = await clear(...args);
+    control.homeStatus = async () => { throw new Error('Offline'); };
+    return {...receipt, correctionId: correction.correctionId, cleanupWarning: 'Retry key cleanup failed.'};
+  };
+  await press('y');
+  assert.match(frame(), /Reconciliation requested for Hall/);
+  stream().onSnapshot({...base, eventSequence: base.eventSequence + 1, occupancyCorrections: [
+    {...correction, status: 'rejected'},
+    {...correction, correctionId: 'y'.repeat(43), status: 'applied'},
+  ]});
+  await tick();
+  await tick();
+  assert.match(frame(), /Controller rejected the correction to 0/);
+  assert.match(frame(), /Retry key cleanup failed/);
+  assert.match(frame(), /Hall · 1 person/);
+  assert.doesNotMatch(frame(), /Awaiting edge|Controller applied/);
+  stream().onSnapshot({...base, eventSequence: base.eventSequence + 2, occupancyCorrections: []});
+  await tick();
+  await tick();
+  assert.match(frame(), /result unconfirmed/i);
+  assert.doesNotMatch(frame(), /Awaiting edge|Controller applied/);
+});
+
 test('a queued count correction keeps its cleanup warning even if the follow-up read fails', async () => {
   const {press, frame, actions, control} = await managedDashboard();
   await press('\r', 'o');

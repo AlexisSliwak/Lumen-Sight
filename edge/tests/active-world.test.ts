@@ -84,6 +84,44 @@ test('prepared world replacement restores the previous files until committed', a
   }
 });
 
+test('a transient Windows lock on the staged world cannot lose the previous project', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-active-lock-'));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const source = join(directory, 'seed');
+  mkdirSync(source);
+  writeFileSync(join(source, 'marker'), 'prior');
+  const target = await materializeActiveWorld(directory, 'home', source);
+  writeFileSync(join(source, 'marker'), 'new');
+  const original = filesystem.rename;
+  let locked = true;
+  let permanent = false;
+  const rename = t.mock.method(filesystem, 'rename', async (...paths: Parameters<typeof original>) => {
+    if ((locked || permanent) && String(paths[0]).includes('.next-')) {
+      locked = false;
+      throw Object.assign(new Error('Synthetic reader lock'), {code: 'EPERM'});
+    }
+    await original(...paths);
+  });
+  syncBuiltinESMExports();
+  try {
+    const replacement = prepareActiveWorld(directory, 'home', source);
+    if (process.platform === 'win32') {
+      const prepared = await replacement;
+      assert.equal(readFileSync(join(target, 'marker'), 'utf8'), 'new');
+      await prepared.rollback();
+    } else {
+      await assert.rejects(replacement, /Synthetic reader lock/u);
+    }
+    permanent = true;
+    await assert.rejects(prepareActiveWorld(directory, 'home', source), /Synthetic reader lock/u);
+    assert.equal(readFileSync(join(target, 'marker'), 'utf8'), 'prior');
+    assert.equal(readdirSync(join(directory, 'active-worlds')).length, 1);
+  } finally {
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('a partial world copy leaves the active world intact and a retry can replace it', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-active-partial-copy-'));
   t.after(() => rmSync(directory, {recursive: true, force: true}));

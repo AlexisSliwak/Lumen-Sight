@@ -294,6 +294,8 @@ struct DesktopWorkspace::State {
     JsonValue page;
     JsonValue settings;
     bool launched{};
+    bool confirmingRestart{};
+    bool restartAccepted{};
     bool refreshing{};
     std::optional<std::string> queued;
     Clock::time_point refreshAt{};
@@ -354,7 +356,7 @@ struct DesktopWorkspace::State {
 
     void send(const std::string& key, const std::string& target = "",
               const JsonValue* inlineLogin = nullptr, bool background = false) {
-        if (result.valid() && (background || !refreshing || queued)) return;
+        if (confirmingRestart || (result.valid() && (background || !refreshing || queued))) return;
         std::string request = "{\"key\":" + quoteJsonString(key) + ",\"target\":" + quoteJsonString(target)
             + ",\"home\":" + quoteJsonString(home) + ",\"fields\":{";
         bool first = true;
@@ -395,6 +397,10 @@ struct DesktopWorkspace::State {
     }
 
     void receive(JsonValue response) {
+        if (confirmingRestart) {
+            confirmingRestart = false;
+            restartAccepted = flag(response, "background") && flag(response, "restart");
+        }
         if (const auto* preferences = member(response, "settings")) {
             settings = *preferences;
             refreshAt = Clock::now() + (flag(settings, "checking")
@@ -463,9 +469,9 @@ struct DesktopWorkspace::State {
         page = std::move(response);
         refreshFilter();
         setupDeadline.reset();
-        if (const auto* field = member(page, "expiresAtMs")) {
+        if (const auto* field = member(page, "expiresAtMs"); field || member(page, "invitationFor")) {
             // Translate the server deadline once, then limit private display time monotonically.
-            const auto* until = std::get_if<double>(&field->value);
+            const auto* until = field ? std::get_if<double>(&field->value) : nullptr;
             const std::chrono::duration<double, std::milli> now = std::chrono::system_clock::now().time_since_epoch();
             const auto remaining = std::clamp(until ? *until - now.count() : 0.0, 0.0, 600'000.0);
             setupDeadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(remaining));
@@ -488,6 +494,20 @@ struct DesktopWorkspace::State {
         auto& content = *page.object();
         content.erase("actions");
         content.erase("expiresAtMs");
+        if (member(page, "invitationFor")) {
+            const auto household = str(page, "invitationFor");
+            content.erase("invitationFor");
+            retry.reset();
+            content["title"].value = std::string("Invitation code closed");
+            content["description"].value = std::string(
+                "Check household access before sending a new invitation. Closing this page does not withdraw an offer.");
+            JsonValue::Object link;
+            link["key"].value = std::string(household.empty() ? "identity" : "householdAccess");
+            link["label"].value = std::string(household.empty() ? "Account details" : "Manage access");
+            if (!household.empty()) link["target"].value = household;
+            content["actions"].value = JsonValue::Array{{std::move(link)}};
+            return;
+        }
         if (content.erase("pairingFor")) {
             content["title"].value = std::string("Pairing code closed");
             content["description"].value = std::string(
@@ -512,6 +532,7 @@ struct DesktopWorkspace::State {
             try {
                 receive(result.get());
             } catch (const std::exception& failure) {
+                confirmingRestart = false;
                 if (queued && form) openForm = true;
                 dropQueued();
                 if (refreshing) {
@@ -787,6 +808,25 @@ struct DesktopWorkspace::State {
         return !result.valid() && watchingLiveStatus() && Clock::now() >= nextLiveRefresh;
     }
 
+    [[nodiscard]] bool restartSafe(bool layoutReady) const {
+        return layoutReady && visible && str(page, "title") == "Settings"
+            && !form && !openForm && !retry && !queued && !setupDeadline;
+    }
+
+    bool requestUpdateClose(bool layoutReady) {
+        if (restartAccepted) {
+            restartAccepted = false;
+            return true;
+        }
+        if (!result.valid() && !confirmingRestart && backgroundError.empty() && flag(settings, "restartReady")) {
+            // The operator may have edited a layout or opened a form during the download.
+            const bool ready = restartSafe(layoutReady);
+            send(ready ? "restartReady" : "restartLater", "", nullptr, true);
+            confirmingRestart = ready;
+        }
+        return false;
+    }
+
     bool notices(float scale) {
         poll();
         if (!launched && !result.valid()) {
@@ -803,7 +843,8 @@ struct DesktopWorkspace::State {
         }
         const bool ask = flag(settings, "ask");
         if (visible && !ask && str(page, "title") == "Settings") return false;
-        const auto notice = str(settings, "notice");
+        const auto outcome = str(settings, "outcome");
+        const auto notice = outcome.empty() ? str(settings, "notice") : outcome;
         const auto warning = str(settings, "warning");
         if (form || (!ask && notice.empty() && warning.empty())) return false;
         const ImGuiViewport* display = ImGui::GetMainViewport();
@@ -815,7 +856,8 @@ struct DesktopWorkspace::State {
             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing);
         ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s",
-            ask ? "Check for updates automatically?" : notice.c_str());
+            ask ? "Check for updates automatically?" : "Software update");
+        if (!ask) paragraph(notice);
         paragraph(warning);
         ImGui::BeginDisabled(result.valid());
         bool review = false;
@@ -827,15 +869,13 @@ struct DesktopWorkspace::State {
             ImGui::SameLine();
             if (ImGui::Button("Only check manually")) send("decline", "", nullptr, true);
         } else {
-            if (editor_ui::primaryButton("Review update")) {
+            if (editor_ui::primaryButton(notice.empty() || !outcome.empty() ? "Open Settings" : "Review update")) {
                 started = true;
                 send("settings");
                 review = true;
             }
-            if (!notice.empty()) {
-                ImGui::SameLine();
-                if (ImGui::Button("Dismiss")) send("dismiss", "", nullptr, true);
-            }
+            ImGui::SameLine();
+            if (ImGui::Button("Dismiss")) send("dismiss", "", nullptr, true);
         }
         ImGui::EndDisabled();
         ImGui::End();
@@ -1216,6 +1256,16 @@ bool DesktopWorkspace::checkFormRecovery() {
     const auto failure = parse(R"({"failed":true,"description":"Check point 3","endpoint":"local","signedIn":true,"home":"a","role":"owner","revision":2})");
     const auto action = parse(R"({"key":"calibrate","target":"iris","fields":[{"key":"points","kind":"multiline"},{"key":"token","kind":"secret"}]})");
     State state;
+    state.visible = true;
+    state.receive(parse(R"({"title":"Settings","restart":true})"));
+    if (state.requestUpdateClose(true) || !state.restartSafe(true) || state.restartSafe(false)) return false;
+    state.form = action;
+    if (state.restartSafe(true)) return false;
+    state.form.reset();
+    state.confirmingRestart = true;
+    state.receive(parse(R"({"background":true,"restart":true})"));
+    if (!state.requestUpdateClose(true) || state.requestUpdateClose(true)) return false;
+    state.visible = false;
     state.receive(parse(R"({"title":"Approve this computer","description":"CODE","actions":[{"key":"deviceComplete"}],"endpoint":"local"})"));
     state.receive(parse(R"({"failed":true,"description":"Pending","retry":{"key":"deviceComplete"},"endpoint":"local"})"));
     if (str(state.page, "description") != "CODE" || !state.retry || state.error != "Pending") return false;
@@ -1384,6 +1434,34 @@ bool DesktopWorkspace::checkFormRecovery() {
         if (!hidden() || str(state.page, "title") != "Pairing code closed"
             || member(state.page, "pairingFor") || member(state.page, "expiresAtMs")) return false;
     }
+    auto invitation = parse(R"({"title":"Invitation","description":"private offer","expiresAtMs":4102444800000,
+        "invitationFor":"family","home":"house","actions":[{"key":"inviteOwner"}]})");
+    const auto offerClosed = [&](const char* key, const char* label, const char* target) {
+        const auto& links = list(state.page, "actions");
+        return str(state.page, "title") == "Invitation code closed"
+            && str(state.page, "description").find("private offer") == std::string::npos
+            && !member(state.page, "invitationFor") && !member(state.page, "expiresAtMs")
+            && links.size() == 1 && str(links.front(), "key") == key
+            && str(links.front(), "label") == label && str(links.front(), "target") == target;
+    };
+    state.receive(invitation);
+    state.poll();
+    if (str(state.page, "description") != "private offer" || !state.setupDeadline) return false;
+    state.setupDeadline = Clock::now();
+    state.poll();
+    if (!offerClosed("householdAccess", "Manage access", "family")) return false;
+    state.receive(invitation);
+    state.leaveWorkspace();
+    if (!offerClosed("householdAccess", "Manage access", "family")) return false;
+    (*invitation.object())["expiresAtMs"].value = 1.0;
+    state.receive(invitation);
+    state.poll();
+    if (!offerClosed("householdAccess", "Manage access", "family")) return false;
+    (*invitation.object())["invitationFor"].value = std::string{};
+    invitation.object()->erase("expiresAtMs");
+    state.receive(invitation);
+    state.poll();
+    if (!offerClosed("identity", "Account details", "")) return false;
     const auto fresh = parse(R"({"title":"Authenticator","description":"private setup","expiresAtMs":4102444800000})");
     state.receive(fresh);
     state.poll();
@@ -1405,10 +1483,14 @@ void DesktopWorkspace::focusSearch() {
     else if (!state_->form && state_->canFilter() &&
              !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) state_->focusFilter = true;
 }
-void DesktopWorkspace::checkInstallation() { state_->started = true; state_->send("doctor"); }
+void DesktopWorkspace::checkInstallation(bool startupOnly) {
+    state_->started = true;
+    state_->send(startupOnly ? "checkStartup" : "doctor");
+}
 bool DesktopWorkspace::checkingInstallation() const { return state_->result.valid(); }
 bool DesktopWorkspace::installationHealthy() const { return flag(state_->page, "healthy"); }
 bool DesktopWorkspace::drawNotices(float scale) { return state_->notices(scale); }
+bool DesktopWorkspace::requestUpdateClose(bool layoutReady) { return state_->requestUpdateClose(layoutReady); }
 bool DesktopWorkspace::draw(float scale, bool resumeLayout, bool connect) {
     return state_->draw(scale, resumeLayout, connect);
 }

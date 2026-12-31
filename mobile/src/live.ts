@@ -56,6 +56,7 @@ export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): 
       id: v.edge.edgeId,
       observed_at_unix_ms: v.edge.observedAtUnixMs,
       lease_expires_at: v.edge.leaseExpiresAtUnixMs,
+      pairing_expires_at: v.edge.pairingExpiresAtUnixMs,
       online: v.edge.connected,
       state: v.edge.diagnostic || (v.edge.connected ? 'online' : 'offline'),
     },
@@ -109,6 +110,7 @@ export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): 
         last_reason: l.lastReason,
       };
     }),
+    occupancy_corrections: v.occupancyCorrections,
     occupancy: v.occupancy.map((s) => ({
       section_id: s.sectionId,
       name: s.name,
@@ -174,6 +176,8 @@ export function acceptFrame(data: unknown, current: Runtime): Runtime | null {
   if (envelope.sequence === current.eventSequence) {
     if (snapshot.worldRevision !== current.worldRevision || snapshot.configRevision !== current.configRevision)
       throw new Error('Configuration changed without a new event.');
+    if (current.edge.state === 'pairing' && snapshot.edge.state === 'unpaired' &&
+        !current.edge.id && !snapshot.edge.id && !snapshot.edge.online) return {...current, edge: snapshot.edge};
     if ((snapshot.edge.expiresAt ?? 0) <= (current.edge.expiresAt ?? 0)) return null;
     return {...current, edge: snapshot.edge};
   }

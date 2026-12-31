@@ -57,6 +57,7 @@ struct EditorSceneTriangle {
 };
 
 enum class EditorCameraHealth {
+    Unknown,
     Discovering,
     Connecting,
     Online,
@@ -98,7 +99,7 @@ struct EditorSightFrame {
 struct EditorLiveCameraState {
     std::string id;
     std::string displayName;
-    EditorCameraHealth health{EditorCameraHealth::Offline};
+    EditorCameraHealth health{EditorCameraHealth::Unknown};
     bool calibrated{};
     std::optional<double> reprojectionErrorPixels;
     std::optional<bool> cloudInferenceEnabled;
@@ -140,6 +141,17 @@ struct EditorLiveLightState {
     ActivationReason lastReason{ActivationReason::None};
     // Transport supplied display value. The editor never reads wall-clock time.
     std::string observedAt;
+    std::string entityId{};
+};
+
+struct EditorPropertyLight {
+    std::string homeId;
+    std::uint64_t configRevision{};
+    std::string id;
+    std::string entityId;
+    std::string displayName;
+
+    bool operator==(const EditorPropertyLight&) const = default;
 };
 
 // Runtime state is intentionally separate from SpatialWorld. Instances are
@@ -316,6 +328,7 @@ public:
     [[nodiscard]] bool dirty() const;
     [[nodiscard]] bool isRecoveredDraft() const { return !savedWorld_; }
     [[nodiscard]] std::string layoutName() const;
+    [[nodiscard]] std::string layoutStatus() const;
     [[nodiscard]] std::string windowTitle() const;
     [[nodiscard]] const std::string& lastError() const;
 
@@ -327,6 +340,12 @@ public:
         managedTarget() const;
     [[nodiscard]] bool readOnly() const;
     [[nodiscard]] bool runtimeResyncRequired() const;
+    // A retained snapshot can remain readable after its source goes away.
+    [[nodiscard]] bool runtimeCurrent() const;
+    [[nodiscard]] std::string nextLightFixtureId() const;
+    [[nodiscard]] std::optional<std::vector<EditorPropertyLight>> propertyLightsFor(
+        const std::string& fixtureId) const;
+    void bindPropertyLight(const std::string& fixtureId, const EditorPropertyLight& choice);
     [[nodiscard]] std::shared_ptr<const EditorLiveRuntimeSnapshot>
         liveRuntime() const;
     // Transport adapters enqueue decoded protocol-v2 messages onto the editor
@@ -453,6 +472,7 @@ private:
     std::optional<std::uint64_t> cloudSequence_;
     std::optional<std::uint64_t> edgeSequence_;
     bool runtimeResyncRequired_{};
+    bool runtimeTransportInterrupted_{};
     bool managedWorldReloadRequired_{};
     bool managedAccessRejected_{};
     std::optional<std::uint64_t> managedBaseRevision_;

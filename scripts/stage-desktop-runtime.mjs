@@ -2,6 +2,7 @@ import {execSync} from 'node:child_process';
 import {appendFile, readFile, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {dataFormats} from '../shared/releases.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const destination = join(root, 'outputs', 'desktop-runtime');
@@ -26,6 +27,7 @@ const deployed = JSON.parse(await readFile(join(destination, 'package.json'), 'u
 // its release version here. Keep the deploy importer's identity build-only.
 await writeFile(join(destination, 'package.json'), JSON.stringify({
   name: app.name, version: app.version, private: true, type: app.type,
+  desktopFormat: dataFormats.desktop, platform: process.platform, arch: process.arch,
   engines: app.engines, dependencies: deployed.dependencies,
   optionalDependencies: deployed.optionalDependencies,
 }, null, 2) + '\n');

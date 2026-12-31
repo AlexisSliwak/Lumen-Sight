@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Only the separately signed GitHub APK can ask Android to update itself. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <application>
+        <meta-data android:name="dev.lumensight.mobile.DATA_FORMAT" android:value="${lumenMobileFormat}" />
+        <receiver android:name=".UpdateReceiver" android:exported="false" />
+    </application>
+</manifest>

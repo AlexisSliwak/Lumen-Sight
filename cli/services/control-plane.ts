@@ -1,4 +1,4 @@
-import {fetchBoundedBytes, fetchBoundedText} from './bounded-http.js';
+import {fetchBoundedBytes, fetchBoundedText, TransportError} from './bounded-http.js';
 import {createHash, randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {matchesLightMode, type AutoReturn, type ReviewedOverride} from '../../shared/light-overrides.js';
@@ -18,8 +18,10 @@ import type {
   OccupancyReconciliationReceipt,
 } from '../../shared/contracts.js';
 import {parseAccount, parseAuthenticatorReplaced, parseAuthenticatorReplacement, parseAuthenticatorReplacementStatus,
-  parseAuthenticatorSetup, personalExport, type AccountOverview} from '../../shared/account.js';
-import {parseOccupancyReceipt} from '../../shared/occupancy.js';
+  parseAuthenticatorSetup, parseAcceptedInvitation, parseHouseholdAccess, parseInvitationWithdrawn, parseIssuedInvitation,
+  parseMemberRemoved, personalExport, type AccountHousehold, type AccountOverview} from '../../shared/account.js';
+import {confirmRetiredSelection, type RetirementReview} from '../../shared/light-selection.js';
+import {parseOccupancyCorrections, parseOccupancyReceipt} from '../../shared/occupancy.js';
 import {activationExamples} from '../../shared/activation.js';
 import {observeFreshness} from './live-freshness.js';
 import {decodePlan, decodeSight, type RoomPlan, type SightReport} from './room-plan.js';
@@ -38,6 +40,8 @@ import {
   UnreadableSessionError,
   type CliSession,
   type LocalEdgeSessionBinding,
+  type LocalPauseGrant,
+  type SessionUpdateOptions,
 } from './session-store.js';
 
 const API_PREFIX = '/api/v2';
@@ -78,6 +82,11 @@ export class ControlPlaneError extends Error {
   }
 }
 
+export function temporaryReadFailure(error: unknown): error is Error {
+  return error instanceof TransportError || (error instanceof ControlPlaneError &&
+    [408, 429, 500, 502, 503, 504].includes(error.statusCode));
+}
+
 class LocalRevisionConflict extends ControlPlaneError {
   constructor(readonly current: unknown) {
     super(409, 'revision_conflict', 'The local configuration changed. Review its current revision.');
@@ -100,6 +109,55 @@ export interface DeviceAuthorization {
 export interface LocalEdgeBinding {
   readonly homeId: string;
   readonly endpoint: string;
+}
+
+export type LocalPauseTarget = LocalPauseGrant & {readonly generation: string; readonly origin: string};
+
+function sameBinding(a: LocalEdgeSessionBinding | undefined, b: LocalEdgeSessionBinding) {
+  return a?.generation === b.generation && a?.endpoint === b.endpoint && a.token === b.token;
+}
+
+function boundHomes(session: CliSession) {
+  return Object.keys({...session.localEdges, ...session.pendingBindings});
+}
+
+function bindingGenerations(session: CliSession, ids: readonly string[]) {
+  return ids.flatMap(id => {
+    const binding = session.localEdges?.[id];
+    return [binding?.pause ? binding.generation : undefined, session.pendingBindings?.[id]];
+  }).filter(id => id !== undefined);
+}
+
+function ownerGrant(session: CliSession, snapshot: RuntimeSnapshot): LocalPauseGrant | undefined {
+  const {homeId, home, edge, eventSequence} = snapshot;
+  if (!session.authGeneration || !session.tokens || !homeId || home.id !== homeId || edge.homeId !== homeId ||
+      home.role !== 'owner' || typeof home.name !== 'string' || !home.name.trim() ||
+      typeof home.householdId !== 'string' || !home.householdId ||
+      typeof edge.id !== 'string' || !edge.id.trim() ||
+      !Number.isSafeInteger(eventSequence) || eventSequence < 0 || eventSequence !== home.eventSequence) return;
+  return {login: session.authGeneration, coordinator: session.endpoint, homeId, householdId: home.householdId,
+    edgeId: edge.id, name: home.name, eventSequence};
+}
+
+function pauseTarget(session: CliSession, homeId: string): LocalPauseTarget | undefined {
+  const binding = session.localEdges?.[homeId];
+  const grant = binding?.pause;
+  // Losing the coordinator must not force access-token renewal. The outer
+  // sign-in lifetime bounds recovery and an observed denial ends it earlier.
+  if (!grant || !binding.generation || !session.tokens ||
+      !(Date.parse(session.tokens.refreshTokenExpiresAt) > Date.now()) ||
+      grant.login !== session.authGeneration || grant.coordinator !== session.endpoint || grant.homeId !== homeId) return;
+  return {...grant, generation: binding.generation, origin: binding.endpoint};
+}
+
+function assertPauseTarget(session: CliSession, expected: LocalPauseTarget) {
+  const current = pauseTarget(session, expected.homeId);
+  if (!current || current.generation !== expected.generation || current.login !== expected.login ||
+      current.coordinator !== expected.coordinator || current.edgeId !== expected.edgeId || current.origin !== expected.origin ||
+      current.householdId !== expected.householdId) {
+    throw new ControlPlaneError(409, 'local_access_changed',
+      'Local access changed. Reopen Properties and check the controller before reviewing a pause.');
+  }
 }
 
 export interface MobilePairing {
@@ -368,6 +426,13 @@ function normalizedLocalEdgeEndpoint(endpoint: string): string {
   return parsed.origin;
 }
 
+function needsSharedAddress(endpoint: string) {
+  // URL canonicalizes short IPv4 addresses and maps IPv6 to its compressed form.
+  const host = new URL(endpoint).hostname.replace(/\.$/u, '');
+  return ['localhost', '0.0.0.0', '[::]', '[::1]', '[::ffff:0:0]'].includes(host) || host.endsWith('.localhost') ||
+    /^127\.\d+\.\d+\.\d+$/u.test(host) || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/u.test(host);
+}
+
 function normalizedLocalEdgeToken(token: string): string {
   const value = token.trim();
   if (
@@ -426,9 +491,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
   #propertyLogin: LoginIdentity | undefined;
+  readonly #unreachable = new WeakMap<TransportError, LoginIdentity>();
+  #lastBindingCheck: {homeId: string; generation: string | undefined; until: number} | undefined;
   readonly #deviceRequests = new WeakMap<DeviceAuthorization, LoginIdentity>();
   #replacement: {id: string; authGeneration: string | undefined} | undefined;
-  #deletedSession: Pick<CliSession, 'endpoint' | 'authGeneration'> | undefined;
+  #deletedSession: (Pick<CliSession, 'endpoint' | 'authGeneration'> & {retired: readonly string[]}) | undefined;
 
   constructor(options: {
     readonly endpoint: string;
@@ -451,7 +518,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     const deleted = this.#deletedSession;
     if (!deleted) return;
     try {
-      await this.#sessions.clearIfCurrent(deleted);
+      await this.#sessions.clearIfCurrent(deleted, deleted.retired);
       if (this.#deletedSession === deleted) this.#deletedSession = undefined;
     } catch {
       throw new Error('Account deleted. Unlock the credential store and reopen Account to remove local credentials.');
@@ -485,15 +552,67 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return session;
   }
 
-  #updateSession(update: (session: CliSession) => CliSession, resetCorruptMetadata = false) {
-    return this.#updateStoredSession(saved => update(this.#forEndpoint(saved)), resetCorruptMetadata);
+  #updateSession(update: (session: CliSession) => CliSession, options: SessionUpdateOptions = {}) {
+    return this.#updateStoredSession(saved => update(this.#forEndpoint(saved)), options);
   }
 
-  #updateStoredSession(update: (saved: CliSession) => CliSession, resetCorruptMetadata = false) {
+  #updateStoredSession(update: (saved: CliSession) => CliSession, options: SessionUpdateOptions = {}) {
     const result = this.#sessionChanges.then(() =>
-      this.#sessions.update(this.endpoint, update, {resetCorruptMetadata}));
+      this.#sessions.update(this.endpoint, update, options));
     this.#sessionChanges = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  // A denial learned by another Studio window must also fence a pending
+  // offline review. Merge only the affected bindings of this exact login.
+  async #retireBindings(session: CliSession, ids: readonly string[], remove = false) {
+    const affected = ids.filter(id => session.pendingBindings?.[id] ||
+      (session.localEdges?.[id] && (remove || session.localEdges[id].pause !== null)));
+    if (!affected.length) return session;
+    return this.#updateSession(current => {
+      assertSessionIdentity(current, session);
+      const localEdges = {...current.localEdges};
+      const pendingBindings = {...current.pendingBindings};
+      for (const id of affected) {
+        if (pendingBindings[id] === session.pendingBindings?.[id]) delete pendingBindings[id];
+        const prior = session.localEdges?.[id];
+        const binding = localEdges[id];
+        if (!prior || !binding || !sameBinding(binding, prior)) continue;
+        if (remove) delete localEdges[id];
+        else localEdges[id] = {...binding, generation:randomUUID(), pause:null};
+      }
+      return {...current, localEdges, pendingBindings};
+    }, {denyOnStorageFailure: bindingGenerations(session, affected)});
+  }
+
+  async #checkDenial(session: CliSession, path: string, status: number, code?: string) {
+    if (!session.localEdges && !session.pendingBindings) return;
+    if ((status === 401 && (code === 'account_disabled' || code === 'session_revoked')) ||
+        (status === 403 && path === '/homes')) {
+      await this.#retireBindings(session, boundHomes(session));
+      return;
+    }
+    const home = /^\/homes\/([^/]+)/u.exec(path)?.[1];
+    if (home && (status === 403 || (status === 404 && code === 'home_not_found'))) {
+      const inaccessible = path === '/homes/' + home || path === '/homes/' + home + '/runtime';
+      await this.#retireBindings(session, [decodeURIComponent(home)], inaccessible || code === 'home_not_found');
+    }
+  }
+
+  async #checkLocalDenial(binding: LocalEdgeSessionBinding, status: number, code?: unknown) {
+    if (!binding.pause || (status !== 401 && status !== 403 && code !== 'controller_changed')) return;
+    const session = await this.#session();
+    const id = binding.pause.homeId;
+    if (sameBinding(session.localEdges?.[id], binding)) await this.#retireBindings(session, [id]);
+  }
+
+  async #propertyRead<T>(path: string, session: CliSession) {
+    try {
+      return await this.#request<T>(path, {}, undefined, session);
+    } catch (error) {
+      if (error instanceof TransportError) this.#unreachable.set(error, loginIdentity(session));
+      throw error;
+    }
   }
 
   async #refresh(session: CliSession): Promise<CliSession> {
@@ -539,7 +658,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           throw new ControlPlaneError(409, 'token_rotated', 'The session was renewed. Retry the request.');
         }
         return {endpoint: this.endpoint, authGeneration: randomUUID()};
-      });
+      }, {denyOnStorageFailure: bindingGenerations(session, boundHomes(session))});
     } catch (error) {
       if (error instanceof ControlPlaneError) throw error;
       throw new ControlPlaneError(401, 'session_cleanup_failed',
@@ -620,12 +739,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       const next = options.method && options.method !== 'GET'
         ? 'The result is unconfirmed. Check the current state before submitting again.'
         : 'Retry when you’re connected.';
-      throw new Error('Could not reach the coordinator. Check your connection and server address. ' + next);
+      throw new TransportError('Could not reach the coordinator. Check your connection and server address. ' + next);
     });
     let decoded: unknown;
     try {
       decoded = raw.length > 0 ? fromWire(JSON.parse(raw) as unknown) : undefined;
     } catch {
+      if (authenticated) await this.#checkDenial(session, path, response.status);
       throw new ControlPlaneError(
         response.status,
         'invalid_response',
@@ -645,6 +765,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         typeof error?.message === 'string'
           ? error.message
           : `Control plane request failed (${response.status}).`;
+      if (authenticated) await this.#checkDenial(session, path, response.status, code);
       if (
         response.status === 401 && code !== 'invalid_invitation' &&
         authenticated &&
@@ -671,6 +792,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         : [];
       throw new ControlPlaneError(response.status, code,
         reasons.length ? `${message}\n${reasons.map(item => item.replaceAll('_', ' ')).join('\n')}` : message);
+    }
+    if ((session.localEdges || session.pendingBindings) && decoded && typeof decoded === 'object' &&
+        'id' in decoded && typeof decoded.id === 'string' && path === '/homes/' + decoded.id &&
+        (('role' in decoded && decoded.role !== 'owner') ||
+          ('householdId' in decoded && session.localEdges?.[decoded.id]?.pause &&
+            decoded.householdId !== session.localEdges[decoded.id]?.pause?.householdId))) {
+      await this.#retireBindings(session, [decoded.id]);
     }
     return decoded as T;
   }
@@ -717,6 +845,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     try {
       decoded = raw.length > 0 ? fromWire(JSON.parse(raw) as unknown) : undefined;
     } catch {
+      await this.#checkLocalDenial(binding, response.status);
       throw new ControlPlaneError(
         response.status,
         'invalid_local_edge_response',
@@ -726,6 +855,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     if (!response.ok) {
       const error = decoded && typeof decoded === 'object' && 'error' in decoded &&
         decoded.error && typeof decoded.error === 'object' && 'code' in decoded.error ? decoded.error : undefined;
+      await this.#checkLocalDenial(binding, response.status, error?.code);
       if (response.status === 409 && error?.code === 'revision_conflict' && 'current' in error) {
         throw new LocalRevisionConflict(error.current);
       }
@@ -784,7 +914,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     minimum: 'owner' | 'manager',
     session?: CliSession,
   ): Promise<HomeSummary> {
+    if (session && !session.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
     const home = await this.#request<HomeSummary>(`/homes/${homeId}`, {}, session);
+    if (home.id !== homeId) throw new Error('The response belongs to another property.');
     const rank = home.role === 'owner' ? 3 : home.role === 'manager' ? 2 : 1;
     const required = minimum === 'owner' ? 3 : 2;
     if (rank < required) {
@@ -1080,7 +1212,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     await this.#updateSession(current => {
       departing = current;
       return {endpoint: this.endpoint, authGeneration: randomUUID()};
-    }, true);
+    }, {resetCorruptMetadata: true});
     const removed = departing?.tokens;
     if (!removed) return;
     let status = 0;
@@ -1108,7 +1240,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async account(): Promise<AccountOverview> {
-    return parseAccount(await this.#request('/auth/account'));
+    const session = await this.#session();
+    const account = parseAccount(await this.#request('/auth/account', {}, undefined, session));
+    if (session.localEdges || session.pendingBindings) {
+      const owned = new Set(account.households.filter(h => h.role === 'owner').flatMap(h => h.properties.map(p => p.id)));
+      await this.#retireBindings(session, boundHomes(session).filter(id => !owned.has(id)));
+    }
+    return account;
   }
 
   async exportAccount(review: string): Promise<string> {
@@ -1127,29 +1265,44 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
-  async inviteOwner(householdId: string, email: string): Promise<string> {
+  async inviteMember(householdId: string, email: string, role: AccountHousehold['role']) {
     const recipient = email.trim().toLowerCase();
     return this.#postWithReceipt('/households/' + encodeURIComponent(householdId) + '/invitations',
-      {email: recipient, role: 'owner'}, invitation => {
-        if (!invitation || typeof invitation !== 'object' || !('invitationCode' in invitation) ||
-            typeof invitation.invitationCode !== 'string' || !invitation.invitationCode.trim() ||
-            !('email' in invitation) || invitation.email !== recipient ||
-            !('role' in invitation) || invitation.role !== 'owner') {
-          throw new Error('The invitation was not confirmed. Review the household before retrying.');
-        }
-        return invitation.invitationCode;
-      });
+      {email: recipient, role}, value => parseIssuedInvitation(value, householdId, recipient, role));
   }
 
-  async acceptInvitation(invitationCode: string): Promise<void> {
+  async acceptInvitation(invitationCode: string) {
     return this.#postWithReceipt('/invitations/accept',
-      {invitationCode: invitationCode.trim(), acceptOwnership: true}, result => {
-        if (!result || typeof result !== 'object' || !('householdId' in result) ||
-            typeof result.householdId !== 'string' || !result.householdId.trim() ||
-            !('role' in result) || (result.role !== 'owner' && result.role !== 'manager' && result.role !== 'viewer')) {
-          throw new Error('Refresh your account to check whether the invitation was accepted.');
-        }
-      });
+      {invitationCode: invitationCode.trim(), acceptOwnership: true}, parseAcceptedInvitation);
+  }
+
+  async householdAccess(householdId: string) {
+    const session = await this.#session();
+    const access = parseHouseholdAccess(await this.#request(
+      '/households/' + encodeURIComponent(householdId) + '/access', {}, session), householdId);
+    assertSessionIdentity(await this.#session(), session);
+    return access;
+  }
+
+  async withdrawInvitation(householdId: string, invitationId: string, review: string) {
+    return this.#postWithReceipt('/households/' + encodeURIComponent(householdId) +
+      '/invitations/' + encodeURIComponent(invitationId) + '/withdraw', {review},
+      value => parseInvitationWithdrawn(value, householdId, invitationId));
+  }
+
+  async removeMember(householdId: string, userId: string, review: string) {
+    return this.#postWithReceipt('/households/' + encodeURIComponent(householdId) +
+      '/members/' + encodeURIComponent(userId) + '/remove', {review},
+      value => parseMemberRemoved(value, householdId, userId));
+  }
+
+  async retireLight(lightId: string, homeId: string, review: RetirementReview): Promise<{cleanupWarning?: string}> {
+    const id = await this.selectedHome(homeId);
+    return this.#postWithReceipt('/homes/' + id + '/lights/' + encodeURIComponent(lightId) + '/retire', review,
+      value => {
+        confirmRetiredSelection(value, id, lightId, review.expectedEntityId, review.expectedConfigRevision);
+        return {};
+      }, undefined, () => ({cleanupWarning: 'Unlock secure storage to clear the local retry key.'}));
   }
 
   async deleteAccount(review: string, email: string, password: string, code: string): Promise<{cleanupPending: boolean}> {
@@ -1162,7 +1315,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
     ++this.#authGeneration;
     const {endpoint, authGeneration} = session;
-    this.#deletedSession = authGeneration === undefined ? {endpoint} : {endpoint, authGeneration};
+    this.#deletedSession = {endpoint, ...(authGeneration !== undefined ? {authGeneration} : {}),
+      retired: bindingGenerations(session, boundHomes(session))};
     try {
       await this.#clearDeletedSession();
       return {cleanupPending: false};
@@ -1171,12 +1325,35 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
-  whoami(): Promise<CurrentUser> {
-    return this.#request('/auth/whoami');
+  async whoami(): Promise<CurrentUser> {
+    const session = await this.#session();
+    const user = await this.#request<CurrentUser>('/auth/whoami', {}, undefined, session);
+    if (session.localEdges) {
+      const owned = new Set(user.memberships.filter(m => m.role === 'owner').map(m => m.householdId));
+      await this.#retireBindings(session, Object.entries(session.localEdges)
+        .filter(([, binding]) => binding.pause && !owned.has(binding.pause.householdId)).map(([id]) => id));
+    }
+    return user;
   }
 
   async listHomes(): Promise<readonly HomeSummary[]> {
-    return (await this.#request<{homes: readonly HomeSummary[]}>('/homes')).homes;
+    const session = await this.#session();
+    const {homes} = await this.#propertyRead<{homes: readonly HomeSummary[]}>('/homes', session);
+    if (!Array.isArray(homes) || !homes.every(home => home && typeof home.id === 'string' && home.id &&
+        (home.role === 'owner' || home.role === 'manager' || home.role === 'viewer'))) {
+      throw new Error('The server did not return a property list.');
+    }
+    if (session.localEdges || session.pendingBindings) {
+      const listed = new Map(homes.map(h => [h.id, h]));
+      const bound = boundHomes(session);
+      await this.#retireBindings(session, bound.filter(id => !listed.has(id)), true);
+      await this.#retireBindings(session, bound.filter(id => {
+        const home = listed.get(id);
+        const pause = session.localEdges?.[id]?.pause;
+        return !!home && (home.role !== 'owner' || (!!pause && home.householdId !== pause.householdId));
+      }));
+    }
+    return homes;
   }
 
   async createHome(input: {
@@ -1201,7 +1378,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     const section = reservation && 'sectionPath' in reservation ? reservation : undefined;
     const bucket = creation ? 'pendingHomeCreations'
       : section ? 'pendingCountReviews' : 'pendingMutations';
-    const starting = section ? await this.#propertySession() : await this.#session();
+    const starting = path.startsWith('/homes/') ? await this.#propertySession() : await this.#session();
     if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
     // Clear and correction supersede one another. Keep the existing scope of saved clear reviews.
     const scope = section
@@ -1252,7 +1429,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       }, starting, reserved), key);
     } catch (error) {
       if (error instanceof ControlPlaneError && error.code !== 'invalid_response' &&
-          ([400, 403, 404, 422].includes(error.statusCode) || error.code === 'invalid_invitation' ||
+          ([400, 403, 404, 422, 428].includes(error.statusCode) ||
+            (error.statusCode === 409 && ['household_changed', 'shadow_required', 'commands_pending', 'corrections_pending',
+              'light_in_use', 'light_referenced'].includes(error.code)) || error.code === 'invalid_invitation' ||
             (error.statusCode === 410 && error.code === 'invitation_removed') ||
             error.code === 'edge_required' || error.code === 'revision_conflict')) await finish(false);
       throw error;
@@ -1299,7 +1478,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async selectHome(homeId: string): Promise<HomeSummary> {
     const startingSession = await this.#session();
-    const home = await this.#request<HomeSummary>(`/homes/${homeId}`, {}, startingSession, startingSession);
+    const home = await this.#propertyRead<HomeSummary>(`/homes/${homeId}`, startingSession);
+    if (home.id !== homeId) throw new Error('The response belongs to another property.');
     await this.#updateSession((session) => {
       assertSessionIdentity(session, startingSession);
       return {...session, selectedHomeId: home.id};
@@ -1326,7 +1506,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async homeStatus(homeId?: string): Promise<RuntimeSnapshot> {
     const id = await this.selectedHome(homeId);
-    const report = await this.#request<RuntimeSnapshot>(`/homes/${id}/runtime`).catch((error: unknown) => {
+    const session = await this.#propertySession();
+    const report = await this.#propertyRead<RuntimeSnapshot>(`/homes/${id}/runtime`, session).catch((error: unknown) => {
       // A missing item or an Owner-only action being refused does not revoke viewer access.
       if (error instanceof ControlPlaneError && ((error.statusCode === 403 && error.code === 'forbidden') ||
           (error.statusCode === 404 && error.code === 'home_not_found'))) {
@@ -1338,7 +1519,24 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     if (report.homeId !== id || report.home.id !== id || report.edge.homeId !== id) {
       throw new Error('The runtime belongs to another property.');
     }
-    return observeFreshness(report, Date.now()).snapshot;
+    const checked = report.occupancyCorrections === undefined ? report :
+      {...report, occupancyCorrections: parseOccupancyCorrections(report.occupancyCorrections)};
+    const snapshot = observeFreshness(checked, Date.now()).snapshot;
+    const binding = session.localEdges?.[id];
+    if (snapshot.home.role !== 'owner' || (binding?.pause &&
+        (binding.pause.edgeId !== snapshot.edge.id || binding.pause.householdId !== snapshot.home.householdId))) {
+      await this.#retireBindings(session, [id]);
+    } else if (binding && binding.pause === undefined && !session.pendingBindings?.[id]) {
+      // Upgrade only after the same controller answers both online and locally.
+      const pause = ownerGrant(session, snapshot);
+      if (pause && await this.#verifyLegacyBinding(binding, pause)) await this.#updateSession(current => {
+        assertSessionIdentity(current, session);
+        const held = current.localEdges?.[id];
+        if (!sameBinding(held, binding) || held?.pause !== undefined || current.pendingBindings?.[id]) return current;
+        return {...current, localEdges: {...current.localEdges, [id]: {...binding, generation: randomUUID(), pause}}};
+      });
+    }
+    return snapshot;
   }
 
   streamHome(
@@ -1346,6 +1544,16 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     initialSnapshot: RuntimeSnapshot,
     handlers: HomeLiveStreamHandlers,
   ): HomeLiveSubscription {
+    let writer = initialSnapshot.edge.id;
+    let role = initialSnapshot.home.role;
+    const observe = async (snapshot: RuntimeSnapshot) => {
+      const session = await this.#propertySession();
+      const grant = session.localEdges?.[homeId]?.pause;
+      if (grant && snapshot.eventSequence >= grant.eventSequence &&
+          (snapshot.home.role !== 'owner' || snapshot.edge.id !== grant.edgeId)) {
+        await this.#retireBindings(session, [homeId]);
+      }
+    };
     return new HomeLiveStream({
       endpoint: this.endpoint,
       homeId,
@@ -1372,7 +1580,20 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         return session.tokens.accessToken;
       },
       fullResync: () => this.homeStatus(homeId),
-      handlers,
+      handlers: {
+        ...handlers,
+        onSnapshot(snapshot) {
+          // Avoid reading the protected store for routine live events.
+          if (snapshot.edge.id !== writer || snapshot.home.role !== role) {
+            writer = snapshot.edge.id;
+            role = snapshot.home.role;
+            void observe(snapshot).catch((error: unknown) => {
+              handlers.onError?.(error instanceof Error ? error : new Error('Could not verify the current controller.'));
+            });
+          }
+          handlers.onSnapshot(snapshot);
+        },
+      },
       ...(this.#liveSocketFactory
         ? {socketFactory: this.#liveSocketFactory}
         : {}),
@@ -1404,7 +1625,87 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       ...(affected.length ? {affected} : {})};
   }
 
-  async localPause(homeId: string, revision: number, edgeId: string): Promise<number | {retryRevision: number}> {
+  // Only failed coordinator reads from this login qualify. A rejected
+  // request, invalid payload or unrelated network error is never enough.
+  async offlinePauseTargets(error: unknown, homeId?: string): Promise<LocalPauseTarget[]> {
+    if (!(error instanceof TransportError)) return [];
+    const login = this.#unreachable.get(error);
+    if (!login) return [];
+    this.#unreachable.delete(error);
+    const session = await this.#propertySession();
+    if (!sameLogin(loginIdentity(session), login)) return [];
+    const targets: LocalPauseTarget[] = [];
+    for (const id of Object.keys(session.localEdges ?? {})) {
+      if (homeId !== undefined && id !== homeId) continue;
+      const target = pauseTarget(session, id);
+      if (target) targets.push(target);
+    }
+    return targets;
+  }
+
+  async #verifyLegacyBinding(binding: LocalEdgeSessionBinding, grant: LocalPauseGrant) {
+    // Do not wait on an offline controller each time an inventory opens.
+    const previous = this.#lastBindingCheck;
+    if (previous?.homeId === grant.homeId && previous.generation === binding.generation && previous.until > performance.now()) {
+      return false;
+    }
+    this.#lastBindingCheck = {homeId: grant.homeId, generation: binding.generation, until: performance.now() + 60_000};
+    try {
+      if (normalizedLocalEdgeEndpoint(binding.endpoint) !== binding.endpoint ||
+          normalizedLocalEdgeToken(binding.token) !== binding.token) return false;
+      await this.#localPauseState(binding, grant);
+      return true;
+    } catch {
+      // A missing controller must not prevent ordinary online reads.
+      return false;
+    }
+  }
+
+  async reviewLocalPause(target: LocalPauseTarget) {
+    const session = await this.#propertySession();
+    assertPauseTarget(session, target);
+    const binding = await this.#requiredLocalBinding(target.homeId, session);
+    const state = await this.#localPauseState(binding, target).catch(async (error: unknown) => {
+      if (error instanceof ControlPlaneError && error.code === 'controller_changed') {
+        await this.#retireBindings(session, [target.homeId]);
+      }
+      throw error;
+    });
+    assertPauseTarget(await this.#propertySession(), target);
+    if (!state.activeLease) throw new Error('This controller does not have an active lease. Reopen Properties when connected.');
+    return state;
+  }
+
+  async #localPauseState(binding: LocalEdgeSessionBinding, target: LocalPauseGrant) {
+    const state = await this.#localRequest<unknown>(binding,
+      '/homes/' + encodeURIComponent(target.homeId) + '/runtime', {timeoutMilliseconds: 5000});
+    if (state && typeof state === 'object' && 'edgeId' in state && typeof state.edgeId === 'string' &&
+        state.edgeId && state.edgeId !== target.edgeId) {
+      throw new ControlPlaneError(409, 'controller_changed',
+        'The local writer changed. Check the current controller and bind it again.');
+    }
+    if (!state || typeof state !== 'object' || !('edgeId' in state) || state.edgeId !== target.edgeId ||
+        !('activeLease' in state) || typeof state.activeLease !== 'boolean' ||
+        !('home' in state) || !state.home || typeof state.home !== 'object' ||
+        !('id' in state.home) || state.home.id !== target.homeId) {
+      throw new Error('The local controller could not confirm this property and its current writer. Check the controller before trying again.');
+    }
+    const {home} = state;
+    if (!('configRevision' in home) || typeof home.configRevision !== 'number' ||
+        !Number.isSafeInteger(home.configRevision) || home.configRevision < 0 ||
+        home.configRevision === Number.MAX_SAFE_INTEGER ||
+        !('lifecycle' in home) || (home.lifecycle !== 'active' && home.lifecycle !== 'shadow' &&
+          home.lifecycle !== 'draft' && home.lifecycle !== 'degraded')) {
+      throw new Error('The controller did not report a valid configuration. Review it again.');
+    }
+    const confirmed = home.lifecycle === 'shadow' && 'lifecycleStatus' in state && state.lifecycleStatus === 'local_pause' &&
+      'appliedLifecycle' in state && state.appliedLifecycle === 'shadow' &&
+      'appliedConfigRevision' in state && state.appliedConfigRevision === home.configRevision;
+    return {revision: home.configRevision, mode: home.lifecycle, confirmed, activeLease: state.activeLease};
+  }
+
+  async localPause(homeId: string, revision: number, edgeId: string,
+    expected?: LocalPauseTarget): Promise<number | {retryRevision: number}> {
     if (!edgeId) throw new Error('Open the property with its current controller before pausing.');
     if (!Number.isSafeInteger(revision) || revision < 0 || revision === Number.MAX_SAFE_INTEGER) {
       throw new Error('Review the latest local revision first.');
@@ -1413,6 +1714,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     // must not turn an emergency stop into a request for a remote token.
     const session = await this.#session();
     const binding = await this.#requiredLocalBinding(homeId, session);
+    if (binding.pause === null || (binding.pause && binding.pause.edgeId !== edgeId) ||
+        (expected && (expected.homeId !== homeId || expected.edgeId !== edgeId))) {
+      throw new ControlPlaneError(409, 'local_access_changed',
+        'Local authority changed. Check this property and bind the current controller again.');
+    }
+    if (expected) assertPauseTarget(session, expected);
     const result = await this.#localRequest<unknown>(binding,
       `/homes/${encodeURIComponent(homeId)}/lifecycle`, {
         method: 'PUT', mutation: true, expectedConfigRevision: revision,
@@ -1426,8 +1733,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       });
     const latest = await this.#session();
     const bound = latest.localEdges?.[homeId];
-    if (session.authGeneration !== latest.authGeneration || bound?.endpoint !== binding.endpoint ||
-        bound.token !== binding.token) {
+    if (expected) assertPauseTarget(latest, expected);
+    if (session.authGeneration !== latest.authGeneration || !sameBinding(bound, binding)) {
       throw new Error('The local controller changed. Check its current mode.');
     }
     const proof = result instanceof LocalRevisionConflict ? result.current : result;
@@ -1523,14 +1830,21 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async releaseEdge(homeId?: string, reviewedRevision?: number): Promise<HomeSummary> {
-    const startingSession = await this.#session();
+    const startingSession = await this.#propertySession();
     const id = await this.selectedHome(homeId);
-    const home = await this.#requireCloudHomeRole(id, 'owner');
+    const home = await this.#requireCloudHomeRole(id, 'owner', startingSession);
     if (reviewedRevision !== undefined && home.configRevision !== reviewedRevision) {
       throw new Error('Configuration changed. Review this controller before releasing it.');
     }
-    const binding = await this.#requiredLocalBinding(id);
+    const binding = await this.#requiredLocalBinding(id, startingSession);
     await this.#localHome(binding, id);
+    await this.#checkBinding(startingSession, id, binding);
+    // Fence open confirmations before releasing the lease. Preserve the
+    // binding for a retry even when the remote acknowledgement is lost.
+    const retired = (await this.#retireBindings(startingSession, [id])).localEdges?.[id];
+    if (!retired || retired.pause !== null || retired.endpoint !== binding.endpoint || retired.token !== binding.token) {
+      throw new Error('The local controller changed. Review the current binding before releasing it.');
+    }
     const released = await this.#localRequest<{
       readonly activeLease: false;
       readonly releaseAttestation: {
@@ -1552,10 +1866,10 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         expectedConfigRevision: home.configRevision,
       },
       mutation: true,
-    });
+    }, startingSession);
     await this.#updateSession((session) => {
       assertSessionIdentity(session, startingSession);
-      if (session.localEdges?.[id]?.endpoint !== binding.endpoint || session.localEdges?.[id]?.token !== binding.token) return session;
+      if (!sameBinding(session.localEdges?.[id], retired)) return session;
       const localEdges = {...session.localEdges};
       delete localEdges[id];
       return {...session, localEdges};
@@ -1568,17 +1882,61 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     endpoint: string,
     token: string,
   ): Promise<LocalEdgeBinding> {
-    const startingSession = await this.#session();
-    await this.#requireCloudHomeRole(homeId, 'owner');
+    const address = normalizedLocalEdgeEndpoint(endpoint);
+    const credential = normalizedLocalEdgeToken(token);
+    const generation = randomUUID();
+    const starting = await this.#propertySession();
+    if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
+    // A first bind has no previous generation to invalidate. Reserve one
+    // before the network reads so another window can cancel delayed approval.
+    const reserved = await this.#updateSession(current => {
+      assertSessionIdentity(current, starting);
+      return {...current, pendingBindings: {...current.pendingBindings, [homeId]: generation}};
+    });
+    try {
+      return await this.#verifyBinding(homeId, address, credential, generation, reserved);
+    } catch (error) {
+      // A stale reservation carries no authority. The next attempt replaces it.
+      await this.#updateSession(current => {
+        assertSessionIdentity(current, reserved);
+        if (current.pendingBindings?.[homeId] !== generation) return current;
+        const pendingBindings = {...current.pendingBindings};
+        delete pendingBindings[homeId];
+        return {...current, pendingBindings};
+      }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async #verifyBinding(homeId: string, endpoint: string, token: string, generation: string, startingSession: CliSession) {
+    const prior = startingSession.localEdges?.[homeId];
+    const runtime = startingSession.authGeneration
+      ? await this.#propertyRead<RuntimeSnapshot>('/homes/' + encodeURIComponent(homeId) + '/runtime', startingSession)
+      : undefined;
+    if (!runtime) await this.#requireCloudHomeRole(homeId, 'owner', startingSession);
+    else if (runtime.homeId !== homeId || runtime.home.id !== homeId || runtime.edge.homeId !== homeId) {
+      throw new Error('The runtime belongs to another property.');
+    } else if (runtime.home.role !== 'owner') {
+      await this.#retireBindings(startingSession, [homeId]);
+      throw new ControlPlaneError(403, 'forbidden', 'Owner access is required.');
+    }
+    const pause = runtime && ownerGrant(startingSession, runtime);
     const binding: LocalEdgeSessionBinding = {
-      endpoint: normalizedLocalEdgeEndpoint(endpoint),
-      token: normalizedLocalEdgeToken(token),
+      endpoint, token, generation,
+      ...(pause ? {pause} : {}),
     };
-    await this.#localHome(binding, homeId);
+    if (pause) await this.#localPauseState(binding, pause);
+    else await this.#localHome(binding, homeId);
     await this.#updateSession((session) => {
       assertSessionIdentity(session, startingSession);
+      const current = session.localEdges?.[homeId];
+      if (session.pendingBindings?.[homeId] !== generation || (prior ? !sameBinding(current, prior) : current !== undefined)) {
+        throw new Error('The local controller or your access changed. Review it before binding again.');
+      }
+      const pendingBindings = {...session.pendingBindings};
+      delete pendingBindings[homeId];
       return {
-        ...session,
+        ...session, pendingBindings,
         endpoint: this.endpoint,
         localEdges: {
           ...session.localEdges,
@@ -1613,9 +1971,18 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async createMobilePairing(homeId?: string): Promise<MobilePairing> {
     const id = await this.selectedHome(homeId);
-    await this.#requireCloudHomeRole(id, 'owner');
-    const binding = await this.#requiredLocalBinding(id);
+    const session = await this.#propertySession();
+    const home = await this.#requireCloudHomeRole(id, 'owner', session);
+    if (home.id !== id) throw new Error('Reopen the selected property.');
+    const binding = await this.#requiredLocalBinding(id, session);
+    if (needsSharedAddress(binding.endpoint)) {
+      throw new ControlPlaneError(409, 'phone_requires_shared_address',
+        'The controller address only works on this computer. On a phone it would point to the phone itself. ' +
+        'Use a trusted HTTPS address for this controller that both devices can reach on your Wi-Fi. ' +
+        'In Controller, choose Bind local edge with that address, then Pair a phone for a fresh code.');
+    }
     await this.#localHome(binding, id);
+    await this.#checkBinding(session, id, binding);
     const pairing = await this.#localRequest<{
       readonly pairingId: string;
       readonly pairingCode: string;
@@ -1626,11 +1993,24 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       body: {advertisedEndpoint: binding.endpoint},
       mutation: true,
     });
+    await this.#checkBinding(session, id, binding);
+    if (typeof pairing?.pairingCode !== 'string' || !pairing.pairingCode.trim() ||
+        typeof pairing.edgeFingerprint !== 'string' || !/^[a-f0-9]{64}$/iu.test(pairing.edgeFingerprint)) {
+      throw new Error('The controller did not confirm a complete phone pairing. Check its identity and request a fresh code.');
+    }
     return {
-      homeId: id,
-      endpoint: binding.endpoint,
-      ...pairing,
+      homeId: id, endpoint: binding.endpoint, pairingCode: pairing.pairingCode,
+      pairingId: pairing.pairingId, expiresAt: pairing.expiresAt, edgeFingerprint: pairing.edgeFingerprint,
     };
+  }
+
+  async #checkBinding(session: CliSession, homeId: string, binding: LocalEdgeSessionBinding) {
+    const current = await this.#session();
+    assertSessionIdentity(current, session);
+    const bound = current.localEdges?.[homeId];
+    if (!sameBinding(bound, binding)) {
+      throw new Error('The local controller changed. Reopen Controller to check the binding.');
+    }
   }
 
   async #phoneRequest(homeId: string, sessionId?: string) {
@@ -1639,12 +2019,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     if (home.id !== homeId) throw new Error('Reopen the selected property.');
     const binding = await this.#requiredLocalBinding(homeId, session);
     await this.#localHome(binding, homeId);
-    const current = await this.#session();
-    assertSessionIdentity(current, session);
-    const bound = current.localEdges?.[homeId];
-    if (bound?.endpoint !== binding.endpoint || bound.token !== binding.token) {
-      throw new Error('The local controller changed. Refresh Paired phones.');
-    }
+    await this.#checkBinding(session, homeId, binding);
     const path = `/homes/${encodeURIComponent(homeId)}/mobile-sessions`;
     const result = sessionId === undefined ? await this.#localRequest<unknown>(binding, path)
       : await this.#localRequest<unknown>(binding, path + '/' + encodeURIComponent(sessionId), {method: 'DELETE'});

@@ -97,6 +97,7 @@ wire::RuntimeSnapshot snapshot(
     light->set_home_id("home-1");
     light->set_light_id("hall-light");
     light->set_name("Hall Light");
+    light->set_entity_id("light.hall");
     light->set_desired_on(true);
     light->set_reported(wire::REPORTED_LIGHT_STATE_OFF);
     light->set_override_mode(wire::LIGHT_OVERRIDE_MODE_AUTO);
@@ -172,6 +173,7 @@ void testTypedFramesAndSequenceResumption() {
             && applied.snapshot->sections.front().occupancyCount == 2
             && applied.snapshot->sections.front().uncertainCount == 2
             && applied.snapshot->zones.front().active
+            && applied.snapshot->lights.front().entityId == "light.hall"
             && applied.snapshot->lights.front().desiredOn
             && applied.snapshot->lights.front().reported
                 == lumen::ReportedLightState::Off

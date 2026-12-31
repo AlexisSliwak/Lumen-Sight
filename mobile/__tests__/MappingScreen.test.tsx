@@ -9,7 +9,7 @@ import {SavedPasses} from '../src/SavedPasses';
 import type {Home} from '../src/models';
 import {decode, encode, platform, utf8} from '../src/platform';
 import type {PassSummary, Spool} from '../src/spool';
-import {flush, nativeFixture} from './helpers';
+import {deferred, flush, nativeFixture} from './helpers';
 
 const home: Home = {id:'studio', name:'Studio', role:'manager', lifecycle:'shadow', edgeOnline:true};
 const other = 'https://other.test/site';
@@ -71,9 +71,9 @@ async function fixture(local = false) {
   };
   const input = (accessibilityLabel:string) => view.root.findByProps({accessibilityLabel});
   const enter = async (label:string, value:string) => act(async () => { input(label).props.onChangeText(value); });
-  const frame = async (sequence:number, tracked = true) => act(async () => {
+  const frame = async (sequence:number, tracked = true, timestamp = sequence+1, source?:string) => act(async () => {
     device.emit({type:'frame', capture_id:mapping.active, sequence, frame_id:'f'+sequence,
-      timestamp_ns:sequence+1, rgb_bytes:'AQID', metadata:{
+      timestamp_ns:timestamp, rgb_bytes:'AQID', metadata:{source,
         pose_confidence:tracked ? 1 : 0, pose_transform_column_major:[1,0,0,0,0,1,0,0,0,0,1,0,sequence,0,0,1],
       }});
     await flush();
@@ -82,6 +82,247 @@ async function fixture(local = false) {
 }
 
 afterEach(() => { jest.restoreAllMocks(); });
+
+test.each([
+  {frames:0, span:0, tracked:0, warn:true},
+  {frames:1, span:0, tracked:1, warn:true},
+  {frames:29, span:6, tracked:29, warn:true},
+  {frames:30, span:2.99, tracked:30, warn:true},
+  {frames:30, span:6, tracked:29, warn:true},
+  {frames:30, span:3, tracked:30, warn:false},
+])('finish guidance for $frames saved frames over $span seconds with $tracked tracked', async ({frames,span,tracked,warn}) => {
+  const f = await fixture();
+  try {
+    f.mapping.status = {worldRevision:0,registrationRequired:false,activeLease:true,fallback:true};
+    await f.open();
+    await f.press('Pause uploads');
+    await f.press('Start mapping pass');
+    for (let i = 0; i < frames; i++) await f.frame(i,i < tracked,1 + Math.round(i * span * 1e9 / Math.max(1,frames-1)));
+    const id = f.mapping.active;
+    expect(f.text()).toContain('30 qualified frames spanning at least 3 seconds');
+    expect(f.text()).toContain(tracked + ' tracked');
+    await f.press('Finish this pass');
+    if (warn) {
+      expect(f.dialog.mock.lastCall?.[1]).toMatch(/30 qualified frames/);
+      await act(async () => { f.dialog.mock.lastCall?.[2]?.[0]?.onPress?.(); });
+      expect(f.mapping.active).toBe(id);
+      await f.press('Finish this pass');
+      await act(async () => { f.dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    } else expect(f.dialog).not.toHaveBeenCalled();
+    expect(f.mapping.active).toBeNull();
+    if (frames) expect(f.mapping.savedPasses).toMatchObject([{capture_id:id,state:'finished',pending_frames:frames}]);
+    else expect(f.text()).toContain('No frames were captured');
+    expect(f.request).not.toHaveBeenCalled();
+    await f.press('Start mapping pass');
+    expect(f.text()).toContain('0 tracked');
+  } finally { await f.close(); }
+});
+
+test.each(['android_camerax','ios_avfoundation'])('RGB-only provider %s explains the limitation and still permits saving', async source => {
+  const f = await fixture();
+  try {
+    const capabilities = {camera_available:true,pose_tracking_available:false,depth_mode:'unavailable'};
+    f.mapping.capabilities = capabilities;
+    f.mapping.status = {worldRevision:1,registrationRequired:true,activeLease:true,fallback:true};
+    await f.open();
+    expect(f.text()).toContain('RGB alone cannot build a map');
+    expect(f.text()).toContain('phone with pose tracking');
+    await f.press('Pause uploads');
+    await f.press('Start mapping pass');
+    await f.frame(0,false,1,source);
+    expect(f.text()).toContain('RGB alone cannot build a map');
+    expect(f.text()).not.toMatch(/Hold still|Wait for steady tracking/);
+    expect(f.button('Mark position A').props.disabled).toBe(true);
+    await f.press('Finish this pass');
+    expect(f.dialog.mock.lastCall?.[1]).toContain('RGB alone cannot build a map');
+    await act(async () => { f.dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(f.mapping.savedPasses).toMatchObject([{state:'finished',pending_frames:1}]);
+  } finally { await f.close(); }
+});
+
+test('pending AR setup, temporary tracking loss and an actual fallback give different guidance', async () => {
+  const f = await fixture();
+  try {
+    f.mapping.capabilities = {camera_available:true,pose_tracking_available:false,depth_mode:'checking'};
+    await f.open();
+    expect(f.text()).toContain('AR setup');
+    expect(f.text()).not.toContain('RGB alone cannot build a map');
+    await f.press('Pause uploads');
+    await f.press('Start mapping pass');
+    f.mapping.capabilities = {camera_available:true,pose_tracking_available:true,depth_mode:'metric'};
+    await f.frame(0,false,1,'ios_arkit');
+    expect(f.text()).toContain('Hold still');
+    await f.frame(1,true,1e9,'ios_arkit');
+    expect(f.text()).not.toContain('Hold still');
+    await f.frame(2,false,2e9,'android_camerax');
+    expect(f.text()).toContain('RGB alone cannot build a map');
+    expect(f.text()).not.toMatch(/Hold still|Wait for steady tracking/);
+    await f.frame(3,true,3e9,'android_arcore');
+    expect(f.text()).not.toContain('RGB alone cannot build a map');
+  } finally { await f.close(); }
+});
+
+test.each([true,false])('pose-only guidance respects controller depth estimation %s', async fallback => {
+  const f = await fixture();
+  try {
+    f.mapping.capabilities = {camera_available:true,pose_tracking_available:true,depth_mode:'pose_only'};
+    f.mapping.status = {worldRevision:0,registrationRequired:false,activeLease:true,fallback};
+    await f.open();
+    expect(f.text().includes('configure the optional depth model')).toBe(!fallback);
+    expect(f.text()).not.toContain('RGB alone cannot build a map');
+  } finally { await f.close(); }
+});
+
+test.each([true,false])('recent results identify both passes when the successful result arrives first %s', async committedFirst => {
+  const f = await fixture();
+  try {
+    const first = await recording(f.mapping.spool,'finished',true);
+    const second = await recording(f.mapping.spool,'finished',true);
+    const committed = committedFirst ? first : second;
+    const stale = committedFirst ? second : first;
+    for (const id of [first,second]) f.request.mockResolvedValueOnce({status:200,body:encode(utf8(JSON.stringify({
+      home_id:home.id,capture_id:id,final_sequence:1,state:'complete',
+      reconstruction:id === committed ? {decision:'commit',reasons:[],world_revision:3,cloud_sync:'queued'} :
+        {decision:'pending',reasons:['survey_world_changed'],world_revision:3,cloud_sync:'not_required'},
+    })))});
+    await f.open();
+    await f.press('Retry upload');
+    expect(f.mapping.savedPasses).toHaveLength(0);
+    expect(f.text()).toContain('World updated to revision 3. Cloud synchronization queued.');
+    expect(f.text()).toContain('Refresh the current model and survey again.');
+    expect(f.text()).toContain(committed);
+    expect(f.text()).toContain(stale);
+    await f.press('Retry upload');
+    expect(f.request).toHaveBeenCalledTimes(2);
+    expect(f.text().match(/World updated to revision 3/g)).toHaveLength(1);
+    await f.press('Dismiss result for pass '+stale);
+    expect(f.text()).not.toContain(stale);
+    expect(f.text()).not.toContain('Refresh the current model');
+    expect(f.text()).toContain(committed);
+    await act(async () => { await f.controller.select({...home,role:'viewer'}); });
+    expect(f.text()).not.toContain(committed);
+    expect(f.text()).not.toContain('World updated');
+  } finally { await f.close(); }
+});
+
+test('a later upload failure leaves the successful result visible alongside the retry', async () => {
+  const f = await fixture();
+  try {
+    const committed = await recording(f.mapping.spool,'finished',true);
+    const unknown = await recording(f.mapping.spool,'finished',true);
+    f.request.mockResolvedValueOnce({status:200,body:encode(utf8(JSON.stringify({
+      home_id:home.id,capture_id:committed,final_sequence:1,state:'complete',
+      reconstruction:{decision:'commit',reasons:[],world_revision:5,cloud_sync:'complete'},
+    })))});
+    await f.open();
+    await f.press('Retry upload');
+    expect(f.text()).toContain('World updated to revision 5. Cloud synchronization complete.');
+    expect(f.text()).toContain('Upload paused');
+    expect(f.text()).toContain(committed);
+    expect(f.mapping.savedPasses).toMatchObject([{capture_id:unknown}]);
+    expect(f.button('Check final result for pass '+unknown).props.disabled).toBe(false);
+  } finally { await f.close(); }
+});
+
+test('a paused upload still keeps the receipt already on its way to this property', async () => {
+  const f = await fixture();
+  const pending = deferred<{status:number;body:string}>();
+  try {
+    const id = await recording(f.mapping.spool,'finished',true);
+    f.request.mockReturnValueOnce(pending.promise);
+    await f.open();
+    let final:Promise<void> | undefined;
+    await act(async () => { final = f.mapping.sync(); await flush(); });
+    expect(f.request).toHaveBeenCalledTimes(1);
+    await f.press('Pause uploads');
+    await act(async () => {
+      pending.resolve({status:200,body:encode(utf8(JSON.stringify({
+        home_id:home.id,capture_id:id,final_sequence:1,state:'complete',
+        reconstruction:{decision:'commit',reasons:[],world_revision:5,cloud_sync:'complete'},
+      })))});
+      await final;
+    });
+    expect(f.text()).toContain('World updated to revision 5');
+    expect(f.mapping.savedPasses).toHaveLength(0);
+    expect(f.mapping.uploadsPaused).toBe(true);
+    await act(async () => { await f.controller.select({...home,id:'other'}); });
+    expect(f.text()).not.toContain('World updated');
+    expect(f.text()).not.toContain(id);
+  } finally { pending.reject(new Error('Test ended')); await f.close(); }
+});
+
+test('recent pass results are bounded and dismissal cannot reappear on refresh', async () => {
+  const f = await fixture();
+  try {
+    const committed = await recording(f.mapping.spool,'finished',true);
+    f.request.mockResolvedValueOnce({status:200,body:encode(utf8(JSON.stringify({
+      home_id:home.id,capture_id:committed,final_sequence:1,state:'complete',
+      reconstruction:{decision:'commit',reasons:[],world_revision:4,cloud_sync:'queued'},
+    })))});
+    const ids:string[] = [];
+    for (let i = 0; i < 7; ++i) {
+      const id = await recording(f.mapping.spool,'finished',true);
+      ids.push(id);
+      f.request.mockResolvedValueOnce({status:200,body:encode(utf8(JSON.stringify({
+        home_id:home.id,capture_id:id,final_sequence:1,state:'complete',
+        reconstruction:{decision:'pending',reasons:['insufficient_frames'],qualified_frames:0},
+      })))});
+    }
+    await f.open();
+    await f.press('Retry upload');
+    expect(f.mapping.savedPasses).toHaveLength(0);
+    expect(f.text().match(/World unchanged/g)).toHaveLength(4);
+    expect(f.text().match(/0 of 1 frame qualified/g)).toHaveLength(4);
+    expect(f.text()).toContain('World updated to revision 4');
+    expect(f.text()).toContain(committed);
+    await f.press('Dismiss result for pass '+committed);
+    for (const id of ids.slice(-4)) {
+      expect(f.text()).toContain(id);
+      await f.press('Dismiss result for pass '+id);
+    }
+    await f.press('Retry upload');
+    expect(f.text()).not.toContain('World unchanged');
+    expect(f.request).toHaveBeenCalledTimes(8);
+  } finally { await f.close(); }
+});
+
+test('an offline read cannot block stopping and saving a live pass', async () => {
+  const f = await fixture();
+  const read = deferred<Awaited<ReturnType<typeof f.controller.api.runtime>>>();
+  const runtime = f.controller.getSnapshot().runtime;
+  if (!runtime) throw new Error('No current property');
+  let refresh:Promise<void> | undefined;
+  try {
+    await f.open();
+    await f.press('Pause uploads');
+    await f.press('Start mapping pass');
+    await f.frame(0);
+    const id = f.mapping.active;
+    jest.mocked(f.controller.api.runtime).mockReturnValueOnce(read.promise);
+    await act(async () => { refresh = f.controller.refresh(); await flush(); });
+    expect(f.controller.getSnapshot().busy).toBe(true);
+    await f.press('Finish this pass');
+    await act(async () => { f.dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(f.mapping.active).toBeNull();
+    expect(f.mapping.savedPasses).toMatchObject([{capture_id:id,state:'finished',pending_frames:1}]);
+    expect(f.request).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => { read.resolve(runtime); await refresh; });
+    await f.close();
+  }
+});
+
+test('interrupted recordings below the frame minimum keep an explicit upload action', async () => {
+  const f = await fixture();
+  try {
+    const id = await recording(f.mapping.spool,'interrupted');
+    await f.open();
+    expect(f.text()).toContain('This pass is too short to build a map.');
+    expect(f.mapping.savedPasses).toMatchObject([{capture_id:id,state:'interrupted'}]);
+    expect(f.button('Finish and upload').props.disabled).toBe(false);
+    expect(f.request).not.toHaveBeenCalled();
+  } finally { await f.close(); }
+});
 
 test('prepare three lens positions once, then explicitly mark and wait for each saved tracked frame', async () => {
   const f = await fixture();

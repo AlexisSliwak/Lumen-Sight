@@ -89,6 +89,92 @@ function flag(value: unknown): boolean {
   return typeof value === 'boolean' ? value : invalid();
 }
 
+export interface HouseholdMember {
+  readonly userId: string;
+  readonly email: string;
+  readonly role: AccountHousehold['role'];
+}
+
+export interface HouseholdInvitation {
+  readonly invitationId: string;
+  readonly email: string;
+  readonly role: AccountHousehold['role'];
+  readonly expiresAt: string;
+}
+
+/** Owner-only directory. Never include invitation codes in reviews or exports. */
+export interface HouseholdAccess {
+  readonly householdId: string;
+  readonly name: string;
+  readonly members: readonly HouseholdMember[];
+  readonly invitations: readonly HouseholdInvitation[];
+  readonly review: string;
+}
+
+export interface IssuedInvitation extends HouseholdInvitation {
+  readonly householdId: string;
+  readonly invitationCode: string;
+}
+
+export interface AcceptedInvitation {
+  readonly householdId: string;
+  readonly role: AccountHousehold['role'];
+}
+
+function householdRole(role: unknown): AccountHousehold['role'] {
+  if (role !== 'owner' && role !== 'manager' && role !== 'viewer') return invalid();
+  return role;
+}
+
+function invitation(value: unknown): HouseholdInvitation {
+  const data = record(value);
+  const expiresAt = instant(data.expiresAt);
+  // The coordinator sends an absolute deadline even on replay.
+  if (!/(?:Z|[+-]\d\d:\d\d)$/u.test(expiresAt)) return invalid();
+  return {invitationId: text(data.invitationId), email: text(data.email),
+    role: householdRole(data.role), expiresAt};
+}
+
+export function parseHouseholdAccess(value: unknown, householdId: string): HouseholdAccess {
+  const data = record(value);
+  if (!householdId || data.householdId !== householdId) return invalid();
+  const members = array(data.members).map(item => {
+    const m = record(item);
+    return {userId: text(m.userId), email: text(m.email), role: householdRole(m.role)};
+  });
+  const invitations = array(data.invitations).map(invitation);
+  if (!members.some(m => m.role === 'owner') ||
+      new Set(members.map(m => m.userId)).size !== members.length ||
+      new Set(members.map(m => m.email)).size !== members.length ||
+      new Set(invitations.map(i => i.invitationId)).size !== invitations.length) return invalid();
+  return {householdId, name: text(data.name), members, invitations, review: text(data.review)};
+}
+
+export function parseIssuedInvitation(
+  value: unknown, householdId: string, email: string, role: AccountHousehold['role'],
+): IssuedInvitation {
+  const data = record(value);
+  const offer = invitation(data);
+  if (!householdId || data.householdId !== householdId || offer.email !== email.trim().toLowerCase() ||
+      offer.role !== role) return invalid();
+  return {...offer, householdId, invitationCode: text(data.invitationCode).trim()};
+}
+
+export function parseAcceptedInvitation(value: unknown): AcceptedInvitation {
+  const data = record(value);
+  return {householdId: text(data.householdId), role: householdRole(data.role)};
+}
+
+export function parseInvitationWithdrawn(value: unknown, householdId: string, invitationId: string): void {
+  const data = record(value);
+  if (data.withdrawn !== true || data.householdId !== householdId || data.invitationId !== invitationId) invalid();
+}
+
+export function parseMemberRemoved(value: unknown, householdId: string, userId: string): void {
+  const data = record(value);
+  if (data.removed !== true || data.householdId !== householdId || data.userId !== userId) invalid();
+}
+
 /** Private setup details. Keep these in the active enrollment view only. */
 export interface AuthenticatorReplacement {
   readonly replacementId: string;
@@ -139,8 +225,7 @@ export function parseAccount(value: unknown): AccountOverview {
   const data = record(value);
   const households = array(data.households).map((row): AccountHousehold => {
     const h = record(row);
-    const {role, outcome} = h;
-    if (role !== 'owner' && role !== 'manager' && role !== 'viewer') return invalid();
+    const role = householdRole(h.role), outcome = h.outcome;
     if (outcome !== 'leave' && outcome !== 'remove' && outcome !== 'transfer' && outcome !== 'release') return invalid();
     const properties = array(h.properties).map(item => {
       const p = record(item);

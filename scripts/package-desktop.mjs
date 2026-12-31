@@ -12,7 +12,7 @@ const {version,nightly} = releaseVersion(base, process.env.LUMEN_RELEASE_TAG || 
 const run = Number(version.split('.').at(-1));
 const bundleVersion = nightly ? `1.${Math.floor(run / 65536)}.${run % 65536}` : base;
 const title = nightly ? 'LumenSight Nightly' : 'LumenSight';
-const identifier = nightly ? 'io.lumensight.studio.nightly' : 'io.lumensight.studio';
+const identifier = 'io.lumensight.studio';
 const require = createRequire(join(desktop, 'package.json'));
 const dist = join(dirname(require.resolve('electron/package.json')), 'dist');
 const {arch, platform} = process;
@@ -41,7 +41,7 @@ execFileSync('cmake', ['--install', 'build-package', '--config', 'Release', '--p
 const executables = mac ? join(native, '..', 'MacOS') : join(native, 'native');
 await access(join(executables, 'lumen_editor_native' + suffix));
 for (const path of ['app/dist/cli/desktop-service.js',
-    'app/dist/shared/occupancy.js', 'app/dist/edge/generated/lumen_v2.js', 'guide/index.html',
+    'app/dist/shared/light-selection.js', 'app/dist/shared/occupancy.js', 'app/dist/edge/generated/lumen_v2.js', 'guide/index.html',
     'app/dist/node_modules/ws/package.json', 'app/dist/node_modules/@bufbuild/protobuf/package.json', windows ? 'runtime/node.exe' : 'runtime/bin/node']) {
   await access(join(native, path));
 }

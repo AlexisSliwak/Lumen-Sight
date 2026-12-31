@@ -1,14 +1,17 @@
 import {
   parseAccount, parseAuthenticatorReplaced, parseAuthenticatorReplacement, parseAuthenticatorReplacementStatus,
-  personalExport, type AccountOverview, type AuthenticatorReplacement,
+  parseAcceptedInvitation, parseHouseholdAccess, parseInvitationWithdrawn, parseIssuedInvitation, parseMemberRemoved,
+  personalExport, type AccountOverview, type AuthenticatorReplacement, type HouseholdAccess,
+  type AccountHousehold, type AcceptedInvitation, type IssuedInvitation,
 } from '../../shared/account';
 import {parseOccupancyReceipt} from '../../shared/occupancy';
 import {matchesLightMode} from '../../shared/light-overrides';
+import {confirmRetiredSelection} from '../../shared/light-selection';
 import {activationExamples} from '../../shared/activation';
 import {fromWire} from '../../shared/wire';
 import {boolean, coordinatorEndpoint, integer, object, string, Serial, list, type Json} from './validation';
 import {parseHome, parseRuntime} from './models';
-import {platform, encode, decode, hash, utf8, type Credentials, type Platform} from './platform';
+import {platform, encode, checkedBase64, hash, utf8, type EncodedChunk, type Credentials, type Platform} from './platform';
 import {Buffer} from 'buffer';
 const remedies: Readonly<Record<string, string>> = {
   invalid_credentials: 'Check your email and password, then try again.',
@@ -29,7 +32,8 @@ const remedies: Readonly<Record<string, string>> = {
   export_changed: 'Activity changed. Refresh the account and start a new export.',
   session_missing: 'This session is unavailable. Refresh your active sessions.',
   invalid_invitation: 'Request a new invitation for this account email.',
-  invitation_removed: 'The invitation has been removed. Review your household before inviting again.',
+  invitation_removed: 'The invitation was used, removed or expired. Check household access before requesting a new code.',
+  household_changed: 'The household changed. Refresh access and review the current members and invitations.',
   shadow_review_required: 'Choose Shadow and wait for the controller to confirm it.',
   edge_lease_inactive: 'Check the paired controller and refresh its connection.',
   inactive_edge_lease: 'Refresh the controller lease before retrying.',
@@ -55,6 +59,10 @@ const remedies: Readonly<Record<string, string>> = {
   authored_zone_unconfirmed: 'Confirm each assigned zone in the editor.',
   revision_conflict: 'Refresh this property and review the current configuration.',
   shadow_required: 'Switch to Shadow and wait for the controller before editing.',
+  commands_pending: 'Wait for pending controller commands to finish, then refresh.',
+  corrections_pending: 'Wait for the controller to process pending count corrections.',
+  light_in_use: 'Resume Auto, turn off management and clear zone assignments in Studio before retiring this light.',
+  light_referenced: 'Remove the old fixture and its zone mappings in the editor, then publish the layout before retiring this light.',
   invalid_mobile_pairing: 'Ask an Owner for a new Pair a phone code.',
   invalid_mobile_proof: 'The phone claim expired. Request a new code and verify the fingerprint.',
   pairing_unavailable: 'Check that the local controller supports phone pairing.',
@@ -80,7 +88,9 @@ function fallback(status: number): string {
 export class UnconfirmedChange extends Error {
   constructor() { super('Could not confirm this change. Refresh the property before retrying the same request.'); }
 }
-export class ReceiptCleanupError extends Error {}
+export class ReceiptCleanupError extends Error {
+  constructor(message: string, readonly correctionId?: string) { super(message); }
+}
 
 export class ApiError extends Error {
   constructor(readonly status: number, message = fallback(status), readonly code?: string) {
@@ -124,7 +134,7 @@ function replacementError(error: ApiError): ApiError {
 export interface RequestOptions {
   method?: string;
   headers?: Record<string, string>;
-  body?: string | Uint8Array;
+  body?: string | Uint8Array | EncodedChunk;
   signal?: AbortSignal;
   timeout?: number;
 }
@@ -157,7 +167,8 @@ export const nativeRequest: Requester = async (url, init) => {
       body:
         init.body === undefined
           ? null
-          : encode(typeof init.body === 'string' ? utf8(init.body) : init.body),
+          : typeof init.body === 'string' ? encode(utf8(init.body))
+          : init.body instanceof Uint8Array ? encode(init.body) : checkedBase64(init.body.base64),
       timeout_ms: init.timeout ?? 30_000,
       maximum_response_bytes: 8 * 1024 * 1024,
     }));
@@ -173,7 +184,7 @@ export const nativeRequest: Requester = async (url, init) => {
     status > 599
   )
     throw new Error('Invalid HTTP status.');
-  const body = Buffer.from(decode(value.body)).toString('utf8');
+  const body = Buffer.from(checkedBase64(value.body), 'base64').toString('utf8');
   return {ok: status >= 200 && status < 300, status, text: async () => body};
 };
 export async function request(
@@ -216,7 +227,7 @@ export async function request(
     clearTimeout(timer);
   }
 }
-export type CommandKind = 'mode' | 'wallSwitch' | 'resumeAll' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy';
+export type CommandKind = 'mode' | 'wallSwitch' | 'resumeAll' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy' | 'retire';
 const pendingKey = 'lumen_pending_requests_v1';
 const requestId = /^[a-zA-Z0-9_-]{8,128}$/;
 export interface AccountAction {
@@ -444,13 +455,16 @@ export class Api {
         throw error;
       }
       if (home) throw new UnconfirmedChange();
-      throw new Error('Could not confirm this invitation. Check your connection and retry with the same details.');
+      throw new Error('Could not confirm this change. Check your connection and retry with the same details.');
     }
     const delivered = async () => {
       try {
         await finish(true);
       } catch {
-        throw new ReceiptCleanupError('The coordinator accepted the request. Unlock this phone and retry the same details to recover its confirmation.');
+        const correctionId = receipt && typeof receipt === 'object' && 'correction_id' in receipt &&
+          typeof receipt.correction_id === 'string' ? receipt.correction_id : undefined;
+        throw new ReceiptCleanupError('The coordinator accepted the request. Unlock this phone and retry the same details to recover its confirmation.',
+          correctionId);
       }
     };
     // A response received offscreen is not proof that the operator saw the invitation.
@@ -533,22 +547,37 @@ export class Api {
     const result = await this.call('POST', '/api/v2/auth/sessions/revoke', {body: {session_id: id}});
     if (result.revoked !== true) throw new Error('Sign-out was not confirmed. Refresh active sessions.');
   }
-  async inviteOwner(householdId: string, email: string, action?: AccountAction): Promise<string> {
+  async householdAccess(householdId: string, action?: AccountAction): Promise<HouseholdAccess> {
+    const path = '/api/v2/households/' + encodeURIComponent(householdId) + '/access';
+    return parseHouseholdAccess(fromWire(await this.call('GET', path, {account: action})), householdId);
+  }
+  async withdrawInvitation(householdId: string, invitationId: string, review: string, action?: AccountAction): Promise<void> {
+    const path = '/api/v2/households/' + encodeURIComponent(householdId) +
+      '/invitations/' + encodeURIComponent(invitationId) + '/withdraw';
+    return this.change('POST', path, undefined, {review},
+      reply => parseInvitationWithdrawn(fromWire(reply), householdId, invitationId), action);
+  }
+  async removeMember(householdId: string, userId: string, review: string, action?: AccountAction): Promise<void> {
+    const path = '/api/v2/households/' + encodeURIComponent(householdId) +
+      '/members/' + encodeURIComponent(userId) + '/remove';
+    return this.change('POST', path, undefined, {review},
+      reply => parseMemberRemoved(fromWire(reply), householdId, userId), action);
+  }
+  async invite(
+    householdId: string, email: string, role: AccountHousehold['role'], action?: AccountAction,
+  ): Promise<IssuedInvitation> {
     const target = email.trim().toLowerCase();
     return this.change('POST', '/api/v2/households/' + encodeURIComponent(householdId) + '/invitations',
-      undefined, {email: target, role: 'owner'}, reply => {
-        const code = string(reply.invitation_code).trim();
-        if (!code || reply.email !== target || reply.role !== 'owner') throw new Error('Invitation mismatch.');
-        return code;
+      undefined, {email: target, role}, reply => {
+        const receipt = parseIssuedInvitation(fromWire(reply), householdId, target, role);
+        if (Date.parse(receipt.expiresAt) <= Date.now())
+          throw new ApiError(410, 'The invitation expired. Review the recipient before creating another.', 'invitation_removed');
+        return receipt;
       }, action);
   }
-  async acceptInvitation(code: string, action?: AccountAction): Promise<void> {
-    await this.change('POST', '/api/v2/invitations/accept', undefined,
-      {invitation_code: code.trim(), accept_ownership: true}, reply => {
-        if (!string(reply.household_id).trim() ||
-            (reply.role !== 'owner' && reply.role !== 'manager' && reply.role !== 'viewer'))
-          throw new Error('Invitation mismatch.');
-      }, action);
+  async acceptInvitation(code: string, action?: AccountAction): Promise<AcceptedInvitation> {
+    return this.change('POST', '/api/v2/invitations/accept', undefined,
+      {invitation_code: code.trim(), accept_ownership: true}, reply => parseAcceptedInvitation(fromWire(reply)), action);
   }
   async deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
     const result = await this.call('POST', '/api/v2/auth/account/delete',
@@ -635,6 +664,7 @@ export class Api {
       lifecycle: 'lifecycle',
       cloud: `cameras/${target}/cloud-inference`,
       classification: `lights/${target}/classification`,
+      retire: `lights/${target}/retire`,
       occupancy: `occupancy/${target}/reconcile`,
     };
     const method = (kind === 'mode' && !held) || kind === 'classification' ? 'PATCH' : 'POST';
@@ -644,6 +674,8 @@ export class Api {
       if (kind === 'occupancy') {
         if (typeof body.count !== 'number') throw new Error('Invalid count.');
         parseOccupancyReceipt(fromWire(reply), home, id, key, body.count);
+      } else if (kind === 'retire') {
+        confirmRetiredSelection(fromWire(reply), home, id, body.expected_entity_id, body.expected_config_revision);
       } else if (kind === 'lifecycle') {
         if (reply.id !== home || reply.lifecycle !== body.lifecycle) throw new Error('Lifecycle mismatch.');
       } else if (kind === 'resumeAll') {

@@ -130,12 +130,23 @@ function installProbe() {
       log.push(key);
       if (key === 'start' || key === 'account') return {...initial, page: {...signed, title: 'Account', signedIn: false,
         actions: [login, {key: 'device', label: 'Use browser'}], navigation: []}};
+      if (key === 'device' && window.trial.localLogin) return {...initial, page: {...signed, signedIn: false,
+        title: 'Sign in on this computer', description:'Use your email and authenticator.', actions:[login], navigation:[]}};
       if (key === 'device') return {...initial, page: {...signed, title: 'Approve this computer', signedIn: false,
         description: 'Enter EXAMPLE-CODE at https://studio.invalid/device', navigation: [],
         actions: [{key: 'deviceComplete', label: 'Finish sign-in'}]}};
       if (key === 'deviceComplete') return {...initial, page: {...signed, failed: true, signedIn: false,
         description: 'Still waiting for approval.', retry: {key: 'deviceComplete', label: 'Try again'}}};
       if (key === 'login') return {...initial, page: signed};
+      if (key === 'homes' && window.trial.cold) return {...initial, page:{...signed,
+        title:'Coordinator unavailable', localOnly:true, rows:[{title:'Reading room',detail:'north',
+          actions:[{key:'reviewLocalPause',label:'Review local pause',target:'review-opaque'}]}]}};
+      if (key === 'reviewLocalPause' && target === 'review-opaque') return {...initial, page:{...signed,
+        title:'Review local pause',localOnly:true,description:'Reading room (north) · Controller writer-1 · Configuration 8',
+        actions:[{key:'confirmLocalPause',label:'Pause locally',target:'pending-opaque',
+          confirm:'Pause automation in Reading room (north)? Lights may stay on.'}, homes]}};
+      if (key === 'confirmLocalPause' && target === 'pending-opaque') return {...initial, page:{...signed,
+        title:'Local pause',localOnly:true,description:'Local pause confirmed. Shadow · Configuration 9'}};
       if (key === 'homes') {
         if (!reads++) return {...initial, page: {...signed, title: 'Action needs attention', failed: true,
           description: 'Could not load properties.', retry: {...homes, label: 'Try again'}}};
@@ -172,6 +183,9 @@ function installProbe() {
       if (key === 'clear' || key === 'reconcile' || key === 'active') {
         window.trial[key] = {target, fields};
         return {...room, page:{...room.page, title:key === 'active' ? 'Request accepted' : 'Occupancy correction',
+          ...(key === 'reconcile' && {description:'Queued for the controller', capturedSequence: room.snapshot.eventSequence,
+            correction:{correctionId:'a'.repeat(43), sectionId:target, requestedCount:Number(fields.count), label:'Room',
+              cleanupWarning:'Unlock local storage to clear the retry key.'}}),
           actions:key === 'active' ? [] : [{key:'occupancy', label:'Refresh occupancy'}]}};
       }
       if (key === 'cameras') return {...room, page: {...room.page, title: 'Cameras', role:room.snapshot.home.role, revision: 7,
@@ -626,6 +640,12 @@ module.exports = async function workspace(probes) {
   await currentSection('Controller');
   await click('.workspace .crumb');
   await visible('[data-action=phones]');
+  await evaluate('window.trial.update(room => {room.edge.state="pairing"; room.edge.pairingExpiresAt="2099-07-01T12:00:00Z";})');
+  await until(async () => (await text()).includes('Code expires'), 'pairing deadline');
+  await evaluate('window.trial.update(room => {room.edge.state="unpaired"; delete room.edge.pairingExpiresAt;})');
+  await until(async () => (await text()).includes('unpaired · Last seen'), 'current controller state on the open page');
+  assert.doesNotMatch(await text(), /Code expires/);
+  await evaluate('window.trial.update(room => {room.edge.state="online";})');
   await action('pair');
   await visible('.sensitive');
   await action('setupEdge');
@@ -708,6 +728,21 @@ module.exports = async function workspace(probes) {
   await action('fixture');
   await visible('[data-action=off]');
   await currentSection('Lights');
+  await evaluate('window.trial.connection("reconnecting")');
+  await until(() => evaluate('document.querySelector("button.connection").textContent.includes("reconnecting")'), 'fixture disconnect');
+  await screenshot('compact-offline-light', 640, 620);
+  const context = () => evaluate(`[...document.querySelectorAll('header .context span, header button.connection')]
+    .map(el => el.getBoundingClientRect().width > 0 ? el.innerText.trim() : '')`);
+  for (const width of [640, 400]) {
+    if (width === 400) await screenshot('zoomed-offline-light', width, 620);
+    const [property, status] = await context();
+    assert.equal(property, 'Studio · test fixture');
+    assert.match(status, /reconnecting/);
+    assert.match(await text(), /Last known state · reconnecting/);
+  }
+  await evaluate('window.trial.connection("live")');
+  await until(async () => !(await text()).includes('Last known state · reconnecting'), 'live context restored');
+  await screenshot('compact-current-light', 800, 560);
   const openedFixture = await count('fixture');
   await click('.workspace .detail button.plain');
   assert.equal(await count('fixture'), openedFixture + 1, 'refresh the reviewed fixture without a control request');
@@ -912,6 +947,13 @@ module.exports = async function workspace(probes) {
   assert.match(await browseText(), /external override/i);
   assert.match(await browseText(), /forced off/i);
   await screenshot('light-overrides', 800, 560);
+  await find();
+  await write(browseFilter, 'external');
+  assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), 'Filter readings');
+  assert.equal(await evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", ' +
+    '{key:"Escape",bubbles:true,cancelable:true}))'), false);
+  await until(() => evaluate('document.activeElement.value === "" && document.querySelectorAll(".related-readings .results button").length === 2'),
+    'Escape clears search while the override list keeps focus');
   await write(browseFilter, 'external');
   await update('room.lights[0].overrideMode = "auto";');
   await until(async () => (await browseText()).includes('No matching readings'), 'a resumed override leaves the list');
@@ -1105,6 +1147,15 @@ module.exports = async function workspace(probes) {
   assert.deepEqual(await evaluate('window.trial.reconcile'), {target:'other', fields:{
     count:'12', reviewedRevision:'7', reviewedWorldRevision:'5', reviewedCount:'7',
   }});
+  await update(`room.occupancyCorrections = [{correctionId:'b'.repeat(43), sectionId:'other',
+    worldRevision:5, requestedCount:12, status:'applied'}]`);
+  await until(async () => (await text()).includes('Controller result unavailable'), 'another request never confirms this correction');
+  await update(`room.occupancyCorrections.push({correctionId:'a'.repeat(43), sectionId:'other',
+    worldRevision:5, requestedCount:12, status:'rejected'})`);
+  await until(async () => (await text()).includes('Controller rejected the correction to 12'), 'rejection while viewing the receipt');
+  assert.match(await text(), /retry key/);
+  assert.doesNotMatch(await text(), /Queued for the controller/);
+  assert.equal(await count('reconcile'), 1);
   await nav('Properties');
   await action('select');
   await visible('.room');
@@ -1201,5 +1252,33 @@ module.exports = async function workspace(probes) {
   await click('.content > .row button');
   await visible('.service button:enabled');
   assert.equal(await count('operate'), 1);
+  await evaluate('window.trial.cold = true');
+  await nav('Properties');
+  await visible('[data-action=reviewLocalPause]');
+  assert.equal(await evaluate('document.querySelector(".connection").textContent.trim()'), 'Offline');
+  await action('reviewLocalPause');
+  await visible('[data-action=confirmLocalPause]');
+  assert.match(await text(), /Reading room.*north.*writer-1.*Configuration 8/);
+  assert.equal(await evaluate('!!document.querySelector(".room, [data-action=active]")'), false);
+  await action('confirmLocalPause');
+  await visible('dialog[aria-label="Pause locally"]');
+  assert.match(await evaluate('document.querySelector("dialog").innerText'), /Lights may stay on/);
+  assert.doesNotMatch(await evaluate('document.body.innerText'), /pending-opaque|review-opaque/);
+  assert.equal(await count('confirmLocalPause'), 0);
+  await click('dialog .ghost');
+  await action('confirmLocalPause');
+  await submit();
+  await until(async () => (await text()).includes('Shadow · Configuration 9'), 'local receipt without remote refresh');
+  assert.equal(await count('confirmLocalPause'), 1);
+  assert.equal(await evaluate('!!document.querySelector("dialog, [data-action=confirmLocalPause]")'), false);
+  await evaluate('window.trial.localLogin = true');
+  await nav('Account');
+  await action('device');
+  await visible('.workspace [data-action=login]');
+  assert.match(await text(), /Sign in on this computer/);
+  assert.doesNotMatch(await text(), /EXAMPLE-CODE/);
+  await action('login');
+  await visible('dialog [name=password]');
+  await click('dialog .ghost');
   console.log('Workspace sign-in, safe retries, revocation, configuration review and service recovery passed.');
 };

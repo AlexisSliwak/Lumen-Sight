@@ -76,13 +76,12 @@ export class CameraSupervisor {
   readonly #runs = new Map<string, CameraRun>();
   // Inventory survives a decoder stop. Only reconciliation can retire a source.
   readonly #calibrated = new Map<string, Set<string>>();
-  readonly #epochs = new Map<string, EpochEntry>();
+  readonly #epochs = new Map<string, Map<number, EpochEntry & {deadline: NodeJS.Timeout}>>();
   readonly #epochMs: number;
   readonly #lastFlushedEpoch = new Map<string, number>();
   readonly #lastObservedMs = new Map<string, number>();
   #clockTimer: NodeJS.Timeout | undefined;
   #startedAtMs = 0;
-  #flushTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
   #generation = 0;
   readonly #submissions: EpochEntry[] = [];
@@ -142,14 +141,15 @@ export class CameraSupervisor {
     this.#controllers.clear();
     this.#runs.clear();
     this.#calibrated.clear();
+    for (const pending of this.#epochs.values()) {
+      for (const entry of pending.values()) clearTimeout(entry.deadline);
+    }
     this.#epochs.clear();
     this.#submissions.length = 0;
     this.#lastFlushedEpoch.clear();
     this.#lastObservedMs.clear();
-    clearTimeout(this.#flushTimer);
     clearInterval(this.#reconcileTimer);
     clearInterval(this.#clockTimer);
-    this.#flushTimer = undefined;
     this.#reconcileTimer = undefined;
     this.#clockTimer = undefined;
   }
@@ -202,15 +202,10 @@ export class CameraSupervisor {
           cloud = current;
           // Every fallback supersedes pending local work, even between health writes.
           run.failedRevision = ++run.revision;
-          if (!current.cloudFallbackActive || this.#now() - run.lastHealthMs >= 10_000) {
-            run.lastHealthMs = this.#now();
-            await this.#options.runtime.updateCameraState(
-              camera.homeId,
-              camera.id,
-              'degraded',
-              {diagnostic: 'Using owner-approved encrypted cloud inference fallback.',
-                cloudFallbackActive: true, healthIssue: issue},
-            );
+          if (!current.cloudFallbackActive) {
+            await this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'degraded',
+              {diagnostic: 'Local inference failed. Trying owner-approved cloud inference.',
+                cloudFallbackActive: false, healthIssue: issue});
           }
           if (!this.#currentCamera(run)) return;
           issue = 'cloud_failed';
@@ -224,6 +219,16 @@ export class CameraSupervisor {
               continue;
             }
             throw error;
+          }
+          // Only a matching worker response confirms that this camera used fallback.
+          const source = this.#currentCamera(run);
+          if (!source) return;
+          if (!this.#options.runtime.fallbackCurrent(current)) continue;
+          if (!source.cloudFallbackActive || this.#now() - run.lastHealthMs >= 10_000) {
+            run.lastHealthMs = this.#now();
+            await this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'degraded',
+              {diagnostic: 'Using owner-approved encrypted cloud inference fallback.',
+                cloudFallbackActive: true, healthIssue: 'inference_failed'});
           }
         }
         if (!this.#currentCamera(run)) return;
@@ -265,13 +270,6 @@ export class CameraSupervisor {
     if (this.#rejectLate(run, frame)) return;
     this.#lastObservedMs.set(camera.homeId,
       Math.max(this.#lastObservedMs.get(camera.homeId) ?? 0, monotonicMs));
-    const epochKey = `${camera.homeId}:${epoch}`;
-    const entry: EpochEntry = this.#epochs.get(epochKey) ?? {
-      homeId: camera.homeId,
-      monotonicMs: epoch * this.#epochMs,
-      cameraObservations: new Map(),
-      runs: new Map(),
-    };
     const observations: Array<WorldPoseObservation & {readonly cameraId: string}> = [];
     for (const [index, detection] of detections.entries()) {
       const observation = poseToWorld(
@@ -283,42 +281,49 @@ export class CameraSupervisor {
       );
       if (observation) observations.push({...observation, cameraId: camera.id});
     }
+    const homeId = camera.homeId;
+    let pending = this.#epochs.get(homeId);
+    if (!pending) {
+      pending = new Map();
+      this.#epochs.set(homeId, pending);
+    }
+    let entry = pending.get(epoch);
+    if (!entry) {
+      // A new batch gets its own window. Replacing a frame never extends it.
+      entry = {
+        homeId, monotonicMs: epoch * this.#epochMs,
+        cameraObservations: new Map(), runs: new Map(),
+        deadline: setTimeout(() => this.#flushThrough(homeId, epoch), this.#epochMs),
+      };
+      pending.set(epoch, entry);
+    }
     // A frame is a complete observation, including an empty scene. Retain only
     // the latest frame per camera so a burst cannot create duplicate people.
     entry.runs.set(camera.id, {run, revision: ++run.revision, ...(cloud ? {cloud} : {}),
       unlocalized: detections.length > observations.length});
     entry.cameraObservations.set(camera.id, observations);
-    this.#epochs.set(epochKey, entry);
-    for (const pending of [...this.#epochs.keys()]
-      .filter((key) => key.startsWith(`${camera.homeId}:`))
-      .map((key) => Number(key.slice(key.lastIndexOf(':') + 1)))
-      .sort((a, b) => a - b)) {
-      if (pending < epoch) void this.#flush(camera.homeId, pending);
-    }
-    if (this.#flushTimer) return;
-    this.#flushTimer = setTimeout(() => {
-      this.#flushTimer = undefined;
-      const pendingKeys = [...this.#epochs.keys()].sort((left, right) => {
-        const leftEpoch = Number(left.slice(left.lastIndexOf(':') + 1));
-        const rightEpoch = Number(right.slice(right.lastIndexOf(':') + 1));
-        return leftEpoch - rightEpoch || left.localeCompare(right);
-      });
-      for (const pendingKey of pendingKeys) {
-        const separator = pendingKey.lastIndexOf(':');
-        void this.#flush(
-          pendingKey.slice(0, separator),
-          Number(pendingKey.slice(separator + 1)),
-        );
-      }
-    }, this.#epochMs);
+    if (pending.size > 1) this.#flushThrough(homeId, epoch - 1);
   }
 
-  #flush(homeId: string, epoch: number): void {
-    const key = `${homeId}:${epoch}`;
-    const entry = this.#epochs.get(key);
-    if (!entry || epoch <= (this.#lastFlushedEpoch.get(homeId) ?? -1)) return;
-    this.#epochs.delete(key);
-    this.#lastFlushedEpoch.set(homeId, epoch);
+  #flushThrough(homeId: string, through: number): void {
+    const pending = this.#epochs.get(homeId);
+    if (!pending) return;
+    // Inference can complete out of order across cameras.
+    for (const epoch of [...pending.keys()].sort((a, b) => a - b)) {
+      if (epoch > through) break;
+      const entry = pending.get(epoch);
+      if (!entry) continue;
+      clearTimeout(entry.deadline);
+      pending.delete(epoch);
+      this.#submitEpoch(entry);
+    }
+    if (!pending.size) this.#epochs.delete(homeId);
+  }
+
+  #submitEpoch(entry: EpochEntry): void {
+    const epoch = entry.monotonicMs / this.#epochMs;
+    if (epoch <= (this.#lastFlushedEpoch.get(entry.homeId) ?? -1)) return;
+    this.#lastFlushedEpoch.set(entry.homeId, epoch);
     // Match the decoder's bound and retain recent evidence when the core stalls.
     const dropped = this.#submissions.length >= 3 ? this.#submissions.shift() : undefined;
     if (dropped) void this.#degrade(dropped, 'processing_busy', 'Dropped stale frame while the native core was busy.');
@@ -422,17 +427,11 @@ export class CameraSupervisor {
       if (this.#options.homeId && home.id !== this.#options.homeId) continue;
       // Retain normal inter-frame visibility; a silent camera cannot freeze time.
       if (epoch * this.#epochMs - (this.#lastObservedMs.get(home.id) ?? this.#startedAtMs) < 1000) continue;
-      for (const entry of [...this.#epochs.values()]
-        .filter((value) => value.homeId === home.id && value.monotonicMs <= epoch * this.#epochMs)
-        .sort((left, right) => left.monotonicMs - right.monotonicMs)) {
-        void this.#flush(home.id, entry.monotonicMs / this.#epochMs);
-      }
-      if (epoch <= (this.#lastFlushedEpoch.get(home.id) ?? -1)) continue;
-      this.#epochs.set(`${home.id}:${epoch}`, {
+      this.#flushThrough(home.id, epoch);
+      this.#submitEpoch({
         homeId: home.id, monotonicMs: epoch * this.#epochMs,
         cameraObservations: new Map(), runs: new Map(),
       });
-      void this.#flush(home.id, epoch);
     }
   }
 

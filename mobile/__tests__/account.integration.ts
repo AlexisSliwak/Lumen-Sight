@@ -9,8 +9,10 @@ import {integer, list, object, string} from '../src/validation';
 import {memoryCredentials, nativeFixture} from './helpers';
 
 const email = 'owner@example.test', password = 'correct horse battery staple';
+const recipient = 'guest@example.test';
 async function withPhone(check: (
   phone: Controller, recovery: string, report: (worldRevision: number, count: number, edgeId?: string) => Promise<void>,
+  enroll: () => Promise<Api>,
 ) => Promise<void>) {
   const origin = 'https://phone.test';
   const credentials = memoryCredentials({saved: 'intact'});
@@ -47,6 +49,14 @@ async function withPhone(check: (
     await check(phone, string(fixture.recovery), async (worldRevision, count, edgeId = 'test-edge') => {
       server.send({kind: 'observation', worldRevision, count, edgeId});
       expect(await receive()).toEqual({observed: true});
+    }, async () => {
+      server.send({kind:'guest', email:recipient});
+      const guest = await receive();
+      const visitor = new Api(origin, memoryCredentials({}), async () => 'guest-integration-' + ++issued, send, native);
+      const challenge = await visitor.login(recipient, password);
+      if (!challenge) throw new Error('Missing guest challenge');
+      await visitor.totp(challenge, string(guest.code));
+      return visitor;
     });
   } finally {
     if (server.connected) server.disconnect();
@@ -88,6 +98,43 @@ test('phone login, activation checks, session revocation, export and deletion ag
     expect(phone.getSnapshot()).toMatchObject({session: 'signedOut', error: null});
     expect(await api.restore()).toBe(false);
     expect(await api.credentials.read('saved')).toBe('intact');
+  }), 120000);
+
+test('the phone grants a household role, withdraws an offer and removes access without ending the other account', () =>
+  withPhone(async ({api}, _recovery, _report, enroll) => {
+    const guest = await enroll();
+    const [owned] = (await api.account()).households;
+    if (!owned) throw new Error('Missing household');
+    const other = (await guest.account()).households;
+    const issue = (role:'viewer'|'manager'|'owner') => api.invite(owned.id,recipient,role);
+    const original = await issue('viewer');
+    const pending = await api.householdAccess(owned.id);
+    expect(pending.invitations).toEqual([{email:recipient,role:'viewer',invitationId:original.invitationId,
+      expiresAt:original.expiresAt}]);
+    expect(JSON.stringify(pending)).not.toContain(original.invitationCode);
+    const archive = await api.exportAccount(await api.account());
+    expect(archive).not.toContain(original.invitationCode);
+    expect(archive).not.toContain(recipient);
+    await api.withdrawInvitation(owned.id,original.invitationId,pending.review);
+    await expect(guest.acceptInvitation(original.invitationCode)).rejects.toMatchObject({code:'invalid_invitation'});
+    const offered = await issue('manager');
+    await expect(guest.acceptInvitation(offered.invitationCode)).resolves.toEqual({householdId:owned.id,role:'manager'});
+    await expect(guest.householdAccess(owned.id)).rejects.toMatchObject({status:403});
+    const lower = await issue('viewer');
+    await expect(guest.acceptInvitation(lower.invitationCode)).resolves.toEqual({householdId:owned.id,role:'manager'});
+    expect(await guest.homes()).toEqual([expect.objectContaining({role:'manager',householdId:owned.id})]);
+    const reviewed = await api.householdAccess(owned.id);
+    const member = reviewed.members.find(m => m.email === recipient);
+    if (!member) throw new Error('Missing member');
+    const promotion = await issue('owner');
+    await expect(api.removeMember(owned.id,member.userId,reviewed.review)).rejects.toMatchObject({code:'household_changed'});
+    const latest = await api.householdAccess(owned.id);
+    await api.removeMember(owned.id,member.userId,latest.review);
+    await expect(guest.acceptInvitation(promotion.invitationCode)).rejects.toMatchObject({code:'invalid_invitation'});
+    expect((await guest.account()).households).toEqual(other);
+    expect(await guest.homes()).toEqual([]);
+    expect(await guest.restore()).toBe(true);
+    expect(await api.credentials.read('lumen_pending_requests_v1')).toBeNull();
   }), 120000);
 
 test('the coordinator rejects counts, worlds and controllers that changed before the phone request arrived', () =>

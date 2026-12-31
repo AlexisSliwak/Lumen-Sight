@@ -34,6 +34,93 @@ async function fixture(context: TestContext, fetchImplementation: typeof fetch, 
   return {sessions, client, workspace, lock: () => { locked = true; }};
 }
 
+test('local browser approval either matches the trusted server or offers direct enrollment', async context => {
+  const direct = 'http://127.0.0.1:8787';
+  const hosted = 'https://studio.example.test/tenant';
+  const opened: string[] = [];
+  let verificationUri = '';
+  const {sessions} = await fixture(context, async () => { throw Error('unexpected request'); });
+  const app = (server: string) => new DesktopWorkspace(server, {
+    connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore: sessions(),
+      fetchImplementation: async input => {
+        assert.equal(String(input), server + '/api/v2/auth/device/start');
+        return Response.json({device_code:'private-device', user_code:'DISPLAY-CODE',
+          verification_uri: verificationUri, interval: 1, expires_in: 60});
+      }}),
+    browse: url => opened.push(url), guide: async () => '', stopGuide: async () => {},
+    diagnostics: async () => ({description: '', healthy: true}), openModel: async () => {},
+  });
+  const workspace = app(direct);
+  await sessions().clear(direct);
+  const start = await workspace.request('start', '', '', {});
+  assert.match(start.description ?? '', /private stack.*sign in/i);
+  for (verificationUri of ['https://127.0.0.1:8789/device', 'http://localhost:8787/device']) {
+    const page = await workspace.request('device', '', '', {});
+    assert.ok(page.actions?.some(item => item.key === 'login'));
+    assert.ok(page.actions?.some(item => item.key === 'register'));
+    assert.ok(!page.actions?.some(item => item.key === 'device' || item.key === 'deviceComplete'));
+    assert.doesNotMatch(JSON.stringify(page), /private-device|DISPLAY-CODE/);
+    await assert.rejects(workspace.request('deviceComplete', '', '', {}), /fresh sign-in/);
+  }
+  for (verificationUri of ['https://another.test/device', direct + '/device?next=other', direct + '/private-device']) {
+    await assert.rejects(workspace.request('device', '', '', {}), /another server/);
+  }
+  assert.deepEqual(opened, []);
+  for (const server of [direct, hosted]) {
+    await sessions().clear(server);
+    verificationUri = server + '/device';
+    const page = await app(server).request('device', '', '', {});
+    assert.ok(page.actions?.some(item => item.key === 'deviceComplete'));
+  }
+  assert.deepEqual(opened, [direct + '/device', hosted + '/device']);
+});
+
+test('phone setup requires a trusted address shared with the phone before offering any code', async context => {
+  const home = {id:'north', name:'Home', role:'owner', configRevision:3, worldRevision:0, eventSequence:1};
+  const pairingRequests: string[] = [];
+  let fingerprint = 'a'.repeat(64);
+  const pending: {beforeReply?: () => Promise<void>} = {};
+  const {workspace, sessions} = await fixture(context, async (input, init) => {
+    const {origin, pathname} = new URL(String(input));
+    if (pathname.endsWith('/homes')) return Response.json({homes:[home]});
+    if (pathname.endsWith('/runtime')) return Response.json({homeId:home.id,home,
+      edge:{id:'controller',homeId:home.id},cameras:[],lights:[],zones:[],occupancy:[]});
+    if (origin === endpoint) return Response.json(home);
+    assert.equal(pathname, '/api/v2/homes/north/mobile-pairings');
+    assert.deepEqual(JSON.parse(String(init?.body)), {advertised_endpoint:origin});
+    pairingRequests.push(origin);
+    await pending.beforeReply?.();
+    return Response.json({pairing_code:'GOOD-CODE', expires_at:'2099-01-01', edge_fingerprint:fingerprint});
+  });
+  await workspace.request('start', '', '', {});
+  await workspace.request('select', '', home.id, {});
+  const bind = (host: string) => sessions().update(endpoint, session => ({...session,
+    localEdges:{north:{endpoint:'https://' + host + ':7341',token:'fake-local-binding'}}}));
+  for (const host of ['localhost','localhost.','desk.localhost','127.0.0.1','127.12.7.1','[::1]','[::ffff:7f00:1]','0.0.0.0','[::]']) {
+    await bind(host);
+    const page = await workspace.request('phone', home.id, '', {});
+    assert.match(page.description ?? '', /this computer.*HTTPS.*Bind local edge.*fresh code/is);
+    assert.equal(page.pairingFor, undefined);
+    assert.ok(page.actions?.some(a => a.key === 'edge'));
+    assert.doesNotMatch(JSON.stringify(page), /GOOD-CODE|fake-local-binding/);
+  }
+  assert.deepEqual(pairingRequests, []);
+  await bind('edge.lan');
+  const offer = await workspace.request('phone', home.id, '', {});
+  assert.equal(offer.pairingFor, 'phone');
+  assert.match(offer.description ?? '', /GOOD-CODE.*https:\/\/edge\.lan:7341/s);
+  assert.deepEqual(pairingRequests, ['https://edge.lan:7341']);
+  fingerprint = '';
+  await assert.rejects(workspace.request('phone', home.id, '', {}), /identity/);
+  fingerprint = 'b'.repeat(64);
+  pending.beforeReply = async () => { await bind('other.lan'); };
+  await assert.rejects(workspace.request('phone', home.id, '', {}), /controller changed/);
+  delete pending.beforeReply;
+  const replacement = await workspace.request('phone', home.id, '', {});
+  assert.match(replacement.description ?? '', /GOOD-CODE.*https:\/\/other\.lan:7341/s);
+  assert.doesNotMatch(replacement.description ?? '', /edge\.lan/);
+});
+
 test('a lost or mismatched clear receipt can only confirm the same section, home, count and intent', async context => {
   const keys: string[] = [];
   let patch: Record<string, unknown> = {};
@@ -76,6 +163,24 @@ test('a lost correction receipt is retryable only for the same reviewed world an
   await assert.rejects(clear(3, 3));
   assert.equal(new Set(keys).size, 3);
   assert.equal((await clear(3, 2)).requestId, keys[0]);
+});
+
+test('a full controller queue releases only the definitively refused retry key', async context => {
+  const keys: string[] = [];
+  const {client} = await fixture(context, async (_url, init) => {
+    const id = new Headers(init?.headers).get('idempotency-key');
+    assert.ok(id);
+    keys.push(id);
+    if (keys.length === 1) throw new TypeError('fetch failed');
+    if (keys.length === 2) return Response.json({error: {code: 'corrections_pending', message: 'Queue is full.'}},
+      {status: 409});
+    return Response.json({home_id:'north', section_id:'study', request_id:id, requested_count:0, status:'queued'});
+  });
+  const clear = (count: number) => client().clearOccupancy('study', 'north', {worldRevision: 4, count});
+  await assert.rejects(clear(1));
+  await assert.rejects(clear(2), /Queue is full/);
+  assert.equal((await clear(1)).requestId, keys[0]);
+  assert.notEqual((await clear(2)).requestId, keys[1]);
 });
 
 test('reviewed clears and exact corrections share a section but only retry the same requested count', async context => {
@@ -195,6 +300,86 @@ test('a late correction receipt preserves newer unresolved counts in the same se
   assert.equal((await clear(2)).requestId, keys[1]);
 });
 
+test('desktop invitations select a role, validate the exact deadline and clear an expired retry', async t => {
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  const requests: {key: string; role: string}[] = [];
+  let expired = false;
+  const {workspace, sessions} = await fixture(t, async (url, init) => {
+    assert.equal(new URL(String(url)).pathname, '/api/v2/households/family/invitations');
+    const key = new Headers(init?.headers).get('idempotency-key');
+    assert.ok(key);
+    const {role, email} = JSON.parse(String(init?.body));
+    requests.push({key, role});
+    return Response.json({household_id:'family', invitation_id:'offer', invitation_code:'private-offer',
+      email, role, expires_at: expired ? new Date(0).toISOString() : until}, {status: 201});
+  });
+  for (const role of ['Viewer', 'Manager', 'Owner']) {
+    const page = await workspace.request(role === 'Owner' ? 'inviteOwner' : 'inviteMember', '', 'family',
+      {email:'person@test.invalid', role});
+    assert.equal(page.expiresAtMs, Date.parse(until));
+    assert.equal(page.invitationFor, 'family');
+    assert.match(page.description ?? '', /private-offer/);
+    assert.equal(requests.at(-1)?.role, role.toLowerCase());
+  }
+  await assert.rejects(workspace.request('inviteMember', '', 'family', {email:'other@test.invalid', role:'Owner'}), /role/i);
+  expired = true;
+  const invite = () => workspace.request('inviteMember', '', 'family', {email:'person@test.invalid', role:'Viewer'});
+  const gone = await invite();
+  assert.doesNotMatch(JSON.stringify(gone), /private-offer/);
+  assert.match(gone.title, /expired/i);
+  expired = false;
+  await invite();
+  assert.equal(new Set(requests.map(item => item.key)).size, 5);
+  assert.doesNotMatch(JSON.stringify(await sessions().load(endpoint)), /private-offer|person@test/);
+});
+
+test('desktop rosters bind each withdrawal or member removal to a current review and household', async t => {
+  const actions: string[] = [];
+  let version = 0;
+  const {workspace} = await fixture(t, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/access')) return Response.json({household_id:'family', name:'Same name',
+      review:'review-' + ++version, members:[
+        {user_id:'owner', email:'owner@test.invalid', role:'owner'},
+        {user_id:'guest', email:'guest@test.invalid', role:'manager'},
+      ], invitations:[{invitation_id:'pending', email:'guest@test.invalid', role:'owner',
+        expires_at:new Date(Date.now() + 60_000).toISOString(), invitation_code:'never-show'}]});
+    assert.equal(init?.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init?.body)), {review:'review-' + version});
+    assert.ok(new Headers(init?.headers).get('idempotency-key'));
+    actions.push(path);
+    return path.endsWith('/withdraw')
+      ? Response.json({household_id:'family', invitation_id:'pending', withdrawn:true})
+      : Response.json({household_id:'family', user_id:'guest', removed:true});
+  });
+  const directory = () => workspace.request('householdAccess', '', 'family', {});
+  const first = await directory();
+  assert.doesNotMatch(JSON.stringify(first), /never-show/);
+  assert.equal(first.rows?.filter(row => row.actions?.some(a => a.key === 'removeMember')).length, 1);
+  const stale = first.rows?.flatMap(row => row.actions ?? []).find(a => a.key === 'removeMember');
+  assert.ok(stale?.target && stale.confirm);
+  assert.match(stale.confirm, /guest@test\.invalid/);
+  assert.match(stale.confirm, /owner invitation/i);
+  assert.match(stale.confirm, /every property/i);
+  assert.match(stale.confirm, /expires/i);
+  assert.match(stale.confirm, /phone/i);
+  const second = await directory();
+  await assert.rejects(workspace.request('removeMember', '', stale.target, {}), /review/i);
+  const cancel = second.rows?.flatMap(row => row.actions ?? []).find(a => a.key === 'withdrawInvitation');
+  assert.ok(cancel?.target && cancel.confirm);
+  assert.match(cancel.confirm, /expires/i);
+  assert.match(cancel.confirm, /membership.*unchanged/i);
+  const withdrawn = await workspace.request('withdrawInvitation', '', cancel.target, {});
+  assert.match(withdrawn.title, /withdrawn/);
+  const remove = (await directory()).rows?.flatMap(row => row.actions ?? []).find(a => a.key === 'removeMember');
+  assert.ok(remove?.target);
+  const removed = await workspace.request('removeMember', '', remove.target, {});
+  assert.match(removed.title, /removed/);
+  assert.match(removed.description ?? '', /phone/i);
+  assert.deepEqual(actions, ['/api/v2/households/family/invitations/pending/withdraw',
+    '/api/v2/households/family/members/guest/remove']);
+});
+
 for (const operation of ['invite', 'accept']) {
   test(operation + ' retries preserve a protected identity only for the same account and reviewed input', async context => {
     const keys: string[] = [];
@@ -209,10 +394,11 @@ for (const operation of ['invite', 'accept']) {
       keys.push(id);
       if (lost) throw new TypeError('fetch failed');
       return Response.json({household_id: 'household', invitation_code: 'one-time-token', role: 'owner',
+        invitation_id: 'offer', expires_at: '2099-01-01T00:00:00Z',
         email: 'recipient@test.invalid'});
     });
     const submit = (recipient = 'recipient', household = 'household') => operation === 'invite'
-      ? client().inviteOwner(household, recipient + '@test.invalid')
+      ? client().inviteMember(household, recipient + '@test.invalid', 'owner')
       : client().acceptInvitation(recipient + '-private-code');
     await assert.rejects(submit());
     await assert.rejects(submit('other'));
@@ -239,9 +425,10 @@ test('a replaced session cannot publish an earlier account’s delayed invitatio
   const {client, sessions} = await fixture(context, async () => {
     started.resolve();
     await resume.promise;
-    return Response.json({invitation_code: 'private', role: 'owner', email: 'owner@test.invalid'});
+    return Response.json({household_id: 'family', invitation_id: 'offer', expires_at: '2099-01-01T00:00:00Z',
+      invitation_code: 'private', role: 'owner', email: 'owner@test.invalid'});
   });
-  const result = assert.rejects(client().inviteOwner('family', 'owner@test.invalid'), /session changed/);
+  const result = assert.rejects(client().inviteMember('family', 'owner@test.invalid', 'owner'), /session changed/);
   await started.promise;
   await sessions().update(endpoint, current => ({...current, authGeneration: 'other-account'}));
   resume.resolve();
@@ -252,6 +439,7 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
   const home = {id: 'north', role: 'owner', configRevision: 7, worldRevision: 3, eventSequence: 9, name: 'Studio',
     appliedLifecycle: 'active', appliedConfigRevision: 7};
   const section = {homeId: home.id, sectionId:'patio-1', name:'Back patio', count:2, confidence:'uncertain', kind:'outdoor_property'};
+  const history: unknown[] = [];
   const corrections: {path: string; body: unknown}[] = [];
   const activations: unknown[] = [];
   const readiness = {home_id: home.id, world_revision: 3, config_revision: 7, active_lease: true,
@@ -284,7 +472,8 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
     if (path.endsWith('/runtime') && pending) await pending();
     if (path.endsWith('/runtime')) return Response.json({homeId: home.id, home, configRevision: home.configRevision,
       worldRevision: home.worldRevision, eventSequence: home.eventSequence,
-      edge: {id: 'controller', homeId: home.id, state: 'online'}, lights: [light], cameras: [camera], zones, occupancy: [section]});
+      edge: {id: 'controller', homeId: home.id, state: 'online'}, lights: [light], cameras: [camera], zones, occupancy: [section],
+      occupancy_corrections: history});
     if (path.endsWith('/cameras')) return Response.json({cameras: [camera]});
     if (path.endsWith('/lights')) return Response.json({lights: [light]});
     if (path.endsWith('/occupancy')) return Response.json({sections: [section]});
@@ -293,7 +482,7 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
       corrections.push({path, body});
       if (lockOnCorrection) lock();
       return Response.json({home_id: home.id, section_id: section.sectionId, requested_count: 0,
-        ...(body && typeof body === 'object' && 'count' in body ? {requested_count: body.count} : {}),
+        ...(body && typeof body === 'object' && 'count' in body ? {requested_count: body.count, correction_id: 'e'.repeat(43)} : {}),
         request_id: new Headers(init?.headers).get('idempotency-key'), status: 'queued'});
     }
     const body: unknown = JSON.parse(String(init?.body));
@@ -315,6 +504,8 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
       return Response.json(camera);
     }
     lightCommands.push({path, body});
+    if (path.endsWith('/retire')) return Response.json({home_id:home.id, light_id:light.id, entity_id:light.entityId,
+      retired:true, config_revision:home.configRevision + 1});
     if (path.endsWith('/lights/resume-all')) return Response.json({home_id:home.id, resumed:1});
     if (path.endsWith('/wall-switch')) {
       assert.ok('return_to_auto' in body);
@@ -328,12 +519,88 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
   await workspace.request('start', '', '', {});
   await workspace.request('select', '', home.id, {});
   const request = (key: string, target = '', fields = {}) => workspace.request(key, home.id, target, fields);
-  return {home, section, camera, corrections, activations, readiness, workspace, request, revisions, calibrations, sessions, lightCommands,
+  return {home, section, camera, light, history, corrections, activations, readiness, workspace, request, revisions, calibrations, sessions, lightCommands,
     disconnect: () => { offline = true; },
     lockAfterCorrection: () => { lockOnCorrection = true; },
     rejectAccess: (code: string) => { denied = code; },
     delay: (pause: () => Promise<void>) => { pending = pause; }};
 }
+
+test('retiring a selection binds confirmed Shadow, ownership, controller and the reviewed entity', async t => {
+  const {home, light, request, lightCommands, workspace} = await openProperty(t);
+  const review = async () => (await request('fixture', 'lamp')).actions?.find(a => a.key === 'retireLight');
+  const retire = (target: string) => request('retireLight', target, {reviewedRevision: '7'});
+  assert.equal(await review(), undefined);
+  Object.assign(home, {lifecycle: 'shadow', appliedLifecycle: 'shadow', lifecycleStatus: 'applied'});
+  light.managed = false;
+  light.zoneIds = [];
+  assert.equal(await review(), undefined, 'a wall switch still has control');
+  light.overrideMode = 'auto';
+  home.role = 'manager';
+  assert.equal(await review(), undefined);
+  home.role = 'owner';
+  const first = await review();
+  assert.ok(first?.target);
+  assert.match(first.confirm ?? '', /light\.desk.*Home Assistant/);
+  light.entityId = 'light.other';
+  await assert.rejects(retire(first.target), /review/i);
+  light.entityId = 'light.desk';
+  const second = await review();
+  assert.ok(second?.target);
+  home.worldRevision++;
+  await assert.rejects(retire(second.target), /review/i);
+  home.worldRevision--;
+  const next = await review();
+  assert.ok(next?.target);
+  assert.equal(lightCommands.length, 0);
+  await assert.rejects(retire(first.target), /review/i);
+  const result = await retire(next.target);
+  assert.match(result.title, /retired/i);
+  assert.match(result.description ?? '', /sync/i);
+  assert.deepEqual(lightCommands, [{path: '/api/v2/homes/north/lights/lamp/retire', body: {
+    expected_config_revision: 7, expected_world_revision: 3, expected_edge_id: 'controller', expected_entity_id: 'light.desk',
+  }}]);
+  assert.equal(workspace.lastSnapshot?.configRevision, 7, 'receipt is not a new controller report');
+  await assert.rejects(retire(next.target), /review/i);
+});
+
+test('a different retirement receipt leaves the original protected retry intact', async t => {
+  const keys: string[] = [];
+  const {client} = await fixture(t, async (url, init) => {
+    assert.match(String(url), /\/north\/lights\/lamp\/retire$/);
+    const key = new Headers(init?.headers).get('idempotency-key');
+    assert.ok(key);
+    keys.push(key);
+    return Response.json({home_id:'north', light_id:'lamp', entity_id: keys.length > 1 ? 'light.desk' : 'light.other',
+      retired:true, config_revision:8});
+  });
+  const send = () => client().retireLight('lamp', 'north', {expectedEdgeId:'controller', expectedEntityId:'light.desk',
+    expectedConfigRevision:7, expectedWorldRevision:3});
+  await assert.rejects(send(), /selection was retired/);
+  await send();
+  assert.equal(keys[0], keys[1]);
+  await send();
+  assert.notEqual(keys[2], keys[0]);
+});
+
+test('desktop occupancy shows the latest result for this section and layout without changing its count', async t => {
+  const {request, history, workspace} = await openProperty(t);
+  const correction = {section_id:'patio-1', requested_count:4, world_revision:3};
+  history.push({...correction, correction_id:'a'.repeat(43), status:'applied'},
+    {...correction, correction_id:'b'.repeat(43), status:'rejected'},
+    {...correction, correction_id:'c'.repeat(43), status:'queued', world_revision:2},
+    {...correction, correction_id:'d'.repeat(43), status:'queued', section_id:'patio-2'});
+  const detail = (await request('occupancy')).rows?.[0]?.detail ?? '';
+  assert.match(detail, /2 people/);
+  assert.match(detail, /rejected.*4/);
+  assert.doesNotMatch(detail, /applied|queued/);
+  const receipt = await request('reconcile', 'patio-1',
+    {reviewedRevision:'7', reviewedWorldRevision:'3', reviewedCount:'2', count:'5'});
+  assert.equal(receipt.correction?.correctionId, 'e'.repeat(43));
+  assert.equal(workspace.lastSnapshot?.occupancy[0]?.count, 2);
+  history.push({...correction, correction_id:'bad', status:'applied'});
+  await assert.rejects(request('occupancy'), /Invalid occupancy correction/);
+});
 
 test('live fixture links resolve by ID for both operators and viewers and never select a fallback', async context => {
   const {request, home} = await openProperty(context);
@@ -816,6 +1083,12 @@ test('fixture controls require review, stay blocked through Local Shadow and ret
   assert.deepEqual(await fixture(), []);
 });
 
+test('release review separates writer handoff from stopping local camera capture', async context => {
+  const {request} = await openProperty(context);
+  const review = (await request('edge')).actions?.find(item => item.key === 'release');
+  assert.match(review?.confirm ?? '', /local camera capture.*stop the old controller service/is);
+});
+
 test('offline reads keep the last property available and sign-out explains the unconfirmed remote session', async context => {
   const {workspace, request, disconnect} = await openProperty(context);
   disconnect();
@@ -921,7 +1194,16 @@ test('household actions keep same-named properties and the reviewed creation tar
   const owner = identity.rows?.[1];
   const create = owner?.actions?.find(a => a.key === 'create');
   assert.ok(create?.target && create.confirm?.includes('family-b'));
-  assert.ok(owner?.actions?.find(a => a.key === 'inviteOwner')?.confirm?.includes('family-b'));
+  const ownerInvite = owner?.actions?.find(a => a.key === 'inviteOwner')?.confirm ?? '';
+  assert.match(ownerInvite, /family-b/);
+  assert.match(ownerInvite, /current and future properties/i);
+  const memberInvite = owner?.actions?.find(a => a.key === 'inviteMember')?.confirm ?? '';
+  assert.match(memberInvite, /family-b/);
+  assert.match(memberInvite, /current and future properties/i);
+  assert.match(memberInvite, /Viewer.*read/i);
+  assert.match(memberInvite, /Manager.*control lights/i);
+  assert.match(memberInvite, /existing members keep/i);
+  assert.match(identity.actions?.find(a => a.key === 'acceptInvite')?.confirm ?? '', /current and future properties/i);
   assert.deepEqual(create.fields?.map(f => f.key), ['name']);
   const deletion = await workspace.request('reviewDeletion', '', '', {});
   const warning = deletion.actions?.find(a => a.key === 'deleteAccount')?.confirm ?? '';
@@ -1186,14 +1468,15 @@ test('only a new review after a removed invitation can issue a replacement', asy
     keys.push(key);
     if (keys.length === 1) throw new TypeError('lost response');
     if (key === keys[0]) return Response.json({error: {code: 'invitation_removed'}}, {status: 410});
-    return Response.json({invitation_code: 'replacement', role: 'owner', email: 'owner@test.invalid'});
+    return Response.json({household_id: 'household', invitation_id: 'offer', expires_at: '2099-01-01T00:00:00Z',
+      invitation_code: 'replacement', role: 'owner', email: 'owner@test.invalid'});
   });
-  const invite = () => client().inviteOwner('household', 'owner@test.invalid');
+  const invite = () => client().inviteMember('household', 'owner@test.invalid', 'owner');
   await assert.rejects(invite(), /unconfirmed/);
   await assert.rejects(invite(), {code: 'invitation_removed'});
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
-  assert.equal(await invite(), 'replacement');
+  assert.equal((await invite()).invitationCode, 'replacement');
   assert.notEqual(keys[2], keys[0]);
 });
 

@@ -3394,6 +3394,8 @@ test('edge WebSocket accepts typed protobuf runtime events and snapshots', async
         lifecycle: HomeLifecycle.HOME_LIFECYCLE_SHADOW,
         edge: undefined,
         cameras: [],
+        occupancyCorrections: [{correctionId: 'untrusted-edge-result', sectionId: 'blind-office',
+          requestedCount: 1, worldRevision: 5, status: 'applied'}],
         occupancy: [{
           homeId: home.id,
           sectionId: 'blind-office',
@@ -3429,6 +3431,7 @@ test('edge WebSocket accepts typed protobuf runtime events and snapshots', async
     url: `/api/v2/homes/${home.id}/runtime`,
     headers: authenticated(owner.accessToken),
   });
+  assert.doesNotMatch(snapshotRuntime.body, /untrusted-edge-result/);
   assert.deepEqual(
     snapshotRuntime.json<{
       zones: {
@@ -3844,7 +3847,9 @@ test('occupancy requests preserve reported state while queued, failed and replay
     headers: authenticated(owner.accessToken, 'queued-clear'), payload: {}};
   const queued = await app.inject(options);
   assert.equal(queued.statusCode, 202, queued.body);
-  assert.deepEqual(queued.json(), {home_id: homeId, section_id: 'hall', request_id: 'queued-clear', requested_count: 0, status: 'queued'});
+  const {correction_id, ...accepted} = queued.json<{correction_id: string}>();
+  assert.match(correction_id, /^[A-Za-z0-9_-]{43}$/u);
+  assert.deepEqual(accepted, {home_id: homeId, section_id: 'hall', request_id: 'queued-clear', requested_count: 0, status: 'queued'});
   assert.deepEqual(repository.read(state => state.homes[0]?.occupancy), before);
   const replay = await app.inject(options);
   assert.deepEqual(replay.json(), queued.json());

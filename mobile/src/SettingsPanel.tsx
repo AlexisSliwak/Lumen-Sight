@@ -6,6 +6,7 @@ import {
 } from '../../shared/preferences';
 import {feedbackDraft, feedbackUrl, releasesUrl, runningChannel, runningNotes} from '../../shared/releases';
 import type {State} from './controller';
+import {captureMinimum} from './mapping-contract';
 import {directAndroid, mobileVersion, PhoneSettings, storeBuild} from './preferences';
 import {Button, confirm, styles} from './ui';
 
@@ -73,7 +74,7 @@ function preferenceReview(current: Preferences, next: Preferences, reset: boolea
 export function SettingsPanel({settings, updateOnly, mappingBusy}: {
   settings: PhoneSettings; updateOnly: boolean; mappingBusy: boolean;
 }) {
-  const {value, busy, checking, checkedAt, update, error, warning, canRetrySave} =
+  const {value, busy, checking, checkedAt, update, error, warning, canRetrySave, apkPhase, delivery: updateStatus} =
     useSyncExternalStore(settings.subscribe, settings.getSnapshot);
   const [paste, setPaste] = useState<string | null>(null);
   const [message, setMessage] = useState('');
@@ -82,7 +83,8 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
   const [linkError, setLinkError] = useState('');
   const channel = channelName(value.channel);
   const store = update?.store;
-  const locked = busy || !!warning;
+  const transferring = apkPhase === 'downloading' || apkPhase === 'installing' || apkPhase === 'pending';
+  const locked = busy || !!warning || transferring;
   const download = update?.url;
   const storeTitle = delivery === 'android' ? 'Google Play' : value.channel === 'stable' ? 'App Store' : 'TestFlight';
   const open = (url: string) => {
@@ -127,7 +129,10 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
       <Text style={styles.note}>{value.channel === 'nightly' ? 'Nightly contains early changes and may be less reliable.' :
         'Stable is recommended for everyday use.'} Checks contact GitHub without your account credentials.</Text>
       {toggle('Check at launch and daily while open', 'automaticChecks')}
-      <Button title={checking ? 'Checking…' : 'Check for updates'} disabled={busy || checking} onPress={() => { void settings.check(); }}/>
+      <Button title={checking ? 'Checking…' : 'Check for updates'} disabled={busy || checking || transferring} onPress={() => { void settings.check(); }}/>
+      {!!updateStatus && <Text style={styles.note} accessibilityLiveRegion="polite">{updateStatus}</Text>}
+      {apkPhase === 'pending' && <Button title="Check installation" tone="quiet"
+        onPress={() => { void settings.checkInstallation(); }}/>}
       {checkedAt !== null && <Text style={styles.note}>Last successful check · {new Date(checkedAt).toLocaleString()}</Text>}
       {!!error && <Text style={styles.highlight} accessibilityRole="alert">{error}</Text>}
       {canRetrySave && <Button title="Retry saving preferences" tone="quiet" disabled={busy}
@@ -142,16 +147,28 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
           {mappingBusy && <Text style={styles.highlight}>Wait for capture and uploads to finish before opening the store.</Text>}
           <Button title={'Open ' + storeTitle} disabled={mappingBusy} onPress={() => open(store)}/>
         </>}
-        {!store && download && <>
-          <Text style={styles.note}>{update.apk
-            ? 'Verify this file before opening it. Android checks the signature and asks before updating. Keep this app installed to preserve saved passes.'
-            : 'Build this source on a computer with the mobile instructions in docs/mobile.md. Verify the archive first.'}</Text>
+        {update.apk && <>
+          <Text style={styles.note}>Android will ask before replacing this app. Your settings and saved passes stay on this phone.</Text>
+          {mappingBusy && <Text style={styles.highlight}>Finish mapping and uploads before updating.</Text>}
+          {apkPhase === 'idle' && <Button title={'Download update · ' + Math.ceil(update.bytes / 1048576) + ' MB'}
+            disabled={locked || checking || mappingBusy} onPress={() => { void settings.updateAndroid('download', mappingBusy); }}/>}
+          {apkPhase === 'downloading' && <Button title="Cancel download" tone="quiet" onPress={() => settings.cancelDownload()}/>}
+          {apkPhase === 'permission' && <Button title="Review Android permission" tone="quiet" disabled={mappingBusy || checking}
+            onPress={() => { void settings.updateAndroid('permission', mappingBusy); }}/>}
+          {(apkPhase === 'ready' || apkPhase === 'permission') && <>
+            <Button title="Install update" disabled={locked || checking || mappingBusy}
+              onPress={() => { void settings.updateAndroid('install', mappingBusy); }}/>
+            <Button title="Later" tone="quiet" onPress={() => settings.postpone()}/>
+          </>}
+        </>}
+        {!store && !update.apk && download && <>
+          <Text style={styles.note}>Build this source on a computer with the mobile instructions in docs/mobile.md. Verify the archive first.</Text>
           <Text style={styles.note} selectable>SHA-256 · {update.sha256}</Text>
-          <Button title={update.apk ? 'Download Android installer' : 'Download phone source'} onPress={() => open(download)}/>
+          <Button title="Download phone source" onPress={() => open(download)}/>
         </>}
       </View>}
       {!storeBuild(delivery) && !directAndroid && <Text style={styles.note}>This build uses source releases. A signed store update is unavailable.</Text>}
-      {!storeBuild(delivery) && <Button title="GitHub Releases" tone="quiet" onPress={() => open(releasesUrl)}/>}
+      {!storeBuild(delivery) && !directAndroid && <Button title="GitHub Releases" tone="quiet" onPress={() => open(releasesUrl)}/>}
     </View>
   );
   const linkFailure = !!linkError && <Text style={styles.highlight} selectable accessibilityRole="alert">{linkError}</Text>;
@@ -183,10 +200,10 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
         <TextInput accessibilityLabel="Preferences JSON" multiline value={paste} editable={!busy}
           maxLength={maximumPreferenceBytes + 1} autoCapitalize="none" autoCorrect={false}
           onChangeText={setPaste} style={[styles.input, styles.paste]}/>
-        <Button title="Review import" disabled={busy || !paste.trim()} onPress={() => { void replace(paste); }}/>
+        <Button title="Review import" disabled={locked || !paste.trim()} onPress={() => { void replace(paste); }}/>
         <Button title="Cancel import" tone="quiet" onPress={() => { setPaste(null); setMessage(''); }}/>
       </>}
-      <Button title="Restore default preferences" tone="danger" disabled={busy} onPress={() => { void replace(null); }}/>
+      <Button title="Restore default preferences" tone="danger" disabled={busy || transferring} onPress={() => { void replace(null); }}/>
       {!!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>}
     </View>
     <View style={styles.card}>
@@ -198,11 +215,14 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
         <Text style={styles.label}>Watch readings on Home</Text>
         <Text style={styles.note}>Choose Pin to Home on a light, camera, section or zone. Tap a pinned reading to inspect it. Pins and count edits stay while the property is open. Use Count edits on Home to review corrections.</Text>
         <Text style={styles.label}>Review household access</Text>
-        <Text style={styles.note}>Load account details in Settings to see which properties belong to each household. Check the household and its properties before inviting an Owner.</Text>
+        <Text style={styles.note}>Load account details in Settings to accept an invitation with the invited email. Check the household and all its properties before sharing.</Text>
+        <Text style={styles.note}>Owners can invite a Viewer or Manager, hand off full Owner access, or choose Manage access to withdraw offers and remove members. Review Paired phones in Studio separately.</Text>
         <Text style={styles.label}>A light stays off</Text>
         <Text style={styles.note}>Check reported state and manual overrides first. In Home → Zone activity, find the zone and review its linked lights. Ask an Owner to check the sightline and camera calibration. Shadow mode never switches a light.</Text>
         <Text style={styles.label}>A camera needs attention</Text>
         <Text style={styles.note}>Open the warning on Home or select Cameras. Check the last reported issue, suggested next step and last frame time.</Text>
+        <Text style={styles.label}>Finish a mapping pass</Text>
+        <Text style={styles.note}>Use a phone with pose tracking. {captureMinimum} Check Recent pass results on Map after uploading.</Text>
         <Text style={styles.label}>Connection lost</Text>
         <Text style={styles.note}>Check your network, then refresh the property. Local automation can continue. Confirm reported state before retrying a command. On Map, check the last upload attempt for each pass. Keep saved passes until you know the result.</Text>
       </>}

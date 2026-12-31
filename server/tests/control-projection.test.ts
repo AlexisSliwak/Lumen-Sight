@@ -7,7 +7,8 @@ import {createControlPlane} from '../app.js';
 import {sha256} from '../security.js';
 import type {RuntimeEvent} from '../../shared/contracts.js';
 import {
-  ControlRepository, edgeCommandPayloadDigest, emptyControlState, PostgresStatePersistence,
+  appendEdgeCommand, ControlRepository, edgeCommandPayloadDigest, emptyControlState, findEdgeCommand,
+  firstPendingEdgeCommand, PostgresStatePersistence, updatePendingEdgeCommand,
   type EdgeDraft, type HomeRecord, type IdempotencyRecord,
 } from '../store.js';
 import {applyRecords, recordChanges, type PersistedRow} from '../control-records.js';
@@ -463,6 +464,110 @@ test('a restarted HTTP coordinator replays a heartbeat once and rejects a revoke
   } finally {
     await restarted.close();
   }
+}));
+
+test('a rejected or retried write preserves the confirmed replica head without revealing its draft', {
+  skip: !databaseUrl,
+}, () => isolated(async (pool, peer) => {
+  const writer = new ControlRepository(new PostgresStatePersistence('postgresql://unused', {pool}));
+  const reader = new ControlRepository(new PostgresStatePersistence('postgresql://unused', {pool: peer}));
+  await writer.initialize();
+  await writer.mutate(state => Object.assign(state, initial()));
+  await reader.initialize();
+  const head = () => reader.edgeDispatch(['edge-A'], 1).get('edge-A')?.commands[0];
+  assert.equal(head()?.idempotencyKey, 'command-0');
+  await writer.mutateEdge('edge-A', draft => {
+    const current = firstPendingEdgeCommand(draft, 'edge-A', 'A');
+    assert.ok(current);
+    updatePendingEdgeCommand(draft, current, {dispatchStarted: true});
+  });
+  await assert.rejects(reader.mutateCommand('A', draft => {
+    const current = findEdgeCommand(draft, 'edge-A', 'command-0');
+    assert.ok(current?.dispatchStarted);
+    updatePendingEdgeCommand(draft, current, {completedAt: stamp, result: {ok: false}});
+    throw new Error('local operation rejected');
+  }), /local operation rejected/);
+  assert.equal(head()?.dispatchStarted, true);
+  assert.equal(head()?.completedAt, null);
+  let attempts = 0;
+  await reader.mutateCommand('A', async draft => {
+    const current = firstPendingEdgeCommand(draft, 'edge-A', 'A');
+    assert.ok(current);
+    if (++attempts === 1) {
+      await writer.mutateEdge('edge-A', own => {
+        const command = firstPendingEdgeCommand(own, 'edge-A', 'A');
+        assert.ok(command);
+        updatePendingEdgeCommand(own, command, {completedAt: stamp, result: {ok: true}});
+      });
+    } else {
+      assert.equal(current.idempotencyKey, 'command-2');
+      assert.deepEqual(findEdgeCommand(draft, 'edge-A', 'command-0')?.result, {ok: true});
+    }
+    updatePendingEdgeCommand(draft, current, {dispatchStarted: true});
+  });
+  assert.equal(attempts, 2);
+  assert.equal(head()?.idempotencyKey, 'command-2');
+  assert.equal(head()?.dispatchStarted, true);
+}));
+
+test('replica command indexes follow reservations, results, append, reordering and missed revisions', {
+  skip: !databaseUrl,
+}, () => isolated(async (pool, peer) => {
+  const writer = new ControlRepository(new PostgresStatePersistence('postgresql://unused', {pool}));
+  const reader = new ControlRepository(new PostgresStatePersistence('postgresql://unused', {pool: peer}));
+  await writer.initialize();
+  await writer.mutate(state => Object.assign(state, initial()));
+  await reader.initialize();
+  const head = () => reader.edgeDispatch(['edge-A'], 1).get('edge-A')?.commands[0];
+  const reserve = (repository: ControlRepository) => repository.mutateEdge('edge-A', draft => {
+    const command = firstPendingEdgeCommand(draft, 'edge-A', 'A');
+    assert.ok(command);
+    updatePendingEdgeCommand(draft, command, {dispatchStarted: true});
+  });
+  const complete = (repository: ControlRepository) => repository.mutateEdge('edge-A', draft => {
+    const command = firstPendingEdgeCommand(draft, 'edge-A', 'A');
+    assert.ok(command?.dispatchStarted);
+    updatePendingEdgeCommand(draft, command, {completedAt: stamp, result: {ok: true}});
+  });
+  assert.equal(head()?.idempotencyKey, 'command-0');
+  await reserve(writer);
+  await reader.refresh();
+  assert.equal(head()?.dispatchStarted, true);
+  await complete(reader);
+  assert.equal(head()?.idempotencyKey, 'command-2');
+  await writer.mutateCommand('A', draft => {
+    const previous = findEdgeCommand(draft, 'edge-A', 'command-0');
+    assert.equal(previous?.completedAt, stamp);
+    assert.equal(previous?.command.payload, null);
+    const tail = findEdgeCommand(draft, 'edge-A', 'command-2');
+    assert.ok(tail);
+    appendEdgeCommand(draft, {...tail, idempotencyKey: 'next'});
+  });
+  await reader.refresh();
+  assert.deepEqual(reader.edgeDispatch(['edge-A']).get('edge-A')?.commands.map(row => row.idempotencyKey),
+    ['command-2', 'next']);
+  await reserve(writer);
+  await complete(writer);
+  await reader.refresh();
+  assert.equal(head()?.idempotencyKey, 'next');
+  // A different command at the same ordinal must not reuse its predecessor's key.
+  await writer.mutateCommand('A', draft => {
+    const tail = draft.edgeCommands.pop();
+    assert.ok(tail);
+    draft.edgeCommands.push({...tail, idempotencyKey: 'replacement'});
+  });
+  await reader.refresh();
+  assert.equal(head()?.idempotencyKey, 'replacement');
+  await reader.mutateCommand('A', draft => {
+    assert.equal(findEdgeCommand(draft, 'edge-A', 'next'), undefined);
+    assert.equal(findEdgeCommand(draft, 'edge-A', 'replacement')?.completedAt, null);
+  });
+  await writer.mutateCommand('A', draft => {
+    draft.edgeCommands.reverse();
+  });
+  await reader.refresh();
+  assert.equal(head()?.idempotencyKey, 'replacement');
+  assert.deepEqual(reader.read(state => state.edgeCommands), writer.read(state => state.edgeCommands));
 }));
 
 test('a queued edge command replays identical payload bytes and compacts to the same digest after restart', {

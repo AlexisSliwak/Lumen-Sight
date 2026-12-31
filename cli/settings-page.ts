@@ -24,7 +24,10 @@ export function settingsPage(settings: DesktopPreferences, version: string,
           automaticChecks: fields.checks === 'Yes', updateNotifications: fields.updates === 'Yes',
           connectionNotifications: fields.connection === 'Yes', automationNotifications: fields.automation === 'Yes',
         }, fields.downloads === 'Yes', target);
-        message = saved ? 'Preferences saved.' : 'Preferences changed in another window. Review the current choices and try again.';
+        if (!saved) message = 'Preferences changed in another window. Review the current choices and try again.';
+        else if (fields.downloads === 'Yes' && fields.checks !== 'Yes') {
+          message = 'Preferences saved. Background downloads are off because they require automatic checks.';
+        } else message = 'Preferences saved.';
         break;
       }
       case 'reset':
@@ -40,6 +43,7 @@ export function settingsPage(settings: DesktopPreferences, version: string,
         break;
       case 'check': void settings.check(); break;
       case 'cancelUpdate': settings.cancel(); message = 'Canceled. You can check or download again.'; break;
+      case 'later': await settings.dismiss(); message = 'Saved for later. Return to Updates when you’re ready.'; break;
       case 'install': case 'openInstaller': await settings.install(target, key === 'openInstaller'); break;
       case 'whatsNew': {
         const offered = settings.state;
@@ -78,11 +82,12 @@ export function settingsPage(settings: DesktopPreferences, version: string,
       const name = channelName(p.channel) + ' v' + state.version;
       const kind = artifact.kind.toUpperCase();
       if (!settings.busy) actions.push(state.downloaded
-        ? {key: 'openInstaller', label: 'Open ' + kind + ' installer', target: state.version,
-          confirm: 'Open the verified installer for ' + name + '? Save your layouts before continuing. The system installer controls installation and restart.'}
+        ? {key: 'openInstaller', label: 'Update and Restart', target: state.version,
+          confirm: 'Update to ' + name + ' and restart the editor? Save your work first. We’ll verify a recovery package before asking your system for permission.'}
         : {key: 'install', label: 'Download ' + kind + ' installer', target: state.version,
           confirm: 'Download and verify ' + name + ' for ' + artifact.platform + '/' + artifact.arch +
             ' (' + Math.ceil(artifact.size / 1048576) + ' MB)? You can keep editing. Nothing installs automatically.'});
+      if (state.downloaded && !settings.busy) actions.push({key: 'later', label: 'Later'});
       actions.push({key: 'whatsNew', label: 'What’s new in v' + state.version, target: state.version});
     }
     actions.push(settings.busy ? {key: 'cancelUpdate', label: 'Cancel update task'} : {key: 'check', label: 'Check now'},
@@ -91,7 +96,7 @@ export function settingsPage(settings: DesktopPreferences, version: string,
       {title: 'Updates · ' + settings.channel, actions, detail: settings.status + '\n' +
         (p.automaticChecks ? 'Automatic checks at launch and daily' : 'Manual checks only') + ' · ' + settings.source},
       {title: 'Preferences', detail: 'Automatic checks contact ' + settings.source +
-          ' at launch and daily while open. Background downloads need separate permission. Only you can start installation.',
+          ' at launch and daily while open. Background downloads require automatic checks and separate permission. Only you can start installation.',
         actions: [
           {key: 'preferences', target: settings.editKey, label: 'Updates and alerts', submit: 'Save changes', fields: [
             {key: 'channel', label: 'Release channel', kind: 'choice', choices: ['Stable', 'Nightly'], initial: channelName(p.channel)},

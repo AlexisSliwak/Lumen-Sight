@@ -547,6 +547,42 @@ test('active publication rejects invalid candidates and missing camera credentia
   assert.equal(store.pendingWorldCommits().length, 1);
 });
 
+test('the emergency lease fence blocks both manual and automatic output on a cached active property', async t => {
+  const {runtime, store, secrets, ha, prepare, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.stop();
+  assert.equal(store.activeLease(), true, 'ordinary shutdown preserves an offline lease');
+  const options = {store, secrets, edgeId: 'writer', pairedHomeId: 'home', homeAssistant: ha};
+  const fenced = new EdgeRuntime({...options, leaseDisabled: true});
+  try {
+    assert.equal(store.activeLease(), false);
+    fenced.setActiveLease(true);
+    fenced.applyCoreFrame('home', [], demand, {});
+    await fenced.setManualMode('home', 'fixture', 'forced_on', 'blocked-hold');
+    await fenced.reconcileLights();
+    assert.equal(fenced.homeStatus('home').activeLease, false);
+    assert.equal(store.activeLease(), false);
+    assert.ok(fenced.activationBlockers('home').includes('edge_lease_inactive'));
+    await assert.rejects(fenced.pauseLocally('home', 4, 'blocked-pause'), /active lease/u);
+    assert.deepEqual(commands, []);
+  } finally {
+    fenced.stop();
+  }
+  const resumed = new EdgeRuntime(options);
+  try {
+    assert.equal(resumed.homeStatus('home').activeLease, false);
+    await resumed.setManualMode('home', 'fixture', 'auto', 'resume-after-fence');
+    resumed.setActiveLease(true);
+    resumed.applyCoreFrame('home', [], demand, {}, 'missing');
+    assert.deepEqual(commands, []);
+    resumed.applyCoreFrame('home', [], demand, {});
+    assert.deepEqual(commands, [true]);
+  } finally {
+    resumed.stop();
+  }
+});
+
 test('a released writer stays fenced through ready, local retry and process restart', async t => {
   const {prepare, runtime, store, cloud, commands, path, secrets} = fixture(t);
   await prepare();
@@ -714,6 +750,34 @@ test('recalibration clears a missing fit without claiming the stream has recover
   assert.equal(second.state, 'degraded');
   await runtime.updateCameraState('home', 'cam', 'online');
   assert.equal(runtime.camera('home', 'cam')?.healthIssue, null);
+});
+
+test('retiring one selection survives catalog retries and a returning HA entity without touching another light', async t => {
+  const {runtime, send, commands, store} = fixture(t);
+  const kept = {id: 'fixture', entity_id: off.entityId, display_name: 'Desk',
+    classification: 'indoor', zone_ids: ['desk'], managed: true};
+  const old = {id: 'old', entity_id: 'light.spare', display_name: 'Unused',
+    classification: 'indoor', zone_ids: [], managed: false};
+  const sync = (revision: number, key: string, lights: typeof kept[]) => send('home.sync', key, revision, {
+    home: {id: 'home', name: 'Property', lifecycle: 'shadow', config_revision: revision, world_revision: 0},
+    cameras: [], lights,
+  });
+  assert.equal((await sync(1, 'catalog-before-retirement', [kept, old])).ok, true);
+  const previous = store.lights('home').find(light => light.id === kept.id);
+  assert.ok(previous);
+  assert.equal(store.lights('home').length, 2);
+  const retire = () => sync(2, 'retire-unused-selection', [kept]);
+  const result = await retire();
+  assert.equal(result.ok, true);
+  assert.equal(result.config_revision, 2);
+  assert.deepEqual(await retire(), result);
+  await runtime.observeLightState({...off, entityId: old.entity_id, reportedState: 'on', observedAt: 42});
+  await sync(1, 'late-old-catalog', [kept, old]);
+  assert.deepEqual(store.lights('home'), [previous]);
+  assert.deepEqual(commands, []);
+  assert.equal((await sync(3, 'explicit-new-selection', [kept, {...old, id: 'replacement'}])).ok, true);
+  assert.deepEqual(store.lights('home').map(light => light.id).sort(), ['fixture', 'replacement']);
+  assert.deepEqual(commands, []);
 });
 
 test('a queued catalog snapshot preserves a fit applied before its receipt reached the coordinator', async t => {
@@ -1329,6 +1393,117 @@ test('Resume Auto defers a timed-out forced change until fresh evidence can comp
 
 const holding = [{zoneId: 'desk', reason: 'direct_visibility' as const, active: true,
   transition: 'pending_off' as const, sight: {zoneId: 'desk', state: 'uncertain' as const}}];
+
+for (const target of [true, false]) {
+  test(`a recovered Auto lamp waits for fresh eligible demand (target=${target})`, async t => {
+    const {prepare, runtime, commands, store, ha} = fixture(t);
+    await prepare();
+    runtime.setLifecycle('home', 'active', 3);
+    const zones = target ? demand : [];
+    runtime.applyCoreFrame('home', [], zones, {});
+    const confirmed = {...off, reportedState: target ? 'on' as const : 'off' as const, observedAt: 2};
+    await runtime.observeLightState(confirmed);
+    const initial = [...commands];
+    await runtime.observeLightState({...off, reportedState: 'unavailable', connected: false, observedAt: 3});
+    const returned = {...off, reportedState: target ? 'off' as const : 'on' as const, observedAt: 4};
+    ha.emit('light-state', returned);
+    await settle();
+    await runtime.observeLightState({...returned, observedAt: 5});
+    runtime.applyCoreFrame('home', [], zones, {}, 'missing');
+    runtime.applyCoreFrame('home', [], zones, {}, 'reconcile');
+    assert.deepEqual(commands, initial);
+    for (let i = 0; i < 100; i++) runtime.applyCoreFrame('home', [], zones, {});
+    assert.deepEqual(commands, [...initial, target]);
+    assert.equal(store.light('home', 'fixture')?.reportedState, returned.reportedState);
+    await runtime.observeLightState({...confirmed, observedAt: 6});
+    await runtime.observeLightState({...returned, observedAt: 7});
+    assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+    runtime.applyCoreFrame('home', [], zones, {});
+    assert.deepEqual(commands, [...initial, target], 'an intentional wall change wins');
+  });
+
+  test(`a recovered forced lamp reconciles once without waiting for cameras (target=${target})`, async t => {
+    const {prepare, runtime, commands, store} = fixture(t);
+    await prepare();
+    runtime.setLifecycle('home', 'active', 3);
+    const mode = target ? 'forced_on' : 'forced_off';
+    await runtime.setManualMode('home', 'fixture', mode, 'hold-across-outage');
+    const confirmed = {...off, reportedState: target ? 'on' as const : 'off' as const, observedAt: 2};
+    await runtime.observeLightState(confirmed);
+    const initial = [...commands];
+    await runtime.observeLightState({...off, reportedState: 'unknown', observedAt: 3});
+    const returned = {...off, reportedState: target ? 'off' as const : 'on' as const, observedAt: 4};
+    await runtime.observeLightState(returned);
+    await runtime.observeLightState({...returned, observedAt: 5});
+    assert.deepEqual(commands, [...initial, target]);
+    assert.equal(store.light('home', 'fixture')?.overrideMode, mode);
+    assert.equal(store.light('home', 'fixture')?.reportedState, returned.reportedState);
+    await runtime.observeLightState({...confirmed, observedAt: 6});
+    await runtime.observeLightState({...off, reportedState: 'unavailable', connected: false, observedAt: 7});
+    runtime.setLifecycle('home', 'shadow', 4);
+    await runtime.observeLightState({...returned, observedAt: 8});
+    await runtime.reconcileLights();
+    assert.deepEqual(commands, [...initial, target]);
+  });
+}
+
+test('individual lamp recovery leaves other targets alone', async t => {
+  const {prepare, runtime, store, ha} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  const lamp = store.light('home', 'fixture');
+  assert.ok(lamp);
+  store.upsertLight({...lamp, id: 'other', entityId: 'light.other', overrideMode: 'forced_off', desiredOn: false});
+  const requests: string[] = [];
+  ha.setLight = async id => {requests.push(id);};
+  await runtime.observeLightState({...off, reportedState: 'unavailable', connected: false, observedAt: 3});
+  await runtime.observeLightState({...off, observedAt: 4});
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(requests, [off.entityId]);
+});
+
+test('a lamp lost again before fresh evidence cannot use its earlier recovery', async t => {
+  const {prepare, runtime, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  const unavailable = {...off, reportedState: 'unavailable' as const, connected: false, observedAt: 3};
+  await runtime.observeLightState(unavailable);
+  await runtime.observeLightState({...off, observedAt: 4});
+  await runtime.reconcileLights();
+  assert.deepEqual(commands, [true], 'a concurrent catalog read cannot bypass the fresh frame');
+  await runtime.observeLightState({...unavailable, observedAt: 5});
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true]);
+  await runtime.observeLightState({...off, observedAt: 6});
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true, true]);
+});
+
+test('individual lamp recovery respects a pending-off hold and revoked authority', async t => {
+  const {prepare, runtime, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  await runtime.observeLightState({...off, reportedState: 'unavailable', connected: false, observedAt: 3});
+  await runtime.observeLightState({...off, observedAt: 4});
+  runtime.applyCoreFrame('home', [], holding, {});
+  await runtime.reconcileLights();
+  assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true, true]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 5});
+  await runtime.observeLightState({...off, reportedState: 'unavailable', connected: false, observedAt: 6});
+  await runtime.observeLightState({...off, observedAt: 7});
+  runtime.releaseAuthority('home');
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.reconcileLights();
+  assert.deepEqual(commands, [true, true]);
+});
 
 test('idle checkpoint reuse respects promotion, pending-off holds and physical retries', async t => {
   const {prepare, runtime, commands, store} = fixture(t);

@@ -8,7 +8,8 @@ import type {RuntimeSnapshot} from '../shared/contracts.js';
 import {DesktopWorkspace} from './desktop-workspace.js';
 import {lumenVersion, packageRoot} from './runtime.js';
 import {HttpControlPlaneClient} from './services/control-plane.js';
-import {collectDoctor, renderDoctor} from './services/diagnostics.js';
+export {temporaryReadFailure} from './services/control-plane.js';
+import {collectDoctor, collectStatus, renderDoctor, startupReady} from './services/diagnostics.js';
 import {createInstallerAdapter} from './services/installer.js';
 import {configDirectory, preferredInstallerKinds, resolveRuntimePaths, supportedArch, supportedPlatform} from './services/platform-paths.js';
 import {ApplicationProcesses, GuideServer} from './services/processes.js';
@@ -17,6 +18,7 @@ import {DirectoryUpdateSource} from './services/update-source.js';
 import {UpdateService} from './services/update-service.js';
 
 import {GitHubUpdateSource} from './services/github-updates.js';
+import {prepareRestart, readUpdateResult} from './services/managed-update.js';
 import {separateEditorPreferences} from './services/studio-settings.js';
 import {DesktopPreferences} from './services/preferences.js';
 import {settingsPage} from './settings-page.js';
@@ -58,14 +60,21 @@ export async function createDesktopRuntime(editor?: string,
   const studioVersion = process.env.LUMEN_STUDIO_VERSION;
   const config = configDirectory(platform);
   await separateEditorPreferences(config);
+  const updater = (channel: 'stable' | 'nightly') => new UpdateService({
+    source: local ? new DirectoryUpdateSource(paths.updateFeed, {channel, preferredKinds: preferredInstallerKinds(platform)})
+      : new GitHubUpdateSource(channel),
+    installer: createInstallerAdapter(platform), currentVersion: lumenVersion, platform, arch, cacheDirectory: paths.cache,
+  });
   const settings = studioVersion ? undefined : new DesktopPreferences({
     config: join(config, 'editor'), source: local ? 'the configured local release feed' : 'GitHub Releases',
     version: lumenVersion,
-    updater: channel => new UpdateService({
-      source: local ? new DirectoryUpdateSource(paths.updateFeed, {channel, preferredKinds: preferredInstallerKinds(platform)})
-        : new GitHubUpdateSource(channel),
-      installer: createInstallerAdapter(platform), currentVersion: lumenVersion, platform, arch, cacheDirectory: paths.cache,
-    }),
+    updater, restore: (channel, signal) => updater(channel).restore(channel, signal),
+    result: () => readUpdateResult('editor'),
+    prepareRestart: (candidate, file, signal, progress) => prepareRestart({
+      product: 'editor', executable: native, pid: process.ppid, version: lumenVersion, file,
+      target: candidate.version, bytes: candidate.artifact.size, sha256: candidate.artifact.sha256,
+      ...(local ? {localFeed: paths.updateFeed} : {}),
+    }, signal, progress),
   });
   const save = async (name: string, archive: string) => {
     if (studio) return studio.saveJson(name, archive);
@@ -117,6 +126,16 @@ export async function createDesktopRuntime(editor?: string,
     workspace, guide, paths, version: lumenVersion,
     async request(request: FormRequest) {
       const {key, home, target, fields} = request;
+      if (key === 'checkStartup') {
+        // An unattended, disposable profile must be able to start offline with a locked keyring.
+        const status = await collectStatus({version: lumenVersion, platform, arch, paths: {...paths, editor: native}});
+        return {title: 'Startup check', healthy: startupReady(status), actions: []};
+      }
+      if ((key === 'restartReady' || key === 'restartLater') && settings) {
+        const restart = await settings.finishRestart(key === 'restartReady');
+        return {background: true, restart, settings: settings.summary,
+          ...(preferencesPage ? {settingsRows: (await preferencesPage('settings', '', {})).rows} : {})};
+      }
       if (['launch', 'allow', 'decline', 'dismiss', 'notice'].includes(key)) {
         const loss = workspace.takeStreamLoss();
         if (loss) return workspace.failure(loss);
@@ -135,6 +154,7 @@ export async function createDesktopRuntime(editor?: string,
       return {...await workspace.request(key, home, target, fields), settings: settings?.summary};
     },
     async close() { workspace.close(); settings?.stop(); await guide.stop(); },
+    get editorOpen() { return models.editorOpen; },
     localEditor: () => models.launchEditor([]),
     property(home: string, requireOwner = false): HttpControlPlaneClient {
       if (!client || !home || workspace.selected?.id !== home) {

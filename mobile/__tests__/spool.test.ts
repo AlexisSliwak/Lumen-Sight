@@ -190,6 +190,7 @@ test('corruption after a successful read blocks upload and restart until repaire
   const expected = await read();
   expect(expected.byteOffset).toBe(0);
   expect(expected.buffer.byteLength).toBe(expected.byteLength);
+  expect(await f.spool.readChunkEncoded(f.pass, frame, 0)).toEqual({base64: 'AQI='});
   const before = new Map(f.files);
   f.files.set(path, 'YR==');
   await expect(read()).rejects.toThrow('Invalid binary encoding.');
@@ -197,7 +198,7 @@ test('corruption after a successful read blocks upload and restart until repaire
   f.files.set(path, '');
   await expect(read()).rejects.toThrow('Encrypted capture integrity failure.');
   f.files.set(path, sealed);
-  for (const invalid of ['YR==', '', 'BwA=']) {
+  for (const invalid of ['YR==', '', 'YQ==', 'BwA=']) {
     f.native.invoke = async (op, args) =>
       op === 'crypto.decrypt' ? invalid : original(op, args);
     await expect(read()).rejects.toThrow(

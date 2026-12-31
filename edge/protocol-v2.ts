@@ -234,6 +234,7 @@ function runtimeSnapshot(value: RuntimeSnapshot): ProtocolRuntimeSnapshot {
     edge: edgeStatus(value),
     cameras: value.cameras.map(camera),
     occupancy: value.occupancy.map(occupancy),
+    occupancyCorrections: [], // Only the coordinator can attest to receipt of a command result.
     zones: value.zones.map(zone),
     lights: value.lights.map(light),
   };

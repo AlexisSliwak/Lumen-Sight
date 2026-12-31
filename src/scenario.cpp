@@ -1868,19 +1868,20 @@ ScenarioRunResult runScenario(
                     } else {
                         actual = fixtureId + ":missing";
                     }
-                } else if (key == "zone_visual") {
+                } else if (key == "zone_visual" || key == "editor_zone_visual") {
                     const std::size_t colon = value.find(':');
                     if (colon == std::string::npos) {
                         throw std::runtime_error(
                             path.string() + ':'
                             + std::to_string(expectation->line)
-                            + ": zone_visual expectation must be "
-                              "zone:state");
+                            + ": " + key + " expectation must be zone:state");
                     }
                     const std::string zone = value.substr(0, colon);
                     const LightState wanted =
                         parseLightState(value.substr(colon + 1));
-                    const LightState found = engine.lightState(zone);
+                    const LightState found = key == "editor_zone_visual"
+                        ? application.renderFrame().lightZoneStates.at(zone)
+                        : engine.lightState(zone);
                     passed = found == wanted;
                     actual = zone + ':' + toString(found);
                 } else if (key == "tracks") {

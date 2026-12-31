@@ -15,6 +15,11 @@ try {
   const manifest = JSON.parse(await readFile(join(app, 'package.json'), 'utf8'));
   assert.equal(manifest.name, '@lumensight/lumen');
   assert.equal(manifest.version, version);
+  assert.equal(manifest.platform, process.platform);
+  assert.equal(manifest.arch, process.arch);
+  const {dataFormats} = await import(pathToFileURL(join(app, 'dist/shared/releases.js')));
+  assert.equal(manifest.desktopFormat, dataFormats.desktop);
+  assert.ok(existsSync(join(app, 'dist/cli/services/package-runner.js')));
   assert.equal(process.versions.node.split('.')[0], '24');
   assert.equal(manifest.bin, undefined, 'Install the editor without a terminal entry point');
   const windows = process.platform === 'win32';
@@ -46,6 +51,8 @@ try {
   const {createDesktopRuntime} = await import(pathToFileURL(join(app, 'dist', 'cli', 'desktop-service.js')));
   const runtime = await createDesktopRuntime(editor);
   try {
+    const request = key => runtime.request({key, home: '', target: '', fields: {}});
+    assert.equal((await request('checkStartup')).healthy, true);
     if (process.platform === 'darwin') {
       // App paths are now fixed to the disposable profile. The native Keychain
       // client needs the login user's home to locate their unlocked keychain.
@@ -54,7 +61,6 @@ try {
         ...(version.includes('-nightly.') ? ['nightly'] : [])));
       process.env.HOME = loginHome;
     }
-    const request = key => runtime.request({key, home: '', target: '', fields: {}});
     const launch = await request('launch');
     assert.equal(launch.settings.ask, true);
     assert.equal(launch.settings.running,

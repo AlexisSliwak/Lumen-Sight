@@ -1,4 +1,4 @@
-import {occupancyCorrectionProblem, parseOccupancyCount} from '../../shared/occupancy';
+import {correctionDescription, occupancyCorrectionProblem, parseOccupancyCount} from '../../shared/occupancy';
 import {matchesLightMode, reviewedOverrides} from '../../shared/light-overrides';
 import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind, type ReadinessIssue} from './api';
 import {watch} from './live';
@@ -24,7 +24,7 @@ export function pinnedLight(runtime: Runtime, pin: LightPin) {
   // A fixture can keep its ID when it is assigned to a different Home Assistant entity.
   return runtime.lights.find(light => light.id === pin.id && light.entity === pin.entity);
 }
-type CountEdit = {text: string; queuedFrom?: number};
+type CountEdit = {text: string; queuedFrom?: number; correctionId?: string};
 export interface State {
   session: 'loading' | 'signedOut' | 'totp' | 'ready';
   homes: Property[];
@@ -48,6 +48,18 @@ export function samePropertyReview(reviewed: Runtime | null, current: Runtime | 
   return reviewed?.homeId === current?.homeId && reviewed?.worldRevision === current?.worldRevision &&
     reviewed?.configRevision === current?.configRevision && reviewed?.edge.id === current?.edge.id;
 }
+export function retirementProblem(runtime: Runtime, light: Runtime['lights'][number]): string | undefined {
+  if (light.managed !== false || light.zones.length || !light.entity)
+    return 'Turn off management and clear zone assignments in Studio before retiring this selection.';
+  if (light.mode !== 'auto' || light.overrideId !== undefined || light.overrideUntil !== undefined)
+    return 'Resume Auto before retiring this selection.';
+  if (!runtime.edge.id || !runtime.edge.online || runtime.edge.state !== 'online' ||
+      runtime.lifecycle !== 'shadow' || runtime.applied !== 'shadow' || runtime.lifecycleStatus !== 'applied' ||
+      runtime.appliedRevision !== runtime.configRevision)
+    return 'To retire this selection, wait for the controller to confirm Shadow and the latest settings.';
+  return undefined;
+}
+
 export class Controller {
   private state: State = {
     session: 'loading',
@@ -68,6 +80,7 @@ export class Controller {
   private generation = 0;
   private sessionGeneration = 0;
   private accountEpoch = 0;
+  private foregroundEpoch = 0;
   private operation = 0;
   private signingOut?: Promise<void>;
   private challenge: string | null = null;
@@ -76,6 +89,7 @@ export class Controller {
   private foreground = true;
   private foregroundRefreshPending = false;
   private freshnessTimer?: ReturnType<typeof setTimeout>;
+  private correction?: {id: string; sectionId: string; name: string; requestedCount: number};
   private legacyOrigin: string;
   api: Api;
   mapping: Mapping;
@@ -125,15 +139,40 @@ export class Controller {
     if (patch.runtime === null || next.home?.id !== this.state.home?.id || next.home?.role !== this.state.home?.role) {
       next.pins = [];
       next.countEdits = new Map();
-    } else if (next.countEdits.size && patch.runtime && patch.runtime.sections !== this.state.runtime?.sections) {
-      // A reconnect may skip the exact queued value. Never retire a newer edit with its receipt.
-      const remaining = new Map<string, CountEdit>();
-      for (const {id, count} of patch.runtime.sections) {
-        const draft = next.countEdits.get(id);
-        if (draft && parseOccupancyCount(draft.text) !== count &&
-            (draft.queuedFrom === undefined || draft.queuedFrom === count)) remaining.set(id, draft);
+      this.correction = undefined;
+      next.commandStatus = null;
+    } else if (next.runtime && (patch.runtime || patch.commandStatus)) {
+      // The controller result can beat the HTTP receipt. Neither the next count
+      // nor another operator's correction establishes what happened to ours.
+      const pending = this.correction;
+      const history = next.runtime.corrections;
+      if (pending) {
+        const result = history?.find(row => row.correctionId === pending.id &&
+          row.sectionId === pending.sectionId && row.requestedCount === pending.requestedCount);
+        if (result && result.status !== 'queued') {
+          next.commandStatus = pending.name + ' · ' + correctionDescription(result);
+          this.correction = undefined;
+        } else if (!result && patch.runtime) {
+          next.commandStatus = pending.name + ' · Correction accepted. Controller result unavailable. Review the current count.';
+        }
       }
-      if (remaining.size !== next.countEdits.size) next.countEdits = remaining;
+    }
+    if (next.countEdits.size && next.runtime && (patch.commandStatus || (patch.runtime &&
+        (patch.runtime.sections !== this.state.runtime?.sections || patch.runtime.corrections !== this.state.runtime?.corrections)))) {
+      const remaining = new Map<string, CountEdit>();
+      for (const {id, count} of next.runtime.sections) {
+        const draft = next.countEdits.get(id);
+        if (!draft) continue;
+        const target = parseOccupancyCount(draft.text);
+        if (target === count) continue;
+        const result = draft.correctionId && next.runtime.corrections?.find(row =>
+          row.correctionId === draft.correctionId && row.sectionId === id && row.requestedCount === target);
+        if (result && result.status === 'applied') continue;
+        if ((result && result.status !== 'queued') || (draft.correctionId && !result && patch.runtime)) {
+          remaining.set(id, {text: draft.text});
+        } else if (draft.queuedFrom === undefined || draft.queuedFrom === count) remaining.set(id, draft);
+      }
+      next.countEdits = remaining;
     }
     this.state = next;
     this.listeners.forEach((listener) => listener());
@@ -259,13 +298,19 @@ export class Controller {
     }
   }
   /** Keep private responses inside the session and foreground that requested them. */
-  accountAction<T>(operation: (api: Api, action: AccountAction) => Promise<T>, accept: (value: T) => void): Promise<void> {
+  accountAction<T>(
+    operation: (api: Api, action: AccountAction) => Promise<T>, accept: (value: T) => void,
+    scope: 'review' | 'session' = 'review',
+  ): Promise<void> {
     return this.run(async () => {
       if (this.state.session !== 'ready' || !this.foreground) return;
       const session = this.sessionGeneration;
-      const epoch = this.accountEpoch;
+      // Session-only setup survives a role change. Household reviews also
+      // expire when access changes. Neither survives leaving the foreground.
+      const revision = () => scope === 'session' ? this.foregroundEpoch : this.accountEpoch;
+      const epoch = revision();
       const action: AccountAction = {
-        current: () => !this.disposed && this.foreground && epoch === this.accountEpoch && session === this.sessionGeneration,
+        current: () => !this.disposed && this.foreground && epoch === revision() && session === this.sessionGeneration,
       };
       try {
         const value = await this.authenticated(operation(this.api, action));
@@ -407,11 +452,13 @@ export class Controller {
         });
     }
   }
-  private async removeProperty(home: string): Promise<void> {
+  private async removeProperty(home: string, error: ApiError): Promise<void> {
+    // Losing Viewer access affects the whole household. A missing property only affects its own row.
+    const household = error.code === 'forbidden' ? this.state.home?.householdId : undefined;
     ++this.accountEpoch;
     const clearing = this.select(null);
     this.publish({
-      homes: this.state.homes.filter(item => item.id !== home),
+      homes: this.state.homes.filter(item => item.id !== home && (!household || item.householdId !== household)),
       error: 'This property is no longer available. Refresh properties or check your access with the Owner.',
     });
     await clearing;
@@ -422,7 +469,7 @@ export class Controller {
       runtime = await this.authenticated(this.api.runtime(home));
     } catch (error) {
       if (generation === this.generation && !this.disposed && error instanceof ApiError && error.propertyRejected)
-        await this.removeProperty(home);
+        await this.removeProperty(home, error);
       throw error;
     }
     if (generation !== this.generation || this.disposed) return;
@@ -451,7 +498,7 @@ export class Controller {
         (error) => {
           if (generation !== this.generation || !this.foreground || this.disposed) return;
           if (error.sessionRejected) void this.endSession(true, error.message);
-          else if (error.propertyRejected) void this.removeProperty(home);
+          else if (error.propertyRejected) void this.removeProperty(home, error);
         },
       );
     }
@@ -514,7 +561,7 @@ export class Controller {
       } catch (error) {
         if (generation !== this.generation || this.disposed) return;
         if (error instanceof ApiError && error.propertyRejected) {
-          if (error.code === 'home_not_found') return this.removeProperty(home.id);
+          if (error.code === 'home_not_found') return this.removeProperty(home.id, error);
           // Fence the old subscription and its cached role before checking Viewer access.
           this.stopLive?.();
           this.stopLive = undefined;
@@ -552,11 +599,12 @@ export class Controller {
         generation = this.generation;
       if (!this.foreground || propertyNeedsRefresh(this.state))
         throw new Error('Refresh this property before sending another request.');
+      this.correction = undefined;
       this.publish({commandStatus: null});
       if (
         !canConfigure(home) ||
         !runtime ||
-        ((kind === 'lifecycle' || kind === 'cloud') && home.role !== 'owner')
+        ((kind === 'lifecycle' || kind === 'cloud' || kind === 'retire') && home.role !== 'owner')
       )
         throw new Error('This operation is not permitted.');
       if (
@@ -577,8 +625,15 @@ export class Controller {
         if (problem) throw new Error(problem);
       }
       const lightCommand = kind === 'mode' || kind === 'wallSwitch';
-      const fixture = lightCommand ? runtime.lights.find(light => light.id === id) : undefined;
-      if (lightCommand && (!fixture || fixture.managed === false))
+      const fixture = lightCommand || kind === 'retire' ? runtime.lights.find(light => light.id === id) : undefined;
+      if (kind === 'retire') {
+        if (!fixture || !runtime.edge.expiresAt || runtime.edge.expiresAt <= Date.now() || this.state.live !== 'Live')
+          throw new Error('Refresh the controller and review this selection again.');
+        const problem = retirementProblem(runtime, fixture);
+        if (problem) throw new Error(problem);
+      }
+      const releasing = kind === 'mode' && body.mode === 'auto' && fixture?.mode !== 'auto';
+      if (lightCommand && (!fixture || (fixture.managed === false && !releasing)))
         throw new Error('Select a current managed light before changing its mode.');
       const overrides = kind === 'resumeAll' ? reviewedOverrides(runtime.lights) : undefined;
       if (overrides && (!overrides.length || !runtime.edge.id || !runtime.edge.online ||
@@ -588,6 +643,8 @@ export class Controller {
       const request = section
         ? {count: body.count, expected_count: section.count, expected_world_revision: runtime.worldRevision,
           ...(runtime.edge.id ? {expected_edge_id: runtime.edge.id} : {})}
+        : kind === 'retire' ? {expected_config_revision: runtime.configRevision, expected_world_revision: runtime.worldRevision,
+          expected_edge_id: runtime.edge.id, expected_entity_id: fixture?.entity}
         : overrides ? {expected_config_revision: runtime.configRevision, expected_edge_id: runtime.edge.id,
           expected_overrides: overrides.map(({id: lightId, mode, overrideId}) =>
             ({id: lightId, mode, ...(overrideId && {override_id: overrideId})}))}
@@ -596,11 +653,16 @@ export class Controller {
             ...(fixture.mode !== 'auto' && {expected_override_id: fixture.overrideId ?? null})}),
           ...(kind === 'lifecycle' && body.lifecycle === 'active' ? {expected_world_revision: runtime.worldRevision} : {})};
       let uncertain = false, cleanup = '';
+      let correctionId: string | undefined;
       try {
-        await this.authenticated(this.api.mutation(home.id, kind, id, request));
+        const accepted = await this.authenticated(this.api.mutation(home.id, kind, id, request));
+        if (section && typeof accepted.correction_id === 'string') correctionId = accepted.correction_id;
       } catch (error) {
         if (error instanceof UnconfirmedChange) uncertain = true;
-        else if (error instanceof ReceiptCleanupError) cleanup = error.message;
+        else if (error instanceof ReceiptCleanupError) {
+          cleanup = error.message;
+          correctionId = error.correctionId;
+        }
         else {
           // Recheck stale configuration or reduced access without replaying the write.
           if (generation === this.generation && error instanceof ApiError && (error.propertyRejected || error.status === 409)) {
@@ -621,18 +683,22 @@ export class Controller {
       }
       if (generation !== this.generation || this.disposed) return;
       if (!uncertain) {
+        if (section && correctionId && typeof body.count === 'number') {
+          this.correction = {id: correctionId, sectionId: id, requestedCount: body.count, name: section.name};
+        }
         if (section && reviewedEdit && this.state.countEdits.get(id) === reviewedEdit &&
             parseOccupancyCount(reviewedEdit.text) === body.count) {
           // The next reading can arrive before the receipt, even if the follow-up read fails.
           const edits = new Map(this.state.countEdits);
           if (this.state.runtime?.sections.find(item => item.id === id)?.count === section.count)
-            edits.set(id, {...reviewedEdit, queuedFrom: section.count});
+            edits.set(id, {...reviewedEdit, queuedFrom: section.count, ...(correctionId && {correctionId})});
           else edits.delete(id);
           this.publish({countEdits: edits});
         }
         onAccepted?.();
         this.publish({commandStatus: section
           ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
+          : kind === 'retire' ? 'Selection retired. Check the controller sync status. Home Assistant is unchanged.'
           : kind === 'wallSwitch' ? 'Wall-switch behavior saved for future changes.'
           : 'Request accepted. Check reported state for confirmation.', error: cleanup || null});
       }
@@ -650,6 +716,7 @@ export class Controller {
         // A matching reading is useful evidence, never proof of this write or physical actuation.
         const matches = latest && (
           kind === 'occupancy' ? latest.sections.some(s => s.id === id && s.count === body.count) :
+          kind === 'retire' ? !latest.lights.some(light => light.id === id) :
           kind === 'lifecycle' ? latest.lifecycle === body.lifecycle :
           kind === 'cloud' ? latest.cameras.some(c => c.id === id && c.cloudEnabled === body.enabled) :
           overrides && automatic ? overrides.every(item => automatic.has(item.id)) :
@@ -769,6 +836,7 @@ export class Controller {
     this.foreground = active;
     if (active && this.state.runtime) this.apply(this.state.runtime);
     if (!active) {
+      ++this.foregroundEpoch;
       ++this.accountEpoch;
       this.foregroundRefreshPending = false;
       this.stopLive?.();

@@ -1,4 +1,4 @@
-import {occupancyDetails} from '../../shared/occupancy.js';
+import {occupancyDetails, parseOccupancyCorrections} from '../../shared/occupancy.js';
 import {overrideDetails} from '../../shared/light-overrides.js';
 import {cameraIssue} from '../../shared/camera-health.js';
 import {observeFreshness} from './live-freshness.js';
@@ -50,6 +50,7 @@ export interface HomeLiveStreamHandlers {
 
 export interface HomeLiveSubscription {
   stop(): void;
+  refreshAtCursor?(snapshot: DomainRuntimeSnapshot): DomainRuntimeSnapshot | undefined;
 }
 
 export type HomeLiveSocketFactory = (
@@ -263,6 +264,8 @@ function snapshotFromWire(
     lifecycleError: wire.lifecycleError || null,
   };
   const sameEdge = previous.edge.id === wire.edge.edgeId;
+  const pairingExpiresAt = timestamp(wire.edge.pairingExpiresAtUnixMs ?? 0);
+  const occupancyCorrections = parseOccupancyCorrections(wire.occupancyCorrections);
 
   return {
     homeId: expectedHomeId,
@@ -285,6 +288,7 @@ function snapshotFromWire(
       id: wire.edge.edgeId || null,
       architecture: sameEdge ? previous.edge.architecture : null,
       leaseExpiresAt: timestamp(wire.edge.leaseExpiresAtUnixMs ?? 0),
+      ...(pairingExpiresAt && {pairingExpiresAt}),
       ...(wire.edge.edgeId ? {edgeId: wire.edge.edgeId} : {}),
       homeId: expectedHomeId,
       state: edgeState(wire.edge.connected, wire.edge.diagnostic),
@@ -354,6 +358,7 @@ function snapshotFromWire(
         updatedAt: updateTime || prior?.updatedAt || previous.home.updatedAt,
       };
     }),
+    ...(occupancyCorrections.length && {occupancyCorrections}),
     zones: wire.zones.map((zone) => {
       requireScoped(zone.homeId, expectedHomeId, 'Live zone');
       if (!zone.zoneId) throw new Error('Live zone ID is missing.');
@@ -475,6 +480,20 @@ export class HomeLiveStream implements HomeLiveSubscription {
     this.#reconnectTimer = undefined;
     this.#detachSocket()?.close(1000, 'dashboard closed');
     this.#options.handlers.onState?.('stopped');
+  }
+
+  // Refresh fields omitted from binary events without interrupting an unchanged stream.
+  refreshAtCursor(snapshot: DomainRuntimeSnapshot): DomainRuntimeSnapshot | undefined {
+    const prior = this.#snapshot;
+    if (this.#stopped || this.#needsResync || this.#readySince === undefined ||
+        snapshot.homeId !== prior.homeId || snapshot.home.id !== prior.home.id ||
+        snapshot.home.householdId !== prior.home.householdId || snapshot.home.role !== prior.home.role ||
+        snapshot.edge.homeId !== prior.homeId || snapshot.edge.id !== prior.edge.id ||
+        snapshot.eventSequence !== this.#sequence || snapshot.configRevision !== prior.configRevision ||
+        snapshot.worldRevision !== prior.worldRevision) return;
+    this.#snapshot = snapshot;
+    this.#trackFreshness();
+    return this.#snapshot;
   }
 
   #detachSocket(): WebSocket | undefined {

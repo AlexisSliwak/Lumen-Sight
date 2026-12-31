@@ -418,13 +418,20 @@ for visible launch and later release notices outside Settings after opt-in.
 Interrupt a phone check and resume it. Confirm a disabled check cannot post
 a late alert. Opt into downloads separately and withdraw permission from
 the other desktop channel while typing. Reopen a postponed installer, corrupt
-its contents and check that handoff stops. Reject missing or incompatible data
+its contents and check that replacement stops. Reject missing or incompatible data
 formats. Verify an offline package without launching it. Follow the primary
 release links through [Studio packaging](../../../../packaging/studio/CMakeLists.txt)
 and [installation checks](../../../../scripts/ci/smoke-studio-installer.sh).
 Check both installs against the [unsigned matrix](../../../../docs/releases.md#verify-installers-without-publishing).
 Verify that a damaged upgrade preserves the working build and preferences.
-Check retained drafts and the other channel after removal in a disposable OS.
+Follow the same shortcut across channels. Test startup with a locked keyring
+separately from the full sign-in diagnostic. Check split releases, missing
+metadata, unconfigured Debian packages, recovery, extra files in a portable
+app and retained drafts after removal in a disposable OS.
+Confirm that only direct signed Android builds request installation and that
+Android still requires approval. Check for an evicted download and background
+the phone before and after Android accepts the request. Keep interrupted
+updates distinct from success.
 Test the standalone editor separately. Studio owns updates for the editor it
 starts. Importing settings must preserve local checks and download permissions,
 including a choice made by another window while the import dialog is open.

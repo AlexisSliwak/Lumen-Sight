@@ -10,12 +10,12 @@ when to let automation take over.
 
 ## Try a room without hardware
 
-Choose the **LumenSight Desktop** installer for your operating system and CPU
-on [GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases).
-[Verify the package](docs/releases.md#install-and-verify), install it and
-open **LumenSight**. The full Studio package includes the model editor and
-offline guide. **Editor only** is for standalone spatial editing. Older
-releases may offer only a portable archive.
+Check [GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases)
+for **LumenSight Desktop** for your operating system and CPU. If available,
+[verify the package](docs/releases.md#install-and-verify), install it and
+open **LumenSight**. Studio includes the model editor and offline guide.
+**Editor only** is for standalone spatial editing. If your platform has no
+suitable package, use the source instructions below.
 
 To build from source, use Bash in a graphical session with Git, Node 24,
 pnpm 11.5.1, CMake 3.22+ and a C++20 compiler. On macOS, use Xcode 26 or
@@ -57,8 +57,10 @@ and press **Play**. Every managed property starts empty.
    separate Linux controller, pair it and select **Bind local edge** instead.
 4. Connect Home Assistant and select individual fixtures in **Lights**.
    Map the space with a [phone](docs/mobile.md) or open the model editor.
-   Publish the boundary, sections, portals, camera positions and zones through
-   the bound controller. A survey never enrolls lights.
+   Use the phone map as a reference. Draw missing walls and leave openings
+   around windows. In **Explicit Lights**, choose **Bind this light** for
+   the selected entity. [Map the zones and publish](docs/running-locally.md#8-map-and-author)
+   through the bound controller.
 5. Bind ONVIF or RTSP sources under **Cameras** and calibrate them with
    surveyed floor and raised points. Confirm fixture assignments and enable
    management. A fixture in Auto responds to any of its active zones.
@@ -68,8 +70,9 @@ and press **Play**. Every managed property starts empty.
    blocker. After a repair, choose **Check again**.
    An Owner can **Activate** when the checks pass. Compare requested mode with
    applied mode, and desired light state with device feedback. **Pause locally**
-   reaches the bound controller during a coordinator outage. **Local Shadow**
-   shows the confirmed pause until the coordinator catches up.
+   reaches the bound controller during a coordinator outage. After restarting
+   Studio, choose **Review local pause** for a previously verified Owner
+   binding. **Local Shadow** shows a confirmed pause until sync resumes.
 
 Use `Ctrl+K` or `⌘K` to find tools and properties. Use `Ctrl+F` or `⌘F` to
 filter the current list. Inside a property, search by name or ID and narrow
@@ -96,14 +99,17 @@ On first launch, choose **Enable checks** to check GitHub for
 Studio and the phone show **View update** when a release is available.
 Choose **No thanks** to keep checks manual. Stable is the default.
 Open **Application** to read **What’s new**, check manually or allow
-automatic downloads separately. Choose **Later** to keep a verified installer
-for another session. The operating system handles installation and removal.
+automatic downloads separately. Choose **Later** to keep a verified download
+for another session. Save your work, close the editor and choose **Update and
+Restart** in Studio. Approve the system prompt if asked. The same shortcut
+opens the new version, including after a channel switch.
 Use **Compare with defaults** to restore one preference at a time.
 
-Choose **Use browser** on the welcome screen or in **Account** to approve
-sign-in on your own server.
-Open **Account → Account details** to review sessions, export personal data
-or arrange an Owner handoff. When retiring a phone, also review **Controller
+Sign in directly on the private Docker stack. **Use browser** works with a
+matching trusted approval address. Under **Account → Account details**, you
+can review sessions, export personal data or [manage household access](docs/running-locally.md#share-or-withdraw-household-access).
+Start with **Invite member** for a Viewer or Manager. **Invite Owner** grants
+full control when accepted. When retiring a phone, also review **Controller
 → Paired phones** in each property. Revoke every active grant matching the
 device fingerprint shown in **Map → Local pairing** on the phone.
 

@@ -6,6 +6,7 @@ import {afterEach, test} from 'node:test';
 import {
   ControlPlaneError,
   HttpControlPlaneClient,
+  temporaryReadFailure,
   type CameraSourceInput,
 } from '../services/control-plane.js';
 import {
@@ -86,6 +87,50 @@ function jsonResponse(value: unknown, status = 200): Response {
     headers: {'content-type': 'application/json'},
   });
 }
+
+test('only transient transport or service errors allow plan and sight retries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-sight-retry-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  const endpoint = 'https://control.test';
+  await sessions.save({endpoint, selectedHomeId:'room',
+    localEdges: {room: {endpoint:'https://edge.test', token:'simulated'}},
+    tokens:{accessToken:'simulated',refreshToken:'simulated',
+      accessTokenExpiresAt:'2099-01-01T00:00:00Z',refreshTokenExpiresAt:'2099-01-01T00:00:00Z'}});
+  let role = 'owner';
+  let connected = true;
+  let local = () => jsonResponse({});
+  let requests = 0;
+  const client = new HttpControlPlaneClient({endpoint,sessionStore:sessions,
+    fetchImplementation: async input => {
+      if (String(input).startsWith('https://edge.test/')) {
+        requests++;
+        return local();
+      }
+      if (!connected) throw new TypeError('Network down');
+      return jsonResponse({id:'room',role});
+    }});
+  const read = await client.openSightMonitor('room');
+  for (const status of [408,429,500,502,503,504,400,403,404,409,410,428]) {
+    local = () => jsonResponse({error:{code:'read_failure'}},status);
+    const expected = [408,429,500,502,503,504].includes(status);
+    await assert.rejects(read(), (error: unknown) => temporaryReadFailure(error) === expected);
+  }
+  local = () => { throw new TypeError('Offline'); };
+  await assert.rejects(client.localPlan('room'), temporaryReadFailure);
+  local = () => jsonResponse({home_id:'other',world_revision:1,age_ms:1,zones:[]});
+  await assert.rejects(read(), (error: unknown) => !temporaryReadFailure(error));
+  local = () => jsonResponse({home_id:'room',world_revision:1,age_ms:5,zones:[]});
+  assert.deepEqual(await read(), {worldRevision:1,ageMs:5,zones:[]});
+  const reads = requests;
+  connected = false;
+  await assert.rejects(client.openSightMonitor('room'), temporaryReadFailure);
+  connected = true;
+  role = 'viewer';
+  await assert.rejects(client.localPlan('room'), (error: unknown) =>
+    error instanceof ControlPlaneError && error.statusCode === 403 && !temporaryReadFailure(error));
+  assert.equal(requests, reads, 'denied access never starts a controller request');
+});
 
 for (const replacement of ['login', 'logout-login', 'rotation'] as const) {
 test(`a delayed unauthorized mutation preserves account identity across ${replacement}`, async () => {

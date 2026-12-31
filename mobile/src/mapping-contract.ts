@@ -86,6 +86,28 @@ export function uploadProblem(error: unknown): string {
   return 'Retry when the local edge is reachable.';
 }
 
+// Advisory copy mirrors PatchPolicy. Only the controller qualifies uploaded frames.
+export const minimumFrames = 30;
+export const minimumSpanSeconds = 3;
+export const captureMinimum = `The controller needs ${minimumFrames} qualified frames spanning at least ${minimumSpanSeconds} seconds.`;
+const steadyTracking = 'Move slowly in good light and keep textured surfaces in view for steady tracking.';
+const overlappingViews = 'Move between viewpoints with overlapping views of the same surfaces.';
+const quality: Readonly<Record<string, string>> = {
+  insufficient_frames: captureMinimum,
+  insufficient_evidence_span: captureMinimum,
+  unstable_pose: steadyTracking,
+  confidence_below_threshold: steadyTracking,
+  empty_patch: 'Keep walls and floors in view so the camera can measure depth.',
+  needs_multiple_viewpoints_or_metric_depth: overlappingViews,
+  rgb_pose_quality_insufficient: 'Use a phone with pose tracking and wait for a steady pose before moving.',
+  rgb_depth_inference_failed: 'Check depth estimation on the controller or use a phone with metric depth.',
+  rgb_multiview_baseline_insufficient: overlappingViews,
+  rgb_multiview_scale_quality_failed: overlappingViews,
+  rgb_multiview_scale_unavailable: overlappingViews,
+  rgb_photometric_consistency_failed: 'Keep lighting steady and avoid reflections and moving subjects.',
+  metric_depth_unavailable: 'Use a phone with metric depth or enable controller depth estimation for a phone with pose tracking.',
+};
+
 const repair: Readonly<Record<string, string>> = {
   survey_anchors_required: 'Mark three surveyed camera positions during a new pass.',
   survey_world_changed: 'Refresh the current model and survey again.',
@@ -95,7 +117,6 @@ const repair: Readonly<Record<string, string>> = {
   survey_scale_mismatch: 'Check the measured baseline and camera heights.',
   survey_check_too_close: 'Place the third point at least 0.5 m away from the first survey line.',
   survey_check_failed: 'The independent survey check missed by over 10 cm. Check the room and marker order.',
-  metric_depth_unavailable: 'Check device metric depth or controller depth estimation and tracking.',
 };
 
 export function completionDetail(result: Json): string {
@@ -114,6 +135,12 @@ export function completionDetail(result: Json): string {
   for (const reason of reasons) {
     if (Object.hasOwn(repair, reason)) return `World unchanged. ${repair[reason]}`;
   }
+  const advice = new Set<string>();
+  for (const reason of reasons) {
+    const step = Object.hasOwn(quality, reason) && quality[reason];
+    if (step) advice.add(step);
+  }
+  if (advice.size) return 'World unchanged. Start a new pass. ' + [...advice].join(' ');
   const issue = decision === 'pending' ? 'More mapping data required' : 'Mapping rejected';
   const codes = reasons.filter(reason => /^[a-z_0-9]{1,80}$/.test(reason));
   return `World unchanged. ${issue}${codes.length ? ': ' + codes.join(', ') : ''}.`;

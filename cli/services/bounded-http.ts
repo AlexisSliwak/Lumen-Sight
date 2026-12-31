@@ -1,5 +1,7 @@
 export const MAXIMUM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
 
+export class TransportError extends Error {}
+
 /** One deadline includes headers and the complete decoded response body. */
 export async function fetchBoundedText(
   fetchImplementation: typeof fetch,
@@ -20,7 +22,7 @@ export async function fetchBoundedBytes(
 ): Promise<{response: Response; bytes: Buffer}> {
   const controller = new AbortController();
   const deadline = Promise.withResolvers<never>();
-  const timeoutError = new Error(options.method && options.method !== 'GET'
+  const timeoutError = new TransportError(options.method && options.method !== 'GET'
     ? 'The request timed out. Check the current state before submitting again.'
     : 'The request timed out. Check your connection and retry.');
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;

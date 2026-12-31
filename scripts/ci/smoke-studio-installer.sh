@@ -25,22 +25,20 @@ select_package() {
   identifier=io.lumensight.studio
   if [[ $version == *-nightly.* ]]; then
     title='LumenSight Nightly'
-    package+=-nightly
-    identifier+=.nightly
   fi
   case "$kind" in
     msi)
       local arch
       arch=$(node -p 'process.arch')
-      root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/$title Studio $arch"
-      menu="$(cygpath -u "${PROGRAMDATA:-${ProgramData:?Windows common data root missing}}")/Microsoft/Windows/Start Menu/Programs/LumenSight/$title ($arch).lnk"
+      root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/LumenSight Studio $arch"
+      menu="$(cygpath -u "${PROGRAMDATA:-${ProgramData:?Windows common data root missing}}")/Microsoft/Windows/Start Menu/Programs/LumenSight/LumenSight ($arch).lnk"
       app="$root/LumenSight.exe"
       engine="$root/resources/engine"
       node="$engine/runtime/node.exe"
       ;;
     pkg)
       bash "$(dirname -- "$0")/check-macos-package.sh" "$installer" "$identifier.Runtime"
-      root="/Applications/$title.app"
+      root="/Applications/LumenSight.app"
       app="$root/Contents/MacOS/Electron"
       engine="$root/Contents/Resources/engine"
       node="$engine/runtime/bin/node"
@@ -65,8 +63,8 @@ install_package() {
   case "$kind" in
     msi) MSYS2_ARG_CONV_EXCL='*' msiexec.exe /i "$(cygpath -aw "$1")" /qn /norestart ;;
     pkg) sudo installer -pkg "$1" -target / ;;
-    deb) sudo apt-get install --yes "$1" ;;
-    rpm) dnf install --assumeyes "$1" ;;
+    deb) sudo apt-get install --yes --allow-downgrades "$1" ;;
+    rpm) dnf "${2:-install}" --assumeyes "$1" ;;
   esac
 }
 
@@ -89,6 +87,7 @@ verify_package() {
       test -s "$icon"
       [[ $(stat -c '%u:%g:%a' "$root/chrome-sandbox") == 0:0:4755 ]]
       command -v secret-tool >/dev/null
+      test -x /usr/bin/pkexec
       ;;
   esac
   bash scripts/ci/check-installed-guide.sh "$engine" "$version"
@@ -134,7 +133,7 @@ remove_package() {
   case "$kind" in
     msi) MSYS2_ARG_CONV_EXCL='*' msiexec.exe /x "$(cygpath -aw "$installer")" /qn /norestart ;;
     pkg)
-      [[ $root == '/Applications/LumenSight.app' || $root == '/Applications/LumenSight Nightly.app' ]]
+      [[ $root == '/Applications/LumenSight.app' ]]
       sudo rm -rf -- "$root"
       while read -r receipt; do
         if [[ $receipt == "$identifier" || $receipt == "$identifier".* ]] &&
@@ -157,13 +156,15 @@ install_package "$installer"
 verify_package
 cp "$work/preferences.json" "$work/expected"
 if [[ ${2:-} == --upgrade ]]; then
-  # Keep Stable installed while replacing only Nightly, then return to Stable.
+  # Follow the original shortcut through two channel changes and one failed upgrade.
+  original_root=$root
+  original_shortcut=${menu:-$app}
   [[ $title == LumenSight ]]
   previews=("$PWD"/outputs/upgrade/LumenSight-Desktop-"$version"-nightly.*."$kind")
   [[ ${#previews[@]} == 2 ]]
   select_package "${previews[0]}"
-  absent
-  install_package "$installer"
+  [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
+  install_package "$installer" downgrade
   verify_package
   head -c 128 "${previews[1]}" > "$work/interrupted.$kind"
   if install_package "$work/interrupted.$kind"; then
@@ -175,8 +176,9 @@ if [[ ${2:-} == --upgrade ]]; then
   select_package "${previews[1]}"
   install_package "$installer"
   verify_package
-  remove_package
   select_package "$initial"
+  [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
+  install_package "$installer"
   verify_package
 fi
 remove_package

@@ -4,10 +4,11 @@ jest.mock('../specs/NativeLumenPlatform', () => ({
 }));
 import {Buffer} from 'buffer';
 import {Mapping} from '../src/mapping';
-import {readPreview} from '../src/mapping-contract';
+import {completionDetail, readPreview} from '../src/mapping-contract';
 import type {PassSummary} from '../src/spool';
 import {edgeKeys} from '../src/pairing';
-import type {Requester} from '../src/api';
+import {nativeRequest, type Requester} from '../src/api';
+import {platform} from '../src/platform';
 import {
   deferred,
   flush,
@@ -374,7 +375,9 @@ test('upload packs real bytes and deletes only after exact local edge ACK', asyn
   const chunk = f.fetcher.mock.calls.find((call) =>
     call[0].includes('/chunks/'),
   );
-  expect(chunk?.[1].body).toEqual(
+  const sent = chunk?.[1].body;
+  if (!sent || typeof sent === 'string' || !('base64' in sent)) throw new Error('Missing binary frame');
+  expect(Uint8Array.from(Buffer.from(sent.base64, 'base64'))).toEqual(
     new Uint8Array([0, 0, 0, 3, 0, 0, 0, 0, 1, 2, 3]),
   );
   expect(
@@ -432,8 +435,31 @@ test('retry resumes an already uploaded pass after reconstruction failed before 
 });
 
 test.each([
+  [['insufficient_frames','insufficient_evidence_span','unstable_pose'],/30 qualified frames spanning at least 3 seconds.*track/i],
+  [['confidence_below_threshold'],/tracking/i],
+  [['rgb_pose_quality_insufficient'],/pose tracking/i],
+  [['rgb_multiview_baseline_insufficient'],/viewpoint|move/i],
+  [['rgb_multiview_scale_quality_failed'],/viewpoint|overlap/i],
+  [['rgb_photometric_consistency_failed'],/lighting/i],
+  [['rgb_depth_inference_failed'],/controller/i],
+  [['metric_depth_unavailable'],/metric depth/i],
+] as const)('a terminal quality result %j gives actionable advice for the next pass', (reasons,advice) => {
+  const detail = completionDetail({reconstruction:{decision:'pending',reasons}});
+  expect(detail).toMatch(/World unchanged.*new pass/i);
+  expect(detail).toMatch(advice);
+  for (const reason of reasons) expect(detail).not.toContain(reason);
+});
+
+test('unknown controller details stay private even when mixed with known quality failures', () => {
+  const detail = completionDetail({reconstruction:{decision:'reject',
+    reasons:['not a public reason','insufficient_frames','insufficient_evidence_span']}});
+  expect(detail).not.toContain('not a public reason');
+  expect(detail.match(/30 qualified frames/g)).toHaveLength(1);
+});
+
+test.each([
   ['commit', [], 'World updated to revision 4. Cloud synchronization queued.'],
-  ['pending', ['rgb_pose_quality_insufficient'], 'World unchanged. More mapping data required: rgb_pose_quality_insufficient.'],
+  ['pending', ['rgb_pose_quality_insufficient'], 'World unchanged. Start a new pass. Use a phone with pose tracking and wait for a steady pose before moving.'],
   ['reject', ['protected_geometry'], 'World unchanged. Mapping rejected: protected_geometry.'],
 ] as const)('shows the edge reconstruction %s outcome after finishing', async (decision, reasons, detail) => {
   const f = await setup();
@@ -982,6 +1008,44 @@ test.each(['credentials', 'chunk response'] as const)('read-only selection fence
   );
   expect(f.mapping.spool.summaries).toMatchObject([{capture_id: pass.capture_id, pending_frames: 1}]);
   await f.mapping.dispose();
+});
+
+test('full and partial chunks reach native HTTP unchanged with their verified digests', async () => {
+  const f = await setup();
+  const size = 512 * 1024;
+  const data = Buffer.alloc(size + 5, 0xa5);
+  const pass = await f.mapping.spool.start('home');
+  await f.mapping.spool.append(pass.capture_id, 'frame', 0, data, {});
+  await f.mapping.spool.finish(pass.capture_id);
+  const frame = f.mapping.spool.nextFrame(pass.capture_id);
+  if (!frame) throw new Error('Missing frame');
+  const invoke = jest.spyOn(platform, 'invoke').mockImplementation(async (operation, args) => {
+    if (operation !== 'http.request') throw new Error('Unexpected bridge call');
+    const url = String(args?.url);
+    let reply: unknown = uploadResponse(url);
+    if (url.endsWith('/complete') || url.endsWith('/finish')) {
+      const request: unknown = JSON.parse(Buffer.from(String(args?.body), 'base64').toString('utf8'));
+      reply = {...Object(request), home_id: 'home',
+        ...(url.endsWith('/complete') ? {accepted: true} : {state: 'complete'})};
+    }
+    return {status: 200, body: Buffer.from(JSON.stringify(reply)).toString('base64')};
+  });
+  try {
+    f.fetcher.mockImplementation(nativeRequest);
+    await f.mapping.sync();
+    const chunks = invoke.mock.calls.filter(([, args]) => args?.method === 'PUT');
+    expect(chunks).toHaveLength(2);
+    for (const [index, descriptor] of frame.chunks.entries()) {
+      expect(chunks[index]?.[1]).toMatchObject({
+        body: data.subarray(index * size, (index + 1) * size).toString('base64'),
+        headers: {'x-lumen-chunk-sha256': descriptor.plain_sha256},
+      });
+    }
+    expect(f.mapping.spool.pending).toBe(0);
+  } finally {
+    invoke.mockRestore();
+    await f.mapping.dispose();
+  }
 });
 
 test('a chunk corrupted after the previous PUT is reported and cannot complete the frame', async () => {
