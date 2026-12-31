@@ -238,6 +238,9 @@ Windows and macOS run the
 service tests with their native credential providers in both branch CI
 and release packaging. The root suite limits each test to one minute,
 and the platform service step fails after eight minutes if a process hangs.
+Archive and installed Studio checks each have a twelve-minute limit. The
+Windows archive check briefly retries removal after Studio exits. A file
+that stays locked still fails the check.
 
 1. Match the version and package manager in all six manifests. Update the
    corresponding heading in [the changelog](../CHANGELOG.md), retain the
