@@ -2374,7 +2374,7 @@ detail::SpatialRay::VoxelResult detail::SpatialRay::nearestVoxel(
             const std::array<double, 3> bmin{block.bounds.min.x, block.bounds.min.y, block.bounds.min.z};
             const std::array<double, 3> bmax{block.bounds.max.x, block.bounds.max.y, block.bounds.max.z};
             double tExit = std::min(last, closest.t);
-            for (int a = 0; a < 3; ++a) {
+            for (std::size_t a = 0; a < dir.size(); ++a) {
                 if (std::abs(dir[a]) <= 1e-12) continue;
                 const double t0 = (bmin[a] - orig[a]) / dir[a];
                 const double t1 = (bmax[a] - orig[a]) / dir[a];
@@ -2392,7 +2392,7 @@ detail::SpatialRay::VoxelResult detail::SpatialRay::nearestVoxel(
                 (entryPoint.y - bmin[1]) * invCell,
                 (entryPoint.z - bmin[2]) * invCell,
             };
-            for (int a = 0; a < 3; ++a) {
+            for (std::size_t a = 0; a < dir.size(); ++a) {
                 const auto maxCell = static_cast<std::int64_t>(cells[a]) - 1;
                 cur[a] = std::clamp(static_cast<std::int64_t>(std::floor(entryCoord[a])), std::int64_t{0}, maxCell);
                 if (dir[a] > 0.0) {
@@ -2417,7 +2417,7 @@ detail::SpatialRay::VoxelResult detail::SpatialRay::nearestVoxel(
                 // Expand by +-1 only on axes where the step stays glued to a cell face
                 // or crosses multiple cell planes simultaneously, preserving exact ties.
                 std::array<Range, 3> r{};
-                for (int a = 0; a < 3; ++a) {
+                for (std::size_t a = 0; a < dir.size(); ++a) {
                     const double p0 = (orig[a] + dir[a] * tCur - bmin[a]) * invCell;
                     const double p1 = (orig[a] + dir[a] * tStepEnd - bmin[a]) * invCell;
                     const double loP = std::min(p0, p1);
@@ -2433,7 +2433,7 @@ detail::SpatialRay::VoxelResult detail::SpatialRay::nearestVoxel(
                 }
                 static_cast<void>(testAll(r[0], r[1], r[2]));
                 if (!std::isfinite(minNext) || minNext > tExit) break;
-                int advanceAxis = 0;
+                std::size_t advanceAxis = 0;
                 if (tNext[1] < tNext[advanceAxis]) advanceAxis = 1;
                 if (tNext[2] < tNext[advanceAxis]) advanceAxis = 2;
                 cur[advanceAxis] += step[advanceAxis];

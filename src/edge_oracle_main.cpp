@@ -404,10 +404,13 @@ struct LineCursor {
         return false;
     }
 
-    [[nodiscard]] bool readDouble(double& value) {
+    // Keep the call dependent so libraries without floating-point from_chars
+    // can compile the stream fallback.
+    template <typename Number>
+    [[nodiscard]] bool readDouble(Number& value) {
         const auto t = token();
         if (t.empty()) return false;
-        if constexpr (HasDoubleFromChars<double>) {
+        if constexpr (HasDoubleFromChars<Number>) {
             const auto res = std::from_chars(t.data(), t.data() + t.size(), value);
             return res.ec == std::errc{} && res.ptr == t.data() + t.size();
         } else {
