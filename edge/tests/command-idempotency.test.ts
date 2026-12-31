@@ -39,6 +39,48 @@ function fixture(t: TestContext) {
   }};
 }
 
+test('a restarted controller restores the original deadline and retires superseded timers', async t => {
+  const {runtime, restart} = fixture(t);
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 10_000});
+  const options = {returnToAuto: '15m'} as const;
+  const receipt = await runtime.setManualMode('home-1', 'fixture-1', 'forced_off', 'first-hold', options);
+  assert.equal(receipt.overrideUntil, 910_000);
+  t.mock.timers.tick(60_000);
+  const next = restart();
+  next.runtime.start();
+  const current = () => next.store.light('home-1', 'fixture-1');
+  assert.deepEqual(await next.runtime.setManualMode('home-1', 'fixture-1', 'forced_off', 'first-hold', options), receipt);
+  t.mock.timers.tick(839_999);
+  assert.equal(current()?.overrideId, receipt.overrideId);
+  t.mock.timers.tick(1);
+  assert.equal(current()?.overrideMode, 'auto');
+  await next.runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'second-hold', options);
+  const indefinite = await next.runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'indefinite');
+  t.mock.timers.tick(900_000);
+  assert.deepEqual(current(), indefinite);
+  await assert.rejects(next.runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'second-hold',
+    {returnToAuto: '4h'}), IdempotencyConflictError);
+});
+
+test('a reviewed batch leaves newer local overrides untouched across retries', async t => {
+  const {runtime, store} = fixture(t);
+  const one = await runtime.setManualMode('home-1', 'fixture-1', 'forced_off', 'review-first');
+  assert.ok(one.overrideId);
+  store.upsertLight({...one, id: 'second', entityId: 'light.other', overrideId: 'wall',
+    overrideMode: 'external_override'});
+  const review = [{id: one.id, mode: 'forced_off', overrideId: one.overrideId},
+    {id: 'second', mode: 'external_override', overrideId: 'wall'}] as const;
+  await assert.rejects(runtime.resumeOverrides('home-1', review, 'bulk-review', 1), /revision conflict/i);
+  const newer = await runtime.setManualMode('home-1', 'fixture-1', 'forced_off', 'new-local-hold');
+  await runtime.resumeOverrides('home-1', review, 'bulk-review', 0);
+  assert.deepEqual(store.light('home-1', one.id), newer);
+  assert.equal(store.light('home-1', 'second')?.overrideMode, 'auto');
+  const second = await runtime.setManualMode('home-1', 'second', 'forced_on', 'later-force');
+  await runtime.resumeOverrides('home-1', review, 'bulk-review', 0);
+  assert.deepEqual(store.light('home-1', 'second'), second);
+  await assert.rejects(runtime.resumeOverrides('home-1', review.slice(1), 'bulk-review', 0), IdempotencyConflictError);
+});
+
 test('completed manual retries reject changed content, target, home, and operation', async (t) => {
   const {runtime, store} = fixture(t);
   const receipt = await runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'manual-command');
@@ -136,6 +178,18 @@ test('the local API reports changed-content reuse as HTTP 409 idempotency_confli
     assert.equal(changed.status, 409);
     assert.match(JSON.stringify(await changed.json()), /"code":"idempotency_conflict"/u);
     assert.equal(runtime.snapshot('home-1').lights[0]?.overrideMode, 'forced_on');
+    const hold = (choice: string, action = 'hold') => fetch(new URL(action, endpoint), {method: 'POST',
+      headers: {authorization: 'Bearer edge-admin-token', 'content-type': 'application/json',
+        'idempotency-key': 'http-temporary-hold'}, body: JSON.stringify({mode: 'forced_off', return_to_auto: choice})});
+    assert.equal((await hold('unknown')).status, 400);
+    assert.equal((await hold('1h', 'set')).status, 400);
+    assert.equal((await hold('when_empty')).status, 400);
+    const before = Date.now();
+    const held = await hold('1h');
+    assert.equal(held.status, 200);
+    const until = runtime.snapshot('home-1').lights[0]?.overrideUntil;
+    assert.ok(typeof until === 'number' && until >= before + 3_600_000 && until <= Date.now() + 3_600_000);
+    assert.deepEqual(await (await hold('1h')).json(), await held.json());
   } finally {
     await api.close();
     captures.close();

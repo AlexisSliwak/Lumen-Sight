@@ -187,6 +187,13 @@ export interface LightRuntimeState {
   inferredOccupancyEligible: boolean;
   managed?: boolean | undefined;
   entityId?: string | undefined;
+  overrideId?:
+    | string
+    | undefined;
+  /** Only one end condition may be present. Neither means manual release. */
+  overrideExpiresAtUnixMs?: number | undefined;
+  overrideUntilEmpty?: boolean | undefined;
+  wallSwitchReturn?: string | undefined;
 }
 
 export interface RuntimeSnapshot {
@@ -1495,6 +1502,10 @@ function createBaseLightRuntimeState(): LightRuntimeState {
     inferredOccupancyEligible: false,
     managed: undefined,
     entityId: undefined,
+    overrideId: undefined,
+    overrideExpiresAtUnixMs: undefined,
+    overrideUntilEmpty: undefined,
+    wallSwitchReturn: undefined,
   };
 }
 
@@ -1541,6 +1552,18 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
     }
     if (message.entityId !== undefined) {
       writer.uint32(114).string(message.entityId);
+    }
+    if (message.overrideId !== undefined) {
+      writer.uint32(122).string(message.overrideId);
+    }
+    if (message.overrideExpiresAtUnixMs !== undefined) {
+      writer.uint32(128).sint64(message.overrideExpiresAtUnixMs);
+    }
+    if (message.overrideUntilEmpty !== undefined) {
+      writer.uint32(136).bool(message.overrideUntilEmpty);
+    }
+    if (message.wallSwitchReturn !== undefined) {
+      writer.uint32(146).string(message.wallSwitchReturn);
     }
     return writer;
   },
@@ -1664,6 +1687,38 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
           message.entityId = reader.string();
           continue;
         }
+        case 15: {
+          if (tag !== 122) {
+            break;
+          }
+
+          message.overrideId = reader.string();
+          continue;
+        }
+        case 16: {
+          if (tag !== 128) {
+            break;
+          }
+
+          message.overrideExpiresAtUnixMs = longToNumber(reader.sint64());
+          continue;
+        }
+        case 17: {
+          if (tag !== 136) {
+            break;
+          }
+
+          message.overrideUntilEmpty = reader.bool();
+          continue;
+        }
+        case 18: {
+          if (tag !== 146) {
+            break;
+          }
+
+          message.wallSwitchReturn = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1692,6 +1747,10 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
     message.inferredOccupancyEligible = object.inferredOccupancyEligible ?? false;
     message.managed = object.managed ?? undefined;
     message.entityId = object.entityId ?? undefined;
+    message.overrideId = object.overrideId ?? undefined;
+    message.overrideExpiresAtUnixMs = object.overrideExpiresAtUnixMs ?? undefined;
+    message.overrideUntilEmpty = object.overrideUntilEmpty ?? undefined;
+    message.wallSwitchReturn = object.wallSwitchReturn ?? undefined;
     return message;
   },
 };

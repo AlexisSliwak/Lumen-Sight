@@ -1,3 +1,4 @@
+import {overrideDetails, overrideWireFields} from './light-overrides.js';
 import type {
   CameraStatus as DomainCameraStatus,
   EdgeStatus as DomainEdgeStatus,
@@ -190,6 +191,7 @@ function zoneRuntime(value: DomainZoneRuntimeState): ZoneRuntimeState {
 
 function lightRuntime(value: DomainLightRuntimeState): LightRuntimeState {
   return {
+    ...overrideWireFields(value),
     homeId: value.homeId,
     lightId: value.id,
     entityId: value.entityId,
@@ -496,6 +498,7 @@ function decodedLight(value: LightRuntimeState): Record<string, unknown> {
     desiredOn: value.desiredOn,
     reportedState: reported[value.reported] ?? 'unknown',
     overrideMode: overrides[value.overrideMode] ?? 'auto',
+    ...overrideDetails(value),
     connected: value.connected,
     lastReason: value.lastReason,
     observedAt: value.observedAtUnixMs,

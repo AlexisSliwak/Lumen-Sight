@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {ActivationReadinessError, LightTopologyError, type EdgeRuntime} from '../runtime.js';
 import {toWire} from '../generated/wire.js';
+import {autoReturns, isOverrideUntil} from '../generated/light-overrides.js';
 import {parseCalibrationOptions} from '../calibration-options.js';
 import type {DiscoveredCamera, EdgeHome} from '../types.js';
 import type {PreparedWorldActivation} from './active-world.js';
@@ -447,12 +448,33 @@ export class EdgeCommandRouter {
         key,
         revision,
       );
+    case 'light.wall_switch':
+      return await this.#runtime.updateLight(homeId, stringValue(payload, 'light_id'),
+        {wallSwitchReturn: enumValue(payload, 'wall_switch_return', autoReturns)}, key, revision);
+    case 'light.resume_all': {
+      const overrides = arrayValue(payload, 'overrides').map(value => {
+        const item = objectValue(value);
+        return {id: stringValue(item, 'id'),
+          mode: enumValue(item, 'mode', ['forced_on', 'forced_off', 'external_override']),
+          ...(item.previous_override_id != null && {previousOverrideId: stringValue(item, 'previous_override_id')}),
+          ...(item.override_id !== undefined && {overrideId: stringValue(item, 'override_id')})};
+      });
+      return await this.#runtime.resumeOverrides(homeId, overrides, key, revision);
+    }
+    case 'light.hold': {
+      const until = payload.override_until;
+      if (!isOverrideUntil(until)) throw new Error('A valid end to the hold is required.');
+      return await this.#runtime.setManualMode(homeId, stringValue(payload, 'light_id'),
+        enumValue(payload, 'mode', ['forced_on', 'forced_off']), key,
+        {...modeIdentities(payload), overrideId: stringValue(payload, 'override_id'), overrideUntil: until});
+    }
     case 'light.mode':
       return await this.#runtime.setManualMode(
         homeId,
         stringValue(payload, 'light_id'),
         enumValue(payload, 'mode', ['auto', 'forced_on', 'forced_off']),
         key,
+        modeIdentities(payload),
       );
     case 'occupancy.reconcile':
       return await this.#store.runCommand(key, homeId,
@@ -494,14 +516,25 @@ export class EdgeCommandRouter {
   }
 }
 
+function modeIdentities(payload: Record<string, unknown>) {
+  if (payload.override_id === undefined && payload.previous_override_id === undefined) return undefined;
+  return {
+    ...(payload.override_id !== undefined && {overrideId: stringValue(payload, 'override_id')}),
+    ...(payload.previous_override_id !== undefined && {previousOverrideId:
+      payload.previous_override_id === null ? null : stringValue(payload, 'previous_override_id')}),
+  };
+}
+
 const configActions = new Set([
+  'light.wall_switch',
   'camera.calibrate', 'camera.cloud_inference', 'camera.remove', 'light.add', 'light.classify', 'light.assign',
 ]);
 
 /** Project both newly completed and replayed local records at the trust boundary. */
 function commandReceipt(action: string, value: unknown): Record<string, unknown> {
   if (action === 'light.add' || action === 'light.assign' || action === 'light.classify' ||
-      action === 'light.mode' || action === 'occupancy.reconcile') return {completed: true};
+      action === 'light.mode' || action === 'light.hold' || action === 'light.wall_switch' ||
+      action === 'light.resume_all' || action === 'occupancy.reconcile') return {completed: true};
   const result = objectValue(value);
   switch (action) {
   case 'camera.discover': return {cameras: result.cameras};

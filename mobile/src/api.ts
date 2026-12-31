@@ -3,6 +3,7 @@ import {
   personalExport, type AccountOverview, type AuthenticatorReplacement,
 } from '../../shared/account';
 import {parseOccupancyReceipt} from '../../shared/occupancy';
+import {matchesLightMode} from '../../shared/light-overrides';
 import {activationExamples} from '../../shared/activation';
 import {fromWire} from '../../shared/wire';
 import {boolean, coordinatorEndpoint, integer, object, string, Serial, list, type Json} from './validation';
@@ -215,7 +216,7 @@ export async function request(
     clearTimeout(timer);
   }
 }
-export type CommandKind = 'mode' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy';
+export type CommandKind = 'mode' | 'wallSwitch' | 'resumeAll' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy';
 const pendingKey = 'lumen_pending_requests_v1';
 const requestId = /^[a-zA-Z0-9_-]{8,128}$/;
 export interface AccountAction {
@@ -384,10 +385,12 @@ export class Api {
     method: string, path: string, home: string | undefined, body: Json,
     confirm: (reply: Json, key: string) => T,
     account?: AccountAction,
+    scopeRoute?: readonly [string, string],
   ): Promise<T> {
     const generation = this.generation;
     const route = [this.origin, method, path, home];
-    const scope = home ? await hash(this.native, utf8(JSON.stringify(route))) : '';
+    const scope = home ? await hash(this.native, utf8(JSON.stringify(
+      scopeRoute ? [this.origin, ...scopeRoute, home] : route))) : '';
     const intent = scope + await hash(this.native, utf8(JSON.stringify([...route, body])));
     const key = await this.changes.run(async () => {
       if (generation !== this.generation || !await this.restore()) throw new ApiError(401);
@@ -624,29 +627,39 @@ export class Api {
   }
   mutation(home: string, kind: CommandKind, id: string, body: Json): Promise<Json> {
     const target = encodeURIComponent(id);
+    const held = kind === 'mode' && body.return_to_auto !== undefined;
     const paths = {
-      mode: `lights/${target}/mode`,
+      mode: `lights/${target}/${held ? 'hold' : 'mode'}`,
+      wallSwitch: `lights/${target}/wall-switch`,
+      resumeAll: 'lights/resume-all',
       lifecycle: 'lifecycle',
       cloud: `cameras/${target}/cloud-inference`,
       classification: `lights/${target}/classification`,
       occupancy: `occupancy/${target}/reconcile`,
     };
-    const method = kind === 'mode' || kind === 'classification' ? 'PATCH' : 'POST';
-    const path = `/api/v2/homes/${encodeURIComponent(home)}/${paths[kind]}`;
+    const method = (kind === 'mode' && !held) || kind === 'classification' ? 'PATCH' : 'POST';
+    const base = `/api/v2/homes/${encodeURIComponent(home)}/`;
+    const path = base + paths[kind];
     return this.change(method, path, home, body, (reply, key) => {
       if (kind === 'occupancy') {
         if (typeof body.count !== 'number') throw new Error('Invalid count.');
         parseOccupancyReceipt(fromWire(reply), home, id, key, body.count);
       } else if (kind === 'lifecycle') {
         if (reply.id !== home || reply.lifecycle !== body.lifecycle) throw new Error('Lifecycle mismatch.');
+      } else if (kind === 'resumeAll') {
+        if (reply.home_id !== home || !Array.isArray(body.expected_overrides) ||
+            reply.resumed !== body.expected_overrides.length) throw new Error('Override review mismatch.');
       } else if (reply.home_id !== home || reply.id !== id ||
-          (kind === 'mode' && reply.override_mode !== body.mode) ||
+          (kind === 'mode' && !matchesLightMode({overrideMode: reply.override_mode,
+            overrideId: reply.override_id, overrideUntil: reply.override_until}, body.mode, body.return_to_auto)) ||
+          (kind === 'wallSwitch' && reply.wall_switch_return !== body.return_to_auto) ||
           (kind === 'cloud' && reply.cloud_inference_enabled !== body.enabled) ||
           (kind === 'classification' && (reply.classification !== body.classification ||
             reply.inferred_occupancy_eligible !== body.inferred_occupancy_eligible))) {
         throw new Error('Device mismatch.');
       }
       return reply;
-    });
+    // A hold reverses an older force on this fixture, even though it has a distinct endpoint.
+    }, undefined, held ? ['PATCH', base + `lights/${target}/mode`] : undefined);
   }
 }

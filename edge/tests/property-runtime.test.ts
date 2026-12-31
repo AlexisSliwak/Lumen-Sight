@@ -87,6 +87,171 @@ function fixture(t: TestContext) {
   return {store, secrets, runtime, commands, ha, cloud, send, bind, prepare, directory, path};
 }
 
+test('a hold returns to Auto exactly once offline and waits for fresh demand after expiry', async t => {
+  const {prepare, runtime, send, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 20_000});
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', []);
+  const hold = {light_id: 'fixture', mode: 'forced_on', override_id: 'chosen', override_until: 21_000};
+  const result = await send('light.hold', 'temporary-on', 4, hold);
+  assert.equal(result.ok, true);
+  assert.deepEqual(commands, [true]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 20_001});
+  const current = () => store.light('home', 'fixture');
+  t.mock.timers.tick(999);
+  assert.equal(current()?.overrideMode, 'forced_on');
+  assert.equal(current()?.overrideUntil, 21_000);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(current()?.overrideMode, 'auto');
+  assert.equal(current()?.overrideUntil, undefined);
+  assert.equal(current()?.overrideId, undefined);
+  assert.equal(current()?.reportedState, 'on');
+  await runtime.reconcileLights();
+  runtime.applyCoreFrame('home', [], demand, {}, 'missing');
+  assert.deepEqual(commands, [true], 'expiry must not replay the forced value');
+  runtime.applyCoreFrame('home', [], [], {}, 'fresh');
+  assert.deepEqual(commands, [true], 'the reconnect already reported off');
+  assert.equal((await send('light.hold', 'temporary-on', 4, hold)).ok, true);
+  assert.equal((await send('light.hold', 'temporary-on', 4, {...hold, override_until: 31_000})).ok, false);
+  assert.equal(current()?.overrideMode, 'auto');
+  assert.equal((await send('light.hold', 'arrived-late', 4, hold)).ok, true);
+  assert.equal(current()?.overrideMode, 'auto');
+  assert.deepEqual(commands, [true]);
+});
+
+test('a wall switch stays manual by default and an opted-in change starts its own timer', async t => {
+  const {prepare, runtime, send, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 1_000});
+  const current = () => store.light('home', 'fixture');
+  const on = {...off, reportedState: 'on' as const, observedAt: 2};
+  await runtime.observeLightState(on);
+  assert.equal(current()?.overrideMode, 'external_override');
+  assert.equal(current()?.overrideUntil, undefined);
+  assert.equal((await send('light.wall_switch', 'choose-return', 3,
+    {light_id: 'fixture', wall_switch_return: '15m'})).ok, true);
+  assert.equal(current()?.overrideUntil, undefined, 'opting in must not change an existing override');
+  await runtime.setManualMode('home', 'fixture', 'auto', 'clear-wall');
+  await runtime.applyZoneDemand('home', []);
+  await runtime.observeLightState({...off, observedAt: 3});
+  await runtime.observeLightState({...on, observedAt: 4});
+  assert.equal(current()?.overrideUntil, 901_000);
+  t.mock.timers.tick(900_000);
+  await settle();
+  assert.equal(current()?.overrideMode, 'auto');
+  assert.equal(current()?.wallSwitchReturn, '15m');
+  assert.deepEqual(commands, [], 'Shadow never actuates');
+});
+
+test('empty-room release needs a fresh, confident zero in every mapped section', async t => {
+  const {prepare, runtime, send, store} = fixture(t);
+  await prepare();
+  const [light] = runtime.lights('home');
+  assert.ok(light);
+  runtime.setWorldConfiguration('home', {...world,
+    sections: [...world.sections, {id: 'other', confirmed: true, coverage: 'covered', occupancyPolicy: 'direct_visibility_only'}],
+    zones: [...world.zones, {id: 'second', sectionId: 'other', confirmed: true, fixtureIds: ['lamp']}],
+    fixtures: world.fixtures.map(item => ({...item, zoneIds: ['desk', 'second']}))});
+  store.upsertLight({...light, zoneIds: ['desk', 'second']});
+  const current = () => store.light('home', 'fixture');
+  assert.equal((await send('light.hold', 'quiet-time', 3,
+    {light_id: 'fixture', mode: 'forced_off', override_id: 'stay', override_until: 'when_empty'})).ok, true);
+  const hall = {homeId: 'home', sectionId: 'hall', name: 'Hall', count: 0,
+    confidence: 'confirmed' as const, outdoor: false, lastEvidenceMonotonicMs: 0};
+  const other = {...hall, sectionId: 'other', name: 'Other'};
+  const zones = ['desk', 'second'].map(zoneId => ({zoneId, active: false, reason: 'none' as const}));
+  for (const source of ['missing', 'reconcile'] as const) runtime.applyCoreFrame('home', [hall, other], zones, {}, source);
+  runtime.applyCoreFrame('home', [hall], zones, {});
+  runtime.applyCoreFrame('home', [hall, {...other, confidence: 'uncertain', coverageUncertain: true}], zones, {});
+  runtime.applyCoreFrame('home', [hall, {...other, count: 1}], zones, {});
+  runtime.applyCoreFrame('home', [hall, {...other, count: 1, uncertainCount: 1, confidence: 'uncertain'}], zones, {});
+  runtime.applyCoreFrame('home', [hall, other], zones.slice(1), {});
+  runtime.applyCoreFrame('home', [hall, other], [...demand, ...zones.slice(1)], {});
+  for (const transition of ['turning_on', 'on', 'pending_off'] as const) {
+    runtime.applyCoreFrame('home', [hall, other], zones.map(zone => ({...zone, transition})), {});
+  }
+  runtime.applyCoreFrame('home', [hall, other, {...hall, count: 1}], zones, {});
+  runtime.applyCoreFrame('home', [hall, other], [...zones, ...demand], {});
+  assert.equal(current()?.overrideMode, 'forced_off');
+  runtime.applyCoreFrame('home', [hall, other], zones, {});
+  await settle();
+  assert.equal(current()?.overrideMode, 'auto');
+});
+
+test('a single wall-switch hold also rejects duplicates and pending-off readings', async t => {
+  const {prepare, runtime, store} = fixture(t);
+  await prepare();
+  await runtime.updateLight('home', 'fixture', {wallSwitchReturn: 'when_empty'}, 'wall-room-return', 3);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  const hall = {homeId:'home', sectionId:'hall', name:'Hall', count:0, confidence:'confirmed' as const,
+    outdoor:false, lastEvidenceMonotonicMs:0};
+  const zone = {zoneId:'desk', active:false, reason:'none' as const};
+  runtime.applyCoreFrame('home', [hall, {...hall, count:1}], [zone], {});
+  runtime.applyCoreFrame('home', [hall], [zone, ...demand], {});
+  runtime.applyCoreFrame('home', [hall], [{...zone, transition:'pending_off'}], {});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+  runtime.applyCoreFrame('home', [hall], [zone], {});
+  await settle();
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+});
+
+test('a coalesced bulk release clears only the known predecessor and a delayed single release leaves a new hold alone', async t => {
+  const {prepare, runtime, send, store} = fixture(t);
+  await prepare();
+  const current = () => store.light('home', 'fixture');
+  const force = {light_id:'fixture',mode:'forced_on',override_id:'installed'};
+  assert.equal((await send('light.mode','installed-force',3,force)).ok, true);
+  const review = {id:'fixture',mode:'forced_off',override_id:'unsent',previous_override_id:'installed'};
+  assert.equal((await send('light.resume_all','release-queued',3,{overrides:[review]})).ok, true);
+  assert.equal(current()?.overrideMode,'auto');
+  const fresh = await runtime.setManualMode('home','fixture','forced_on','replacement');
+  assert.equal((await send('light.resume_all','release-stale',3,{overrides:[review]})).ok, true);
+  assert.equal((await send('light.mode','release-older',3,
+    {light_id:'fixture',mode:'auto',previous_override_id:'installed'})).ok, true);
+  assert.deepEqual(current(),fresh);
+  assert.equal((await send('light.hold','previous-expired',3,
+    {...force,previous_override_id:fresh.overrideId,override_until:1})).ok, true);
+  assert.equal(current()?.overrideMode,'auto');
+});
+
+test('rebinds and expired commands never transfer a temporary hold to another physical light', async t => {
+  const {prepare, runtime, send, store} = fixture(t);
+  await prepare();
+  const hold = {light_id: 'fixture', mode: 'forced_on', override_id: 'original', override_until: Date.now() + 60_000};
+  assert.equal((await send('light.hold', 'start-hold', 3, hold)).ok, true);
+  const same = {id: 'fixture', entity_id: off.entityId, managed: true, zone_ids: ['desk'],
+    override_mode: 'auto', wall_switch_return: '1h'};
+  await runtime.syncCatalog('home', [], [same]);
+  assert.equal(store.light('home', 'fixture')?.overrideUntil, hold.override_until);
+  assert.equal(store.light('home', 'fixture')?.wallSwitchReturn, '1h');
+  await runtime.syncCatalog('home', [], [{...same, entity_id: 'light.new', override_mode: 'forced_on',
+    desired_on: true, override_id: hold.override_id, override_until: hold.override_until}]);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  assert.equal(store.light('home', 'fixture')?.overrideUntil, undefined);
+  assert.equal(store.light('home', 'fixture')?.desiredOn, false);
+  assert.equal(store.light('home', 'fixture')?.lastReason, 'resume_auto');
+  assert.equal((await send('light.hold', 'old-arrival', 3, {...hold, override_until: 1})).ok, true);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+});
+
+test('permanent manual settings follow the fixture, while a wall switch belongs to its device', async t => {
+  const {prepare, runtime, store} = fixture(t);
+  await prepare();
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+  const catalog = {id: 'fixture', entity_id: 'light.new', managed: true, zone_ids: ['desk']};
+  await runtime.syncCatalog('home', [], [catalog]);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  const manual = await runtime.setManualMode('home', 'fixture', 'forced_off', 'manual-before-rebind');
+  await runtime.syncCatalog('home', [], [{...catalog, entity_id: off.entityId}]);
+  const current = store.light('home', 'fixture');
+  assert.equal(current?.overrideMode, 'forced_off');
+  assert.equal(current?.overrideId, manual.overrideId);
+  assert.equal(current?.lastReason, 'manual_override');
+});
+
 test('property reads validate ownership and load only the requested live data', async t => {
   const {prepare, runtime, store, directory} = fixture(t);
   await prepare();

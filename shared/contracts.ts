@@ -1,3 +1,5 @@
+import type {OverrideDetails} from './light-overrides.js';
+
 export const API_VERSION = 'v2' as const;
 
 export type HouseholdRole = 'owner' | 'manager' | 'viewer';
@@ -138,7 +140,7 @@ export interface ZoneRuntimeState {
   readonly reasons: readonly ActivationReason[];
 }
 
-export interface LightRuntimeState {
+export interface LightRuntimeState extends OverrideDetails {
   readonly id: string;
   readonly homeId: string;
   readonly displayName: string;

@@ -322,7 +322,7 @@ test("camera and capture confirmation buttons use scoped controller confirmation
     .map((node) => node.props.children)
     .flat()
     .join(" ");
-  expect(cameraText).toContain("1970-01-01T00:00:01.234Z");
+  expect(cameraText).toContain(new Date(1234).toLocaleString());
   expect(cameraText).toContain("Not observed");
   await act(async () => {
     renderer?.root
@@ -536,7 +536,7 @@ test("the phone displays requested and effective operation, camera health, permi
   await open("Cameras");
   expect(text()).toContain("Cloud permission enabled · Processing unconfirmed");
   expect(text()).toContain("Last frame Not observed");
-  expect(text()).toContain("Last health report " + new Date(now).toISOString());
+  expect(text()).toContain("Last health report " + new Date(now).toLocaleString().replace(/\s+/g, " "));
   await open("People");
   expect(text()).toContain("3 people · 1 uncertain");
   expect(text()).toContain("Coverage partial (uncertain)");
@@ -1464,6 +1464,119 @@ test.each(['switch','background','revision'] as const)('a late readiness respons
     expect(text()).not.toContain('No blockers reported');
     expect(write).not.toHaveBeenCalled();
   } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('sign out can be cancelled and never signs out a different selection', async () => {
+  const {controller, press, renderer} = await propertyFixture();
+  const logout = jest.spyOn(controller, 'logout').mockResolvedValue();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    await press('Property controls');
+    await press('Sign out');
+    expect(logout).not.toHaveBeenCalled();
+    expect(dialog.mock.lastCall?.[0]).toMatch(/Sign out/);
+    await act(async () => { dialog.mock.lastCall?.[2]?.[0]?.onPress?.(); });
+    await press('Sign out');
+    await act(async () => {
+      await controller.select(null);
+      dialog.mock.lastCall?.[2]?.[1]?.onPress?.();
+    });
+    expect(logout).not.toHaveBeenCalled();
+    await press('Sign out');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(logout).toHaveBeenCalledTimes(1);
+  } finally {
+    dialog.mockRestore();
+    await act(async () => { renderer.unmount(); });
+  }
+});
+
+test('light observations use device local time and keep missing feedback explicit', async () => {
+  const {renderer, runtime, light, text, tab} = await propertyFixture();
+  const observedAt = Date.parse('2026-08-06T22:20:42Z');
+  try {
+    await tab('Lights');
+    expect(text()).toMatch(/Last observed:\s+Not observed/);
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime, lights: [{...light, observedAt}]});
+    });
+    expect(text()).toContain(new Date(observedAt).toLocaleString());
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('temporary control and a future wall-switch setting are independent confirmed choices', async () => {
+  const {press, renderer, write, runtime, light, text, tab} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const accept = async () => act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+  try {
+    await tab('Lights');
+    await press('Force duration · Until I resume Auto');
+    expect(text()).not.toContain('Until rooms are empty');
+    await press('15 minutes');
+    await press('Force Off');
+    expect(dialog.mock.lastCall?.[1]).toMatch(/15 minutes/);
+    expect(write).not.toHaveBeenCalled();
+    await accept();
+    expect(write).toHaveBeenCalledWith('a', 'mode', 'lamp', {
+      mode:'forced_off', return_to_auto:'15m', expected_config_revision:7, expected_override_mode:'auto',
+    });
+    const held = {...light, mode:'forced_off' as const, overrideId:'first', overrideUntil:Date.now()+90_000,
+      zones:[{id:'desk',name:'Desk'}]};
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:2,lights:[held]}); });
+    expect(text()).toContain(new Date(held.overrideUntil).toLocaleString());
+    await press('Wall switch · Until I resume Auto');
+    await press('Until rooms are empty');
+    expect(dialog.mock.lastCall?.[1]).toMatch(/future/i);
+    await accept();
+    expect(write).toHaveBeenLastCalledWith('a', 'wallSwitch', 'lamp', {
+      return_to_auto:'when_empty', expected_config_revision:7,
+    });
+    await press('Resume Auto');
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:3,lights:[{...held,overrideId:'next'}]});
+    });
+    await accept();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(text()).toContain('confirm again');
+    await press('Resume Auto');
+    await accept();
+    expect(write).toHaveBeenLastCalledWith('a', 'mode', 'lamp', {
+      mode:'auto', expected_config_revision:7, expected_override_mode:'forced_off', expected_override_id:'next',
+    });
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test('Resume all confirms the property and holds again after a live replacement', async () => {
+  const {press, renderer, write, runtime, light, text, tab} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const show = (overrideId: string, eventSequence: number) => act(async () => {
+    const live = jest.mocked(watch).mock.lastCall;
+    live?.[3]('Live');
+    live?.[2]({...runtime,eventSequence,edge:{...runtime.edge,id:'edge'},lights:[
+      {...light,mode:'forced_on',overrideId},
+      {...light,id:'wall',entity:'light.hall',name:'Hall',mode:'external_override'},
+      {...light,id:'auto',entity:'light.auto',name:'Other'},
+    ]});
+  });
+  try {
+    await show('old',2);
+    await tab('Lights');
+    await press('Resume all · 2');
+    expect(dialog.mock.lastCall?.[0]).toContain('Main house');
+    expect(dialog.mock.lastCall?.[1]).toMatch(/Desk lamp.*Hall/s);
+    expect(dialog.mock.lastCall?.[1]).not.toContain('Other');
+    await show('new',3);
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(text()).toContain('confirm again');
+    expect(write).not.toHaveBeenCalled();
+    await press('Resume all · 2');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(write).toHaveBeenCalledWith('a','resumeAll','',{
+      expected_config_revision:7, expected_edge_id:'edge', expected_overrides:[
+        {id:'lamp',mode:'forced_on',override_id:'new'}, {id:'wall',mode:'external_override'},
+      ],
+    });
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
 });
 
 test('manual light control requires a matching fixture and a deliberate confirmation', async () => {

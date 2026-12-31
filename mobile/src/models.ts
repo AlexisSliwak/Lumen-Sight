@@ -1,6 +1,7 @@
 import { boolean, choice, integer, list, object, string } from "./validation";
 import type { ActivationReason, ZoneTransition } from "../../shared/contracts";
 import { cameraIssue } from "../../shared/camera-health";
+import { autoReturns, isOverrideUntil } from "../../shared/light-overrides";
 function observed(value: unknown): number | null {
   if (value === undefined || value === null || value === 0) return null;
   const timestamp = typeof value === "string" ? Date.parse(value) : value;
@@ -132,7 +133,11 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
     }),
     lights: list(v.lights).map((item) => {
       const l = scoped(item, homeId);
+      if (l.override_until != null && !isOverrideUntil(l.override_until)) throw new Error("Invalid override end.");
       return {
+        ...(l.override_id != null && {overrideId: string(l.override_id)}),
+        ...(l.override_until != null && {overrideUntil: l.override_until}),
+        ...(l.wall_switch_return != null && {wallSwitchReturn: choice(l.wall_switch_return, autoReturns)}),
         id: string(l.light_id ?? l.fixture_id ?? l.id),
         name: string(l.display_name ?? l.name),
         observedAt: observed(l.observed_at ?? l.observed_at_unix_ms),

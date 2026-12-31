@@ -211,6 +211,9 @@ the replacement status before trying again.
 The selected property has five tabs. Larger screens put them beside the
 readings. On a small screen, expand **Property controls** for lifecycle,
 controller state, observation time, refresh, sign-out and **Properties**.
+Observation times use your phone's local time. **Sign out** asks for
+confirmation before stopping capture and ending the account session.
+Saved passes and controller pairings remain on the phone.
 Returning to the foreground refreshes live state once any busy operation finishes.
 When the stream rejects an expired token, an HTTPS authorization check refreshes
 the session. Confirmed loss of property access closes that view and stops
@@ -328,10 +331,24 @@ For each fixture:
 - **Reported** is Home Assistant telemetry:
   `on`, `off`, `unknown`, or `unavailable`.
 - **Desired** is LumenSight demand.
-- **Force On** and **Force Off** persist.
+- **Force duration** sets how long the next **Force On** or **Force Off**
+  lasts. Choose 15 minutes, 1 hour, 4 hours or **Until rooms are empty**.
+  The default is **Until I resume Auto**.
 - **Resume Auto** returns the fixture to zone demand.
 - In Auto, a change at the wall switch or from another Home Assistant
-  automation can put the fixture into external override.
+  automation can put the fixture into external override. Use **Wall switch**
+  to opt into an automatic return for future changes on this fixture.
+
+Timers start on acceptance and run on the controller even if it loses
+contact with the coordinator. For a managed light with assigned zones,
+**Until rooms are empty** requires fresh, confirmed zero counts in every
+assigned room and no active assigned zones. A missing or uncertain reading
+cannot release it. The displayed deadline is a schedule. Check the latest
+mode and reported state for the outcome.
+
+With a live controller, choose **Lights → Resume all** to review the entire
+property, including lights hidden by filters. Confirm only if all listed
+lights should return to zone demand. No wall-switch defaults change.
 
 If someone changes the mode while you confirm, the coordinator keeps the
 newer override. Review the refreshed mode before sending another request.

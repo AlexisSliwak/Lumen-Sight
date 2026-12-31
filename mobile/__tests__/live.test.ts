@@ -39,6 +39,23 @@ test('binary snapshots retain the paired writer for count review', () => {
   expect(edge('writer')).toMatchObject({id:'writer'});
   expect(edge('')).not.toHaveProperty('id');
 });
+test('binary snapshots carry a hold identity and a single release condition without inferring expiry', () => {
+  const read = (extra: {overrideUntilEmpty?: boolean; overrideExpiresAtUnixMs?: number; wallSwitchReturn?: string}) => {
+    const wire = RuntimeSnapshot.fromPartial({...snapshot(), lights:[{
+      homeId:'home', lightId:'desk', name:'Desk', overrideMode:2, reported:1,
+      overrideId:'held', wallSwitchReturn:'manual', ...extra,
+    }]});
+    return fromProto(RuntimeSnapshot.decode(RuntimeSnapshot.encode(wire).finish()), 'home').lights[0];
+  };
+  expect(read({overrideExpiresAtUnixMs:1000})).toMatchObject({overrideId:'held', overrideUntil:1000,
+    mode:'forced_on', reported:'off',wallSwitchReturn:'manual'});
+  expect(read({overrideUntilEmpty:true,wallSwitchReturn:'15m'})).toMatchObject({
+    overrideUntil:'when_empty',wallSwitchReturn:'15m'});
+  expect(read({})).not.toHaveProperty('overrideUntil');
+  expect(() => read({overrideUntilEmpty:true,overrideExpiresAtUnixMs:123})).toThrow();
+  expect(() => read({wallSwitchReturn:'never'})).toThrow();
+});
+
 test('binary snapshots expose all four assigned zone transitions without inventing missing readings', () => {
   const value = RuntimeSnapshot.fromPartial({
     ...snapshot(),

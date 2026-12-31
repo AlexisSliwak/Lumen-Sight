@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
 import {liveGroups, matchWords} from '../../shared/live-status';
+import {reviewedOverrides, sameOverrides} from '../../shared/light-overrides';
 import {occupancyCorrectionProblem} from '../../shared/occupancy';
 import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
@@ -49,10 +50,10 @@ const listShortcuts = new globalThis.Map([
 const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
   'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
-  'connect','calibrate','pair','release','pause','restore','clear','reconcile']);
-const modeActions = new Set(['on','off','auto']);
+  'connect','calibrate','pair','release','pause','restore','clear','reconcile','wallSwitch','resumeAll']);
+const modeActions = new Set(['on','off','auto','wallSwitch']);
 const fixtureActions = new Set([...modeActions,'assign','classify']);
-const backToRoom = new Set([...fixtureActions,'model','active','shadow']);
+const backToRoom = new Set([...fixtureActions,'model','active','shadow','resumeAll']);
 
 function parentSection(screen: string): Action | undefined {
   if (accountPages.has(screen)) return account;
@@ -218,6 +219,7 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
   const query = find.trim();
   // Filter the reviewed inventory, never a newer live snapshot with different controls.
   const shortcut = listShortcuts.get(screen);
+  const newer = snapshot && page.capturedSequence !== undefined && snapshot.eventSequence > page.capturedSequence;
   const subset = useMemo(() => shortcut ? page.rows?.filter(row => shortcut.action
     ? row.actions?.some(item => item.key === shortcut.action)
     : row.overrideMode && row.overrideMode !== 'auto') ?? [] : [], [page.rows, shortcut]);
@@ -285,9 +287,15 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
       </div>}
     </div>)}
     {accountPage && <button className="plain" onClick={() => act(services)}>Manage hosting and services <ArrowRight size={16}/></button>}
+    {snapshot && ['cameras','lights','occupancy'].includes(screen) &&
+      <div className="row wrap"><small role="status" className={newer ? 'amber' : undefined}>
+        {newer ? 'New property updates available. Refresh this list to review them.' : 'List captured on open.'}
+      </small>
+        <button className="plain" aria-label={'Refresh ' + page.title}
+          onClick={() => act({key:screen, label:page.title, target:focused})}><RefreshCw size={14}/> Refresh</button></div>}
     {focused && <div className="row wrap">
       <small>{rows.length ? 'Selected item' : 'This item is no longer listed.'}</small>
-      {(filters.find || filters.limited) && <button className="plain" onClick={showAll}>Return to filtered list</button>}
+      {(filters.find || filters.limited) && <button className="plain" data-action="return-filtered" onClick={showAll}>Return to filtered list</button>}
       <button className="plain" onClick={() => {change(allItems); showAll();}}>Show all</button>
       <Buttons act={act} items={[live]}/>
     </div>}
@@ -314,10 +322,6 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
         <Buttons act={act} items={row.actions}/>
       </article>)}
     </div>}
-    {snapshot && ['cameras','lights','occupancy'].includes(screen) &&
-      <div className="row"><small>List captured on open. Refresh for the latest observations.</small>
-        <button className="plain" aria-label={'Refresh ' + page.title}
-          onClick={() => act({key:screen, label:page.title, target:focused})}><RefreshCw size={14}/> Refresh</button></div>}
   </section>;
 }
 
@@ -456,7 +460,10 @@ function App() {
       const inventory = screen === 'fixture' || screen === 'cameras' || screen === 'occupancy';
       const fixture = modeActions.has(action.key)
         ? snapshot?.lights.find(light => light.homeId === home && light.id === action.target) : undefined;
+      const overrides = action.key === 'resumeAll' ?
+        snapshot?.lights.filter(light => light.homeId === home && light.overrideMode !== 'auto') : undefined;
       ask({action, home, activationCurrent, fixture, role:snapshot?.home.role, edgeId:snapshot?.edge.id,
+        overrides,
         worldRevision:action.countReview?.worldRevision ?? snapshot?.worldRevision,
         revision: revisionActions.has(action.key) ? (inventory ? page?.revision : snapshot?.configRevision ?? page?.revision) : undefined});
       return;
@@ -483,12 +490,25 @@ function App() {
             (!owner && page?.role !== 'manager') || snapshot.home.role !== page?.role ||
             !fixture?.entityId || !review?.fixture || snapshot.home.role !== review.role ||
             fixture.entityId !== review.fixture.entityId || fixture.managed !== review.fixture.managed ||
-            fixture.overrideMode !== review.fixture.overrideMode) {
+            fixture.overrideMode !== review.fixture.overrideMode || fixture.overrideId !== review.fixture.overrideId) {
           throw new Error('Fixture controls changed. Close this dialog and review the light again.');
         }
         fields.reviewedEntityId = review.fixture.entityId;
         fields.reviewedMode = review.fixture.overrideMode;
+        if (review.fixture.overrideId) fields.reviewedOverrideId = review.fixture.overrideId;
         fields.reviewedManaged = String(review.fixture.managed);
+        fields.reviewedRole = review.role;
+      }
+      if (key === 'resumeAll') {
+        const overrides = review?.overrides && reviewedOverrides(review.overrides);
+        if (!signed || !home || snapshot?.homeId !== home || connection !== 'live' || localPause !== null ||
+            snapshot.edge.state !== 'online' || !review?.edgeId || snapshot.edge.id !== review.edgeId ||
+            (!owner && page?.role !== 'manager') || snapshot.home.role !== review.role ||
+            !overrides?.length || !sameOverrides(overrides, reviewedOverrides(snapshot.lights.filter(l => l.homeId === home)))) {
+          throw new Error('Light overrides changed. Close this dialog and review the property again.');
+        }
+        fields.reviewedOverrides = JSON.stringify(overrides);
+        fields.reviewedEdgeId = review.edgeId;
         fields.reviewedRole = review.role;
       }
       if (key === 'active') {
@@ -627,7 +647,7 @@ function App() {
         result = await request(next, result.page.home);
       } else if (key === 'select' || key === 'create' || localAction) next = 'overview';
       else if (result.page.recovery) next = 'recovery';
-      else if (key === 'start') next = result.page.signedIn ? 'homes' : 'welcome';
+      else if (key === 'start') next = result.page.home && result.snapshot ? 'overview' : result.page.signedIn ? 'homes' : 'welcome';
       else if (key === 'logout' || key === 'server') next = 'account';
       if (!result) return;
       focusRow(key === 'cameras' || key === 'occupancy' || key === 'lights' ? target : '');
@@ -637,7 +657,8 @@ function App() {
       if (key === 'setupEdge' && completed) inform(completed.description);
       if (key === 'create') inform('New property created. No devices have been added.');
       if (key === 'model') inform('Opening the property in the model editor.');
-      if (modeActions.has(key)) inform('Control request accepted. Check the reported state for confirmation.');
+      if (key === 'wallSwitch') inform('Wall-switch behavior saved for future changes.');
+      else if (modeActions.has(key) || key === 'resumeAll') inform('Control request accepted. Check the reported state for confirmation.');
       view.current?.scrollTo({top:0});
     } catch (err) {
       if (home && current.current !== home) return;

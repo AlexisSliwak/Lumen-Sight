@@ -322,6 +322,10 @@ test('a delayed reservation cannot send across logout or leave its request key b
 });
 
 test.each([
+  ['mode', 'POST', 'lights/cam%2F1/hold', {mode:'forced_on',return_to_auto:'15m'},
+    {home_id:'home',id:'cam/1',override_mode:'forced_on',override_id:'hold',override_until:1_800_000_000_000}],
+  ['wallSwitch', 'POST', 'lights/cam%2F1/wall-switch', {return_to_auto:'manual'},
+    {home_id:'home',id:'cam/1',wall_switch_return:'manual'}],
   ['cloud', 'POST', 'cameras/cam%2F1/cloud-inference', {enabled: false}, {home_id: 'home', id: 'cam/1', cloud_inference_enabled: false}],
   ['classification', 'PATCH', 'lights/cam%2F1/classification',
     {classification: 'indoor', inferred_occupancy_eligible: false},
@@ -337,6 +341,42 @@ test.each([
   await send();
   expect(fetcher.mock.calls[1]?.[0]).toBe('https://control.test/api/v2/homes/home/' + suffix);
   expect(fetcher.mock.calls[1]?.[1].method).toBe(method);
+});
+
+test('a hold receipt cannot substitute an indefinite force or an empty-room condition for a deadline', async () => {
+  const lamp = {id:'lamp', home_id:'home', override_mode:'forced_off', override_id:'reviewed'};
+  const fetcher = jest.fn().mockResolvedValueOnce(response(lamp))
+    .mockResolvedValueOnce(response({...lamp,override_until:'when_empty'}))
+    .mockResolvedValueOnce(response({...lamp,override_until:1_800_000_000_000}));
+  let issued = 0;
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'request-' + ++issued, fetcher, nativeFixture().native);
+  const send = () => api.mutation('home','mode','lamp',{mode:'forced_off',return_to_auto:'15m'});
+  await expect(send()).rejects.toThrow(/confirm/);
+  await expect(send()).rejects.toThrow(/confirm/);
+  await send();
+  expect(issued).toBe(1);
+});
+
+test('a timed force and an indefinite force reverse each other without reusing the old request', async () => {
+  let issued = 0;
+  const fetcher = jest.fn().mockRejectedValue(new Error('offline'));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'request-' + ++issued, fetcher, nativeFixture().native);
+  for (const policy of ['1h', '1h', undefined, '1h']) {
+    await expect(api.mutation('home', 'mode', 'lamp', {mode:'forced_on',return_to_auto:policy})).rejects.toThrow();
+  }
+  expect(fetcher.mock.calls.map(([, init]) => init.headers['idempotency-key'])).toEqual(['request-1','request-1','request-2','request-3']);
+});
+
+test('Resume all validates both the property and reviewed count before retiring the key', async () => {
+  const fetcher = jest.fn().mockResolvedValueOnce(response({home_id:'foreign',resumed:1}))
+    .mockResolvedValueOnce(response({home_id:'home',resumed:2})).mockResolvedValueOnce(response({home_id:'home',resumed:1}));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'test-key', fetcher, nativeFixture().native);
+  const send = () => api.mutation('home','resumeAll','',{expected_overrides:[{id:'lamp',mode:'forced_on'}]});
+  await expect(send()).rejects.toThrow(/confirm/);
+  await expect(send()).rejects.toThrow(/confirm/);
+  await send();
+  expect(fetcher.mock.calls[2]?.[0]).toContain('/homes/home/lights/resume-all');
+  expect(fetcher.mock.calls[2]?.[1].method).toBe('POST');
 });
 
 test('a rejected session does not attempt to refresh a revoked credential', async () => {

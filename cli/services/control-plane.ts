@@ -1,6 +1,7 @@
 import {fetchBoundedBytes, fetchBoundedText} from './bounded-http.js';
 import {createHash, randomUUID} from 'node:crypto';
 import {join} from 'node:path';
+import {matchesLightMode, type AutoReturn, type ReviewedOverride} from '../../shared/light-overrides.js';
 import type {
   ActivationReadiness,
   AuthTokens,
@@ -306,8 +307,10 @@ export interface ManagedHomeClient {
     homeId?: string,
     reviewedRevision?: number,
     reviewedMode?: LightOverrideMode,
+    options?: {returnToAuto?: AutoReturn; overrideId?: string | null},
   ): Promise<LightRuntimeState>;
-  resumeAuto(lightId: string, homeId?: string, reviewedRevision?: number, reviewedMode?: LightOverrideMode): Promise<LightRuntimeState>;
+  resumeAuto(lightId: string, homeId?: string, reviewedRevision?: number, reviewedMode?: LightOverrideMode,
+    overrideId?: string | null): Promise<LightRuntimeState>;
   listOccupancy(homeId?: string): Promise<readonly SectionOccupancy[]>;
   clearOccupancy(
     sectionId: string,
@@ -2029,14 +2032,22 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     homeId?: string,
     reviewedRevision?: number,
     reviewedMode?: LightOverrideMode,
+    options?: {returnToAuto?: AutoReturn; overrideId?: string | null},
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
-    return this.#request(`/homes/${id}/lights/${lightId}/set`, {
+    const policy = options?.returnToAuto ?? 'manual';
+    const receipt = await this.#request<LightRuntimeState>(`/homes/${id}/lights/${lightId}/${policy === 'manual' ? 'set' : 'hold'}`, {
       method: 'POST',
       body: {mode, expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
+        ...(policy !== 'manual' && {returnToAuto: policy}),
+        ...(options?.overrideId !== undefined && {expectedOverrideId: options.overrideId}),
         ...(reviewedMode ? {expectedOverrideMode: reviewedMode} : {})},
       mutation: true,
     });
+    if (receipt?.homeId !== id || receipt.id !== lightId || !matchesLightMode(receipt, mode, policy)) {
+      throw new Error('Could not verify the light override. Refresh the property before retrying.');
+    }
+    return receipt;
   }
 
   async resumeAuto(
@@ -2044,14 +2055,43 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     homeId?: string,
     reviewedRevision?: number,
     reviewedMode?: LightOverrideMode,
+    overrideId?: string | null,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
-    return this.#request(`/homes/${id}/lights/${lightId}/resume-auto`, {
+    const receipt = await this.#request<LightRuntimeState>(`/homes/${id}/lights/${lightId}/resume-auto`, {
       method: 'POST',
       body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
+        ...(overrideId !== undefined && {expectedOverrideId: overrideId}),
         ...(reviewedMode ? {expectedOverrideMode: reviewedMode} : {})},
       mutation: true,
     });
+    if (receipt?.homeId !== id || receipt.id !== lightId || !matchesLightMode(receipt, 'auto')) {
+      throw new Error('Could not verify the light returned to Auto. Refresh the property before retrying.');
+    }
+    return receipt;
+  }
+
+  async setWallSwitchReturn(lightId: string, returnToAuto: AutoReturn, homeId: string,
+                            expectedConfigRevision: number): Promise<LightRuntimeState> {
+    const id = await this.selectedHome(homeId);
+    const receipt = await this.#request<LightRuntimeState>(`/homes/${id}/lights/${lightId}/wall-switch`, {
+      method: 'POST', mutation: true, body: {returnToAuto, expectedConfigRevision},
+    });
+    if (receipt?.homeId !== id || receipt.id !== lightId || receipt.wallSwitchReturn !== returnToAuto) {
+      throw new Error('Could not verify the light’s wall-switch setting. Refresh the property before retrying.');
+    }
+    return receipt;
+  }
+
+  async resumeAll(homeId: string, expectedConfigRevision: number, expectedEdgeId: string,
+                  expectedOverrides: readonly ReviewedOverride[]): Promise<void> {
+    const id = await this.selectedHome(homeId);
+    const receipt = await this.#request<{homeId: string; resumed: number}>(`/homes/${id}/lights/resume-all`, {
+      method: 'POST', mutation: true, body: {expectedConfigRevision, expectedEdgeId, expectedOverrides},
+    });
+    if (receipt?.homeId !== id || receipt.resumed !== expectedOverrides.length) {
+      throw new Error('Could not verify which overrides were accepted. Refresh the property before retrying.');
+    }
   }
 
   async listOccupancy(

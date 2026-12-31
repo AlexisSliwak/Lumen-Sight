@@ -115,6 +115,16 @@ async function application({win, evaluate, until, visible, click, screenshot, fi
     win.emit('focus');
     assert.equal((await read()).askForUpdates, false);
     await screenshot('welcome');
+    const zoom = keyCode => win.webContents.sendInputEvent({type:'keyDown', keyCode,
+      modifiers: [process.platform === 'darwin' ? 'meta' : 'control']});
+    zoom('=');
+    await until(() => win.webContents.getZoomFactor() > 1, 'zoom in');
+    zoom('-');
+    await until(() => win.webContents.getZoomFactor() === 1, 'zoom out');
+    zoom('-');
+    await until(() => win.webContents.getZoomFactor() < 1, 'below default size');
+    zoom('0');
+    await until(() => win.webContents.getZoomFactor() === 1, 'reset zoom');
     // Simulate a fresh profile in this disposable sandbox and take the other launch choice.
     renameSync(file, join(profile, 'declined.json'));
     win.emit('focus');

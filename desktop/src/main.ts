@@ -93,6 +93,15 @@ function windowFor(studyOnly: boolean): BrowserWindow {
     },
   });
   win.setMenu(null);
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.isComposing || input.alt ||
+        !(process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta)) return;
+    const step = input.key === '+' || input.key === '=' ? 1 : input.key === '-' ? -1 : input.key === '0' ? 0 : undefined;
+    if (step === undefined) return;
+    event.preventDefault();
+    const tenths = Math.round(win.webContents.getZoomFactor() * 10);
+    win.webContents.setZoomFactor(step === 0 ? 1 : Math.min(20, Math.max(5, tenths + step)) / 10);
+  });
   if (saved?.maximized) win.maximize();
   let timer: NodeJS.Timeout | undefined;
   const remember = () => {

@@ -5,6 +5,7 @@ import type {Action, ActivationReadiness, HomeLiveConnectionState, RoomPlan, Run
 import {activationExamples, activationStep} from '../../shared/activation';
 import type {ActivationExample} from '../../shared/contracts';
 import {matchWords} from '../../shared/live-status';
+import {returnDescription, returnLabels} from '../../shared/light-overrides';
 import {Dialog, FilterInput, message} from './forms';
 import './overview.css';
 
@@ -276,6 +277,7 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
         <dt>{current ? 'Reported' : 'Last report'}</dt><dd className={current && fixture.reportedState === 'on' ? 'amber' : ''}>{fixture.reportedState}</dd>
         <dt>Connection</dt><dd>{!current ? 'Unknown' : fixture.connected ? 'Connected' : 'Disconnected'}</dd>
         <dt>Control</dt><dd>{title(fixture.overrideMode)}</dd>
+        {fixture.overrideMode !== 'auto' && <><dt>Return to Auto</dt><dd>{returnDescription(fixture.overrideUntil)}</dd></>}
       </dl>
       {!current && <small className="amber">Last known state. Waiting for a live controller.</small>}
       {current && active === 1 && calling && !selectedZone?.active &&
@@ -293,6 +295,7 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
       {zone && <small>On delay {zone.onDelayMs/1000}s · Off delay {zone.offDelayMs/1000}s</small>}
       {fixture.lastReason && <small>Last reason · {title(fixture.lastReason)}</small>}
       <small>Observed {fixture.observedAt ? new Date(fixture.observedAt).toLocaleString() : 'never'}</small>
+      {fixture.managed && <small>After a wall switch · {returnLabels[fixture.wallSwitchReturn ?? 'manual']}</small>}
       {control && <div className="controls">
         <div className="segmented">
           {modes.map(([key,label,state]) => <button key={key} aria-pressed={fixture.overrideMode === state}
@@ -300,7 +303,7 @@ function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, cu
               `${label} for ${fixture.displayName}? The reported state changes only after device feedback.`})}>{label}</button>)}
         </div>
         <button className="plain" onClick={() => act({key: 'fixture', label: 'Manage fixture', target: fixture.id})}>
-          <Settings2 size={15}/> Manage assignments <ArrowRight size={15}/>
+          <Settings2 size={15}/> Assignments and wall switches <ArrowRight size={15}/>
         </button>
       </div>}
     </> : <div className="empty-state">
@@ -620,7 +623,8 @@ export type RoomSelection = {fixture: string | null; zone: string};
 type Related = {kind: 'assigned'; fixture: string; filter: ZoneFilter} | {kind: 'activity'}
   | {kind: 'linked'; zone: string} | {kind: 'overrides'};
 
-function RelatedReadings({target, snapshot, current, choose, close, zoneOptions}: {
+function RelatedReadings({target, snapshot, current, choose, close, zoneOptions, act}: {
+  act: Act;
   target: Related; snapshot: RuntimeSnapshot; current: boolean; choose: (selection: RoomSelection) => void; close: () => void;
   zoneOptions: ReadonlyMap<string, string>;
 }) {
@@ -667,7 +671,8 @@ function RelatedReadings({target, snapshot, current, choose, close, zoneOptions}
     const rows = lights.filter(l => l.homeId === homeId &&
       (linked ? l.zoneIds.includes(target.zone) : l.overrideMode !== 'auto')).map(l => ({
       id:l.id, name:l.displayName, state:title(l.overrideMode),
-      detail:`${l.entityId} · Reported ${l.reportedState} · Desired ${l.desiredOn ? 'on' : 'off'}${l.connected ? '' : ' · Disconnected'}`,
+      detail:`${l.entityId} · Reported ${l.reportedState} · Desired ${l.desiredOn ? 'on' : 'off'}${l.connected ? '' : ' · Disconnected'}` +
+        (l.overrideMode === 'auto' ? '' : ' · ' + returnDescription(l.overrideUntil)),
       selection:{fixture:l.id, zone:linked ? target.zone : ''},
     }));
     return {heading:linked ? 'Lights in this zone' : 'Light overrides', context:linked ? target.zone : snapshot.home.name, rows, counts:null};
@@ -681,6 +686,12 @@ function RelatedReadings({target, snapshot, current, choose, close, zoneOptions}
       <div className="row spread wrap">
         <strong>{context}</strong>
         <small role="status">{visible.length} of {rows.length}</small>
+        {target.kind === 'overrides' && current && rows.length > 0 && snapshot.home.role !== 'viewer' &&
+          <button className="ghost" data-action="resumeAll" onClick={() => {
+            close();
+            act({key: 'resumeAll', label: 'Resume all', submit: 'Resume all',
+              confirm: `Return all ${rows.length} overridden lights in ${context} to Auto, including any hidden by filters? Assigned zones can request light again.`});
+          }}>Resume all · {rows.length}</button>}
       </div>
       {!current && <small className="amber">Last known readings. Waiting for a live controller.</small>}
       {counts && <div className="zone-filters">
@@ -861,7 +872,7 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
     </div>
     <SessionLog key={homeId} snapshot={snapshot} connection={connection} localPause={localPause} fixture={fixture}
       inspect={id => { jumpToFixture.current = true; selectObject({fixture:id, zone:''}); }}/>
-    {related && <RelatedReadings target={related} snapshot={snapshot} current={current} zoneOptions={zoneOptions}
+    {related && <RelatedReadings target={related} snapshot={snapshot} current={current} zoneOptions={zoneOptions} act={act}
       close={() => browse(undefined)} choose={item => {
         if (related.kind === 'activity') selectZone(item.zone);
         else selectObject(item);

@@ -308,8 +308,11 @@ test('light commands distinguish a request from device feedback and keep JSON un
   assert.match(content(app.stdout), /Resume Auto requested/i);
   assert.equal(await runCli([...set, '--json'], app), 0);
   assert.deepEqual(JSON.parse(content(app.stdout)), toWire(light));
+  assert.equal(await runCli([...set, '--return-to-auto', '1h'], app), 0);
+  assert.notEqual(await runCli([...set, '--return-to-auto', 'later'], app), 0);
   assert.deepEqual(calls, [
     [light.id, 'forced_on', light.homeId], [light.id, light.homeId], [light.id, 'forced_on', light.homeId],
+    [light.id, 'forced_on', light.homeId, undefined, undefined, {returnToAuto:'1h'}],
   ]);
 });
 

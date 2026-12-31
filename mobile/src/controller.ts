@@ -1,4 +1,5 @@
 import {occupancyCorrectionProblem, parseOccupancyCount} from '../../shared/occupancy';
+import {matchesLightMode, reviewedOverrides} from '../../shared/light-overrides';
 import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind, type ReadinessIssue} from './api';
 import {watch} from './live';
 import {Mapping, type PassAction} from './mapping';
@@ -575,14 +576,24 @@ export class Controller {
         const problem = occupancyCorrectionProblem(section.coverage, section.inferred);
         if (problem) throw new Error(problem);
       }
-      const fixture = kind === 'mode' ? runtime.lights.find(light => light.id === id) : undefined;
-      if (kind === 'mode' && (!fixture || fixture.managed === false))
+      const lightCommand = kind === 'mode' || kind === 'wallSwitch';
+      const fixture = lightCommand ? runtime.lights.find(light => light.id === id) : undefined;
+      if (lightCommand && (!fixture || fixture.managed === false))
         throw new Error('Select a current managed light before changing its mode.');
+      const overrides = kind === 'resumeAll' ? reviewedOverrides(runtime.lights) : undefined;
+      if (overrides && (!overrides.length || !runtime.edge.id || !runtime.edge.online ||
+          this.state.live !== 'Live' || !runtime.edge.expiresAt || runtime.edge.expiresAt <= Date.now())) {
+        throw new Error('Refresh the property and review the current overrides.');
+      }
       const request = section
         ? {count: body.count, expected_count: section.count, expected_world_revision: runtime.worldRevision,
           ...(runtime.edge.id ? {expected_edge_id: runtime.edge.id} : {})}
+        : overrides ? {expected_config_revision: runtime.configRevision, expected_edge_id: runtime.edge.id,
+          expected_overrides: overrides.map(({id: lightId, mode, overrideId}) =>
+            ({id: lightId, mode, ...(overrideId && {override_id: overrideId})}))}
         : {...body, expected_config_revision: runtime.configRevision,
-          ...(fixture ? {expected_override_mode: fixture.mode} : {}),
+          ...(kind === 'mode' && fixture && {expected_override_mode: fixture.mode,
+            ...(fixture.mode !== 'auto' && {expected_override_id: fixture.overrideId ?? null})}),
           ...(kind === 'lifecycle' && body.lifecycle === 'active' ? {expected_world_revision: runtime.worldRevision} : {})};
       let uncertain = false, cleanup = '';
       try {
@@ -622,6 +633,7 @@ export class Controller {
         onAccepted?.();
         this.publish({commandStatus: section
           ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
+          : kind === 'wallSwitch' ? 'Wall-switch behavior saved for future changes.'
           : 'Request accepted. Check reported state for confirmation.', error: cleanup || null});
       }
       try {
@@ -634,12 +646,16 @@ export class Controller {
       }
       if (uncertain && generation === this.generation && !this.disposed) {
         const latest = this.state.runtime;
+        const automatic = latest && overrides && new Set(latest.lights.filter(light => light.mode === 'auto').map(light => light.id));
         // A matching reading is useful evidence, never proof of this write or physical actuation.
         const matches = latest && (
           kind === 'occupancy' ? latest.sections.some(s => s.id === id && s.count === body.count) :
           kind === 'lifecycle' ? latest.lifecycle === body.lifecycle :
           kind === 'cloud' ? latest.cameras.some(c => c.id === id && c.cloudEnabled === body.enabled) :
-          latest.lights.some(light => light.id === id && (kind === 'mode' ? light.mode === body.mode :
+          overrides && automatic ? overrides.every(item => automatic.has(item.id)) :
+          latest.lights.some(light => light.id === id && (kind === 'wallSwitch' ? light.wallSwitchReturn === body.return_to_auto :
+            kind === 'mode' ? matchesLightMode({overrideMode: light.mode,
+              overrideId: light.overrideId, overrideUntil: light.overrideUntil}, body.mode, body.return_to_auto) :
             light.classification === body.classification && light.inferred === body.inferred_occupancy_eligible))
         );
         this.publish(matches

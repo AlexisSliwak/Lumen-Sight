@@ -175,6 +175,11 @@ message LightRuntimeState {
   bool inferred_occupancy_eligible = 12;
   optional bool managed = 13;
   optional string entity_id = 14;
+  optional string override_id = 15;
+  // Only one end condition may be present. Neither means manual release.
+  optional sint64 override_expires_at_unix_ms = 16;
+  optional bool override_until_empty = 17;
+  optional string wall_switch_return = 18;
 }
 
 message RuntimeSnapshot {

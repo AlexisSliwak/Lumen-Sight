@@ -220,7 +220,7 @@ function installProbe() {
         return {...room, page:{...room.page, title:'Fixture added', description:'Office · light.office',
           actions:[{key:'fixture', label:'Manage fixture', target:'office'}, {key:'candidates',label:'Choose another light'},lights]}};
       }
-      if (key === 'lights') return {...room, page: {...room.page, title: 'Lights',
+      if (key === 'lights') return {...room, page: {...room.page, title: 'Lights', capturedSequence: room.snapshot.eventSequence,
         actions:[{key:'candidates',label:'Choose Home Assistant lights'}], rows: [
         {id:'lamp', title:'Desk lamp', overrideMode:'external_override', actions: [{key:'fixture', label:'Manage', target:'lamp'}]},
         {id:'pendant', title:'Table fixture', overrideMode:'auto', detail:'Reported on'},
@@ -240,6 +240,10 @@ function installProbe() {
           snapshot.lights.find(l => l.id === target).zoneIds = zones.map(k => k.slice(5)).sort();
         });
         return {...room, page:{...room.page, title:'Desk lamp', actions:[lights]}};
+      }
+      if (key === 'resumeAll') {
+        window.trial.bulkReview = fields;
+        return {...room, page:{...room.page, title:'Resume all accepted'}};
       }
       if (key === 'off') {
         if (fields.reviewedRevision !== '7') throw new Error('Review revision missing.');
@@ -352,9 +356,13 @@ module.exports = async function workspace(probes) {
   await click('.live-status tbody button');
   await visible('[data-action=fixture]');
   assert.doesNotMatch(await text(), /Table fixture/);
+  assert.doesNotMatch(await text(), /New property updates available/);
+  await evaluate('window.trial.lamp("on")');
+  await until(async () => (await text()).includes('New property updates available'), 'list is behind live state');
   await evaluate('window.trial.removed = "lamp"');
   await click('[aria-label="Refresh Lights"]');
   await until(async () => (await text()).includes('no longer listed'), 'refresh keeps a removed target focused');
+  assert.doesNotMatch(await text(), /New property updates available/);
   assert.doesNotMatch(await text(), /Table fixture/);
   await evaluate('window.trial.removed = ""');
   await action('live');
@@ -694,7 +702,7 @@ module.exports = async function workspace(probes) {
   await until(async () => (await text()).includes('Return to filtered list'), 'linked fixture bypasses conflicting inventory filters');
   assert.match(await text(), /Table fixture/);
   assert.doesNotMatch(await text(), /Desk lamp/);
-  await click('.workspace > .row small + .plain');
+  await click('[data-action=return-filtered]');
   await visible('[data-action=fixture]');
   assert.equal(await evaluate(`document.querySelector('${listFilter}').value`), 'desk');
   await action('fixture');
@@ -900,6 +908,7 @@ module.exports = async function workspace(probes) {
   await click(overrides);
   await related('Light overrides');
   assert.match(await browseText(), /Last known/);
+  assert.equal(await evaluate('document.querySelector("[data-action=resumeAll]")'), null);
   assert.match(await browseText(), /external override/i);
   assert.match(await browseText(), /forced off/i);
   await screenshot('light-overrides', 800, 560);
@@ -944,6 +953,9 @@ module.exports = async function workspace(probes) {
   await forceOff();
   await reviewed();
   assert.match(await evaluate('document.querySelector("dialog").innerText'), /Reading lamp/);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("dialog select[name=returnToAuto] option"), item => item.value)'),
+    ['manual','15m','1h','4h','when_empty']);
+  await evaluate('document.querySelector("dialog select[name=returnToAuto]").value = "1h"');
   await evaluate('window.trial.pendingOverview = Promise.withResolvers(); true');
   await submit();
   await visible('.workspace');
@@ -954,6 +966,7 @@ module.exports = async function workspace(probes) {
   assert.equal(await evaluate('window.trial.control'), 'lamp');
   assert.deepEqual(await evaluate('window.trial.controlReview'), {
     reviewedRevision:'7', reviewedEntityId:'light.lamp', reviewedMode:'auto', reviewedManaged:'true', reviewedRole:'owner',
+    returnToAuto:'1h',
   }, 'the desktop service receives the exact fixture review');
   assert.deepEqual(await inspected(), ['Reading lamp', 'lamp', 'Desk'],
     'after the receipt, show the controlled fixture and clear the earlier zone link');
@@ -1110,6 +1123,23 @@ module.exports = async function workspace(probes) {
   await write(browseFilter, 'light.lamp_55');
   await pick();
   assert.deepEqual(await inspected(), ['Lamp 55','lamp-55','Desk']);
+  await evaluate('window.trial.connection("live")');
+  await click(overrides);
+  await related('Light overrides');
+  await write(browseFilter, 'light.lamp_55');
+  await click('[data-action=resumeAll]');
+  await visible('dialog[aria-label="Resume all"]');
+  assert.equal(await evaluate('document.querySelectorAll(".control-review strong").length'), 55);
+  assert.doesNotMatch(await evaluate('document.querySelector("dialog").innerText'), /Other home/);
+  await update('room.lights.find(light => light.id === "lamp-55").overrideId = "replaced";');
+  await stale('resumeAll');
+  await click(overrides);
+  await click('[data-action=resumeAll]');
+  await submit();
+  await visible('.room');
+  const applied = await evaluate('JSON.parse(window.trial.bulkReview.reviewedOverrides)');
+  assert.equal(applied.length, 55);
+  assert.deepEqual(applied.at(-1), {id:'lamp-55', mode:'forced_on', overrideId:'replaced'});
   await update('room.lights = []; room.zones = [];');
   await evaluate('window.trial.offline = true; window.trial.connection("reconnecting")');
   await click('button.connection');

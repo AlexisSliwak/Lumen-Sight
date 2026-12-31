@@ -264,6 +264,7 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
   const camera = {id: 'wall', homeId: home.id, name: 'Wall', cloudInferenceEnabled: false, calibrated:true, eyeCalibrated:null,
     healthIssue: '', state: 'online', cloudInferenceActive: false, lastHealthAt: '2026-12-10T10:00:00Z',
     sourceKind: 'onvif', profile: 'T', inferenceFps: 5};
+  const lightCommands: {path: string; body: unknown}[] = [];
   const revisions: number[] = [];
   const calibrations: unknown[] = [];
   let offline = false;
@@ -313,14 +314,21 @@ async function openProperty(context: TestContext, zones: {id: string; name: stri
       home.configRevision++;
       return Response.json(camera);
     }
-    assert.match(path, /\/lights\/lamp\/(set|resume-auto)$/);
+    lightCommands.push({path, body});
+    if (path.endsWith('/lights/resume-all')) return Response.json({home_id:home.id, resumed:1});
+    if (path.endsWith('/wall-switch')) {
+      assert.ok('return_to_auto' in body);
+      return Response.json({...light, wallSwitchReturn: body.return_to_auto});
+    }
+    assert.match(path, /\/lights\/lamp\/(set|resume-auto|hold)$/);
     assert.ok('expected_override_mode' in body && body.expected_override_mode === 'external_override');
-    return Response.json(light);
+    return Response.json({...light, overrideMode: 'mode' in body ? body.mode : 'auto',
+      ...(path.endsWith('/hold') && {overrideId: 'accepted', overrideUntil: 1_800_000_000_000})});
   }, studioStream);
   await workspace.request('start', '', '', {});
   await workspace.request('select', '', home.id, {});
   const request = (key: string, target = '', fields = {}) => workspace.request(key, home.id, target, fields);
-  return {home, section, camera, corrections, activations, readiness, workspace, request, revisions, calibrations, sessions,
+  return {home, section, camera, corrections, activations, readiness, workspace, request, revisions, calibrations, sessions, lightCommands,
     disconnect: () => { offline = true; },
     lockAfterCorrection: () => { lockOnCorrection = true; },
     rejectAccess: (code: string) => { denied = code; },
@@ -351,7 +359,7 @@ test('Cameras explains the last controller report without guessing a backend or 
   const failure = await details();
   assert.match(failure, /Local inference failed/);
   assert.match(failure, /Check the RTMO model/);
-  assert.match(failure, /2026-12-10T10:00:00Z/);
+  assert.ok(failure.includes(new Date('2026-12-10T10:00:00Z').toLocaleString()));
   assert.doesNotMatch(failure, /Processing local/);
   camera.healthIssue = 'private source URL';
   assert.doesNotMatch(await details(), /private source|RTMO model/);
@@ -669,6 +677,81 @@ test('Studio and editor keep a linked zone selected while its reading is missing
     assert.deepEqual(restored?.fields?.filter(f => f.kind === 'toggle').map(f => [f.label, f.initial]), [['Desk · zone', 'Yes']]);
     assert.doesNotMatch(restored?.confirm ?? '', /no reading/i);
   }
+});
+
+for (const recent of ['missing', 'unreachable']) {
+  test('Studio keeps the property picker usable when the previous property is ' + recent, async context => {
+    const calls: string[] = [];
+    const north = {id:'north', name:'North', role:'owner', lifecycle:'shadow', configRevision:2};
+    const {workspace, sessions} = await fixture(context, async url => {
+      const path = new URL(String(url)).pathname;
+      calls.push(path);
+      if (path.endsWith('/homes')) return Response.json({homes:[north,{...north,id:'other',name:'Other'}]});
+      if (path.endsWith('/homes/north')) return Response.json(north);
+      throw new TypeError('offline');
+    }, () => undefined);
+    await sessions().update(endpoint, current => ({...current, selectedHomeId:recent === 'missing' ? 'removed' : 'north'}));
+    const page = await workspace.request('start', '', '', {});
+    assert.equal(page.home, '');
+    assert.equal(page.signedIn, true);
+    assert.equal(page.title, 'Properties');
+    assert.equal(workspace.lastSnapshot, undefined);
+    assert.equal(page.rows?.find(row => row.title === 'Other')?.actions?.[0]?.target, 'other');
+    if (recent === 'missing') assert.deepEqual(calls, ['/api/v2/homes']);
+    else assert.match(page.description ?? '', /could not reopen/i);
+  });
+}
+
+test('a light receipt must confirm the correct home, fixture, mode and type of hold', async context => {
+  let reply: unknown;
+  const {client} = await fixture(context, async () => Response.json(reply));
+  const hold = {home_id:'north', id:'lamp', override_mode:'forced_on', override_id:'new', override_until:1_800_000_000_000};
+  const force = () => client().setLight('lamp', 'forced_on', 'north', 7, 'auto', {returnToAuto:'15m'});
+  for (const change of [{home_id:'other'}, {id:'other'}, {override_mode:'forced_off'}, {override_id:''},
+      {override_until:undefined}, {override_until:'when_empty'}, {override_until:0}]) {
+    reply = {...hold, ...change};
+    await assert.rejects(force(), /verify.*light/i);
+  }
+  reply = hold;
+  assert.equal((await force()).overrideId, 'new');
+  await assert.rejects(client().setLight('lamp','forced_on','north',7), /verify.*light/i);
+  await assert.rejects(client().setLight('lamp','forced_on','north',7,'auto',{returnToAuto:'when_empty'}), /verify.*light/i);
+  await assert.rejects(client().resumeAuto('lamp','north',7), /verify.*light/i);
+  await assert.rejects(client().setWallSwitchReturn('lamp','1h','north',7), /verify.*light/i);
+  reply = {...hold, override_mode:'auto'};
+  await assert.rejects(client().resumeAuto('lamp','north',7), /verify.*light/i);
+  reply = {...hold, override_until:'when_empty'};
+  assert.equal((await client().setLight('lamp','forced_on','north',7,'auto',{returnToAuto:'when_empty'})).overrideUntil, 'when_empty');
+});
+
+test('Studio only sends reviewed holds, future switch settings and the exact acknowledged bulk set', async context => {
+  let live: RuntimeSnapshot | undefined;
+  const {workspace, request, lightCommands} = await openProperty(context, [], () => live);
+  const initial = workspace.lastSnapshot;
+  const light = initial?.lights[0];
+  assert.ok(initial && light);
+  const lamp = {...light, overrideId:'first'};
+  const review = {reviewedRevision:'7', reviewedEntityId:'light.desk', reviewedMode:'external_override',
+    reviewedOverrideId:'first', reviewedManaged:'true', reviewedRole:'owner'};
+  const overrides = [{id:lamp.id, mode:lamp.overrideMode, overrideId:'first'}];
+  const bulk = {reviewedOverrides:JSON.stringify(overrides), reviewedRevision:'7', reviewedRole:'owner', reviewedEdgeId:'controller'};
+  live = {...initial, lights:[{...lamp, overrideId:'replacement'}]};
+  await assert.rejects(request('auto', lamp.id, review), /review the light/i);
+  await assert.rejects(request('resumeAll', '', bulk), /review this property/i);
+  live = {...initial, lights:[lamp]};
+  await assert.rejects(request('resumeAll', '', {...bulk, reviewedOverrides:'broken'}), /review this property/i);
+  await assert.rejects(request('on', lamp.id, {...review, returnToAuto:'forever'}), /choose when/i);
+  assert.equal(lightCommands.length, 0);
+  await request('on', lamp.id, {...review, returnToAuto:'1h'});
+  await request('wallSwitch', lamp.id, {...review, returnToAuto:'Until rooms are empty'});
+  await request('resumeAll', '', bulk);
+  assert.deepEqual(lightCommands.map(c => [c.path.split('/').at(-1), c.body]), [
+    ['hold', {mode:'forced_on', expected_config_revision:7, expected_override_mode:'external_override',
+      expected_override_id:'first', return_to_auto:'1h'}],
+    ['wall-switch', {expected_config_revision:7, return_to_auto:'when_empty'}],
+    ['resume-all', {expected_config_revision:7, expected_edge_id:'controller',
+      expected_overrides:[{id:lamp.id, mode:'external_override', override_id:'first'}]}],
+  ]);
 });
 
 test('Studio checks the latest fixture before a batched redraw reaches an override review', async context => {

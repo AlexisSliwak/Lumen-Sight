@@ -158,9 +158,16 @@ same Home Assistant entity ID. Verify that an expired or replaced selection
 requires a new review. Change the mode from a second client during Resume
 Auto without advancing the configuration. Check that the stale request
 leaves the newer override and queued command intact.
+Trace [return conditions](../../../../shared/light-overrides.ts) from a
+timed force or opted-in wall switch through the command queue, persisted
+edge state and live reading. Restart offline across a deadline. Check for
+an expired force or cached demand reaching hardware before fresh evidence.
+Keep one assigned room uncertain while another reads zero. Replace a hold
+in the same mode during Resume all and compare the reviewed identities,
+controller events and actual device calls.
 
 **Evidence:** `edge/tests/runtime-races.test.ts`,
-`command-idempotency.test.ts`, `home-assistant.test.ts`,
+`command-idempotency.test.ts`, `property-runtime.test.ts`, `home-assistant.test.ts`,
 `home-assistant-secret.test.ts`, `edge-command-router.test.ts`;
 realistic HA fixtures. Distinguish simulated acknowledgement from physical state.
 **Owner boundary:** keep actuation/ownership coupled; coordinate cloud claim/release.

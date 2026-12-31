@@ -1,3 +1,5 @@
+import type {OverrideDetails} from './generated/light-overrides.js';
+
 export type HomeLifecycle = 'draft' | 'shadow' | 'active' | 'degraded';
 export type CameraConnectionState =
   | 'discovering'
@@ -48,7 +50,7 @@ export interface EdgeCamera {
   readonly observedAt: number;
 }
 
-export interface EdgeLight {
+export interface EdgeLight extends OverrideDetails {
   readonly homeId: string;
   readonly id: string;
   readonly name: string;

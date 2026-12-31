@@ -143,7 +143,7 @@ async function property(t: TestContext, active = false) {
         cloud_inference_active: boolean | null; cloud_inference_enabled: boolean; state: string;
         last_health_at: string | null; last_frame_at: string | null; reprojection_error: number | null}>;
       lights: Array<{zone_ids: string[]; desired_on: boolean; connected: boolean; reported_state: string;
-        last_reason: string | null; override_mode: string}>;
+        last_reason: string | null; override_mode: string; override_id?: string; override_until?: string | number}>;
     }>();
   };
   return {...control, homeId, identity, accessToken, path, post, upload, read};
@@ -489,6 +489,150 @@ test('offline lifecycle requests retain effective state across restart and only 
   assert.equal(replay.headers['idempotency-replayed'], 'true');
   assert.deepEqual(replay.json(), queued.json());
   assert.deepEqual(await f.read(second.app), settled);
+});
+
+test('temporary overrides keep an absolute deadline and a fresh identity across retries and replacements', async t => {
+  const f = await property(t, true);
+  const url = '/lights/selected-light/';
+  const body = {mode: 'forced_on', return_to_auto: '15m', expected_config_revision: 1};
+  const start = Date.now();
+  const receipt = await f.post(url + 'hold', body, 'temporary-lamp');
+  assert.equal(receipt.statusCode, 200, receipt.body);
+  const first = receipt.json<{override_id: string; override_until: number}>();
+  assert.ok(first.override_id);
+  assert.ok(first.override_until >= start + 900_000 && first.override_until <= Date.now() + 900_000);
+  const replaced = await f.post(url + 'hold', {...body, return_to_auto: 'when_empty'});
+  assert.equal(replaced.statusCode, 200);
+  assert.equal(replaced.json().override_until, 'when_empty');
+  assert.notEqual(first.override_id, replaced.json().override_id);
+  assert.deepEqual((await f.post(url + 'hold', body, 'temporary-lamp')).json(), first);
+  assert.equal((await f.post(url + 'resume-auto', {expected_override_mode: 'forced_on',
+    expected_override_id: first.override_id})).statusCode, 409);
+  for (const invalid of ['manual', null, true, 10, '0m', '30 days']) {
+    assert.equal((await f.post(url + 'hold', {...body, return_to_auto: invalid})).statusCode, 400);
+  }
+  const current = await f.read();
+  assert.equal(current.config_revision, 1);
+  assert.deepEqual(current.lights[0], {...replaced.json(), light_id: 'selected-light', reported: 'on'});
+  const resumed = await f.post(url + 'resume-auto', {expected_override_id: replaced.json().override_id});
+  assert.equal(resumed.statusCode, 200);
+  assert.equal(resumed.json().override_until, undefined);
+  assert.equal(resumed.json().override_id, undefined);
+});
+
+test('wall-switch behavior is revisioned and never changes the hold already in effect', async t => {
+  const f = await property(t, true);
+  const path = '/lights/selected-light/';
+  const force = await f.post(path + 'hold', {mode: 'forced_off', return_to_auto: '4h', expected_config_revision: 1});
+  const policy = {return_to_auto: 'when_empty', expected_config_revision: 1};
+  assert.equal((await f.post(path + 'wall-switch', {...policy, return_to_auto: 'sometimes'})).statusCode, 400);
+  assert.equal((await f.post(path + 'set', {...policy, mode: 'forced_on'})).statusCode, 400);
+  const saved = await f.post(path + 'wall-switch', policy, 'switch-settings');
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.deepEqual(saved.json(), {...force.json(), wall_switch_return: 'when_empty'});
+  assert.deepEqual((await f.post(path + 'wall-switch', policy, 'switch-settings')).json(), saved.json());
+  assert.equal((await f.post(path + 'wall-switch', policy)).statusCode, 409);
+  assert.equal((await f.read()).config_revision, 2);
+  const reset = await f.post(path + 'wall-switch', {return_to_auto: 'manual', expected_config_revision: 2});
+  assert.deepEqual(reset.json(), {...force.json(), wall_switch_return: 'manual'});
+  assert.equal((await f.read()).config_revision, 3);
+});
+
+test('a hold, switch setting and reviewed release round trip through the edge command queue', async t => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  const path = '/lights/selected-light/';
+  const wall = await f.post(path + 'wall-switch', {return_to_auto:'1h', expected_config_revision:1}, 'wall-policy');
+  assert.equal(wall.statusCode, 200);
+  const setting = await edge.command('light.wall_switch');
+  assert.equal(setting.expectedConfigRevision, 1);
+  assert.partialDeepStrictEqual(JSON.parse(Buffer.from(setting.payloadJson).toString()),
+    {light_id:'selected-light',wall_switch_return:'1h'});
+  edge.respond(setting, true, 2, {completed:true});
+  assert.deepEqual((await committed(f.repository, 'wall-policy')).result, {ok:true});
+  const hold = await f.post(path + 'hold', {mode:'forced_off',return_to_auto:'15m',expected_config_revision:2}, 'office-hold');
+  assert.equal(hold.statusCode, 200);
+  const command = await edge.command('light.hold');
+  const active = hold.json<{override_id:string;override_until:number}>();
+  assert.partialDeepStrictEqual(JSON.parse(Buffer.from(command.payloadJson).toString()),
+    {light_id:'selected-light', override_id:active.override_id, override_until:active.override_until});
+  edge.respond(command, true, 2, {completed:true});
+  assert.deepEqual((await committed(f.repository, 'office-hold')).result, {ok:true});
+  const overrides = [{id:'selected-light',mode:'forced_off',override_id:active.override_id}];
+  const review = {expected_config_revision:2,expected_edge_id:writer.id,expected_overrides:overrides};
+  assert.equal((await f.post('/lights/resume-all', {...review,expected_edge_id:'other'})).statusCode, 409);
+  assert.equal((await f.post('/lights/resume-all',review,'office-release')).statusCode, 200);
+  const release = await edge.command('light.resume_all');
+  assert.deepEqual(JSON.parse(Buffer.from(release.payloadJson).toString()), {overrides});
+  edge.respond(release, true, 2, {completed:true});
+  assert.deepEqual((await committed(f.repository, 'office-release')).result, {ok:true});
+});
+
+test('withdrawing unsent replacements retains the identity still installed at the controller', async t => {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, lights:home.lights.map(light =>
+      ({...light, overrideMode:'forced_on', overrideId:'installed'}))}));
+  });
+  const hold = {mode:'forced_off',return_to_auto:'15m',expected_config_revision:1};
+  await f.post('/lights/selected-light/hold', hold, 'queued-hold-1');
+  const last = await f.post('/lights/selected-light/hold', hold, 'queued-hold-2');
+  const review = {id:'selected-light',mode:'forced_off',override_id:last.json().override_id};
+  const resumed = await f.post('/lights/resume-all', {expected_config_revision:1, expected_overrides:[review]}, 'queued-release');
+  assert.equal(resumed.statusCode, 200);
+  const pending = f.repository.edgeDispatch([writer.id]).get(writer.id)?.commands;
+  assert.deepEqual(pending?.map(command => command.idempotencyKey), ['queued-release']);
+  const edge = await connect(t, f.app, f.homeId);
+  const request = await edge.command('light.resume_all');
+  assert.deepEqual(JSON.parse(Buffer.from(request.payloadJson).toString()),
+    {overrides:[{...review, previous_override_id:'installed'}]});
+});
+
+test('Viewers cannot hold, release or configure lights', async t => {
+  const f = await property(t, true);
+  await f.repository.mutate(state => { state.memberships = state.memberships.map(row => ({...row, role:'viewer'})); });
+  const request = {mode:'forced_on',return_to_auto:'15m',expected_config_revision:1};
+  const before = await f.read();
+  for (const action of ['selected-light/hold','selected-light/wall-switch','resume-all']) {
+    assert.equal((await f.post('/lights/' + action, request)).statusCode, 403);
+  }
+  assert.deepEqual(await f.read(), before);
+});
+
+test('Resume all checks the exact reviewed fixtures, clears only holds, and replays without clearing a new one', async t => {
+  const f = await property(t, true);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => {
+      const [first] = home.lights;
+      assert.ok(first);
+      return {...home, lights: [first, {...first, id: 'second', entityId: 'light.desk', overrideMode: 'external_override'},
+        {...first, id: 'third', entityId: 'light.third'}]};
+    });
+  });
+  const forced = {mode: 'forced_off', expected_config_revision: 1};
+  const first = await f.post('/lights/selected-light/set', forced);
+  const before = await f.read();
+  const overrides = [{id: 'selected-light', mode: 'forced_off', override_id: first.json().override_id},
+    {id: 'second', mode: 'external_override'}];
+  const review = {expected_config_revision: 1, expected_overrides: overrides};
+  const target = '/lights/resume-all';
+  for (const stale of [[overrides[0]], [overrides[0], overrides[0]], [...overrides, {id: 'third', mode: 'auto'}]]) {
+    assert.equal((await f.post(target, {...review, expected_overrides: stale})).statusCode, 409);
+  }
+  assert.equal((await f.post(target, {...review, expected_config_revision: 2})).statusCode, 409);
+  assert.deepEqual(await f.read(), before);
+  const receipt = await f.post(target, review, 'resume-reviewed');
+  assert.equal(receipt.statusCode, 200, receipt.body);
+  assert.equal(receipt.json().resumed, 2);
+  const after = await f.read();
+  assert.deepEqual(after.lights.map(l => l.override_mode), ['auto', 'auto', 'auto']);
+  assert.equal(after.event_sequence, before.event_sequence + 1);
+  assert.equal(after.config_revision, 1);
+  assert.deepEqual(after.lights[2], before.lights[2]);
+  assert.equal(after.lights[0]?.reported_state, before.lights[0]?.reported_state);
+  await f.post('/lights/selected-light/set', forced);
+  assert.equal((await f.post(target, review, 'resume-reviewed')).headers['idempotency-replayed'], 'true');
+  assert.equal((await f.read()).lights[0]?.override_mode, 'forced_off');
 });
 
 test('manual commands reject a newer override without cancelling it or replaying an older action', async t => {
@@ -1186,11 +1330,17 @@ test('camera activity, accepted frames, light causes and lease freshness survive
         payload: {$case: 'light', value: {
           homeId, lightId: 'selected-light', lastReason: cause, connected: true, observedAtUnixMs: now,
           overrideMode: external ? LightOverrideMode.LIGHT_OVERRIDE_MODE_EXTERNAL : LightOverrideMode.LIGHT_OVERRIDE_MODE_AUTO,
+          ...(external && {overrideId:'wall', overrideExpiresAtUnixMs:now + 900_000, wallSwitchReturn:'1h'}),
           reported: ReportedLightState.REPORTED_LIGHT_STATE_ON, desiredOn: true,
         }},
       }},
     }));
     assert.equal(next.current.lights[0]?.last_reason, expected);
+    assert.equal(next.current.lights[0]?.override_id, external ? 'wall' : undefined);
+    assert.equal(next.current.lights[0]?.override_until, external ? now + 900_000 : undefined);
+    assert.equal(next.wire.lights[0]?.overrideId, external ? 'wall' : undefined);
+    assert.equal(next.wire.lights[0]?.overrideExpiresAtUnixMs, external ? now + 900_000 : undefined);
+    assert.equal(next.wire.lights[0]?.wallSwitchReturn, undefined, 'observations cannot change controller configuration');
     assert.equal(next.wire.lights[0]?.lastReason, expected ?? '');
     assert.equal(next.wire.lights[0]?.managed, true);
     assert.equal(next.wire.lights[0]?.entityId, 'light.entry');

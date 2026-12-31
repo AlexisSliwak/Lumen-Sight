@@ -1,5 +1,6 @@
 import {LiveEnvelope, type RuntimeSnapshot} from './generated/lumen_v2';
 import {parseRuntime, type Runtime} from './models';
+import {overrideDetails} from '../../shared/light-overrides';
 import {integer} from './validation';
 import {ApiError, type Api} from './api';
 const FIRST_RETRY_MS = 2_000;
@@ -85,23 +86,29 @@ export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): 
       transition: ['invalid', 'off', 'turning_on', 'on', 'pending_off'][z.transition],
       reasons: z.activationReasons,
     })),
-    lights: v.lights.map((l) => ({
-      id: l.lightId,
-      name: l.name,
-      observed_at_unix_ms: l.observedAtUnixMs,
-      reported: ['invalid', 'off', 'on', 'unknown', 'unavailable'][l.reported],
-      desired_on: l.desiredOn,
-      connected: l.connected,
-      managed: l.managed,
-      entity_id: l.entityId,
-      mode: ['invalid', 'auto', 'forced_on', 'forced_off', 'external_override'][
-        l.overrideMode
-      ],
-      outside: l.outside,
-      inferred_occupancy_eligible: l.inferredOccupancyEligible,
-      zone_ids: l.zoneIds,
-      last_reason: l.lastReason,
-    })),
+    lights: v.lights.map((l) => {
+      const details = overrideDetails(l);
+      return {
+        override_id: details.overrideId,
+        override_until: details.overrideUntil,
+        wall_switch_return: details.wallSwitchReturn,
+        id: l.lightId,
+        name: l.name,
+        observed_at_unix_ms: l.observedAtUnixMs,
+        reported: ['invalid', 'off', 'on', 'unknown', 'unavailable'][l.reported],
+        desired_on: l.desiredOn,
+        connected: l.connected,
+        managed: l.managed,
+        entity_id: l.entityId,
+        mode: ['invalid', 'auto', 'forced_on', 'forced_off', 'external_override'][
+          l.overrideMode
+        ],
+        outside: l.outside,
+        inferred_occupancy_eligible: l.inferredOccupancyEligible,
+        zone_ids: l.zoneIds,
+        last_reason: l.lastReason,
+      };
+    }),
     occupancy: v.occupancy.map((s) => ({
       section_id: s.sectionId,
       name: s.name,

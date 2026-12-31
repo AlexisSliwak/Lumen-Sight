@@ -643,7 +643,7 @@ function reviewChange(review: Review, current: RuntimeSnapshot) {
     const light = current.lights.find(item => item.id === target.id);
     if (!light || light.homeId !== before.homeId || light.entityId !== target.entityId ||
         light.displayName !== target.displayName || light.managed !== target.managed ||
-        light.overrideMode !== target.overrideMode || light.connected !== target.connected ||
+        light.overrideMode !== target.overrideMode || light.overrideId !== target.overrideId || light.connected !== target.connected ||
         light.reportedState !== target.reportedState || light.desiredOn !== target.desiredOn) {
       return 'Fixture changed. Check the latest reading and review again.';
     }
@@ -1063,8 +1063,9 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       const {light, mode, snapshot: reviewed} = command;
       void run('confirm light request', async () => {
         const result = mode === 'auto'
-          ? await control.resumeAuto(light.id, homeId, reviewed.configRevision, light.overrideMode)
-          : await control.setLight(light.id, mode, homeId, reviewed.configRevision, light.overrideMode);
+          ? await control.resumeAuto(light.id, homeId, reviewed.configRevision, light.overrideMode, light.overrideId ?? null)
+          : await control.setLight(light.id, mode, homeId, reviewed.configRevision, light.overrideMode,
+            {overrideId: light.overrideId ?? null});
         if (result?.homeId !== homeId || result.id !== light.id ||
             result.entityId !== light.entityId || result.overrideMode !== mode) {
           throw new Error('Unexpected fixture receipt. Refresh before retrying.');

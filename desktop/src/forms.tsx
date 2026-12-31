@@ -2,6 +2,7 @@ import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Camera, Check, ChevronRight, Crosshair, EyeOff, Eye, RotateCcw, Search, Trash2, X} from 'lucide-react';
 import {reviewCalibration} from '../../shared/calibration-input';
 import {matchWords} from '../../shared/live-status';
+import {returnChoices, returnDescription, returnLabels} from '../../shared/light-overrides';
 import {parseOccupancyCount} from '../../shared/occupancy';
 import type {Action, Input, RuntimeSnapshot} from './contracts';
 import {
@@ -508,6 +509,7 @@ export interface Review {
   revision?: number | undefined;
   worldRevision?: number | undefined;
   fixture?: RuntimeSnapshot['lights'][number] | undefined;
+  overrides?: RuntimeSnapshot['lights'] | undefined;
   home: string;
 }
 
@@ -538,9 +540,22 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
         {fixture && <div className="control-review">
           <strong>{fixture.entityId}</strong>
           <small>Reviewed mode · {fixture.overrideMode.replaceAll('_', ' ')} · Reported {fixture.reportedState}</small>
-          <small>{action.key === 'auto' ? 'Auto releases the override. Assigned zones can request light again.'
-            : 'This override stays in place until you resume Auto.'}</small>
+          {fixture.overrideMode !== 'auto' && <small>{returnDescription(fixture.overrideUntil)}</small>}
+          {action.key === 'auto' && <small>Auto releases the override. Assigned zones can request light again.</small>}
           {!fixture.managed && <small className="amber">This fixture is unmanaged. The controller will not operate it.</small>}
+        </div>}
+        {fixture && (action.key === 'on' || action.key === 'off') && <label>Return to Auto
+          <select name="returnToAuto" defaultValue="manual" disabled={busy}>
+            {returnChoices(fixture.managed, fixture.zoneIds.length > 0).map(option =>
+              <option key={option} value={option}>{returnLabels[option]}</option>)}
+          </select>
+          <small>Timed holds start on acceptance. Empty rooms require fresh, confirmed readings in every assigned room.</small>
+        </label>}
+        {review.overrides && <div className="control-review">
+          {review.overrides.map(light => <div key={light.id}>
+            <strong>{light.displayName} · {light.overrideMode.replaceAll('_', ' ')}</strong>
+            <small>{light.entityId} · {returnDescription(light.overrideUntil)}</small>
+          </div>)}
         </div>}
         {action.key === 'register' && <p>Use at least 12 characters for your password. Keep an authenticator nearby.</p>}
         {action.key === 'server' && <p>Enter your coordinator’s HTTPS address, including any path prefix. The private stack uses http://127.0.0.1:8787 on this computer.</p>}

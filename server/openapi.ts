@@ -1,4 +1,5 @@
 import {cameraIssues} from '../shared/camera-health.js';
+import {autoReturns} from '../shared/light-overrides.js';
 
 const parameters = {
   HomeId: {
@@ -49,17 +50,20 @@ function parameterRefs(...names: (keyof typeof parameters)[]) {
   return names.map((name) => ({$ref: `#/components/parameters/${name}`}));
 }
 
-function lightCommand(modes: string[], accepted: string) {
+function lightCommand(modes: string[], accepted: string, hold = false) {
+  const required = [...(modes.length ? ['mode'] : []), ...(hold ? ['expected_config_revision', 'return_to_auto'] : [])];
   return {
     parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
     requestBody: {required: true, content: {'application/json': {schema: {
       type: 'object',
-      ...(modes.length ? {required: ['mode']} : {}),
+      ...(required.length ? {required} : {}),
       properties: {
         ...(modes.length ? {mode: {type: 'string', enum: modes}} : {}),
+        ...(hold && {return_to_auto: {type:'string', enum:autoReturns.filter(choice => choice !== 'manual')}}),
         expected_config_revision: {type: 'integer', description: 'Revision reviewed before confirming the command.'},
         expected_override_mode: {type: 'string', enum: ['auto', 'forced_on', 'forced_off', 'external_override'],
           description: 'Override shown before confirming the change.'},
+        expected_override_id: {type: ['string', 'null'], description: 'Reviewed override identity, or null if absent.'},
       },
     }}}},
     responses: {
@@ -699,6 +703,48 @@ export const OPENAPI_DOCUMENT = {
           'Only an Owner can enable inferred occupancy for an outdoor fixture.',
         parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
         responses: {200: {description: 'Light classification changed'}},
+      },
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/hold': {
+      post: {
+        summary: 'Force a light temporarily, starting at acceptance',
+        description: 'The controller releases the hold at its absolute deadline or after fresh confirmed empty readings in all assigned rooms.',
+        ...lightCommand(['forced_on', 'forced_off'], 'Hold accepted with override_id and override_until', true),
+      },
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/wall-switch': {
+      post: {
+        summary: 'Choose when future external overrides return to Auto',
+        description: 'Defaults to manual. Saving changes the configuration and leaves an existing override untouched.',
+        parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
+        requestBody: {required:true, content:{'application/json':{schema:{
+          type:'object', required:['return_to_auto', 'expected_config_revision'], properties:{
+            return_to_auto:{type:'string', enum:autoReturns},
+            expected_config_revision:{type:'integer', minimum:0},
+          },
+        }}}},
+        responses: {200:{description:'Setting accepted'}, 400:{description:'Invalid return setting'},
+          409:{description:'Configuration changed'}, 428:{description:'Expected configuration revision required'}},
+      },
+    },
+    '/api/v2/homes/{home_id}/lights/resume-all': {
+      post: {
+        summary: 'Return the reviewed set of overrides in one property to Auto',
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
+        requestBody: {required:true, content:{'application/json':{schema:{
+          type:'object', required:['expected_overrides','expected_config_revision'], properties:{
+            expected_config_revision:{type:'integer', minimum:0}, expected_edge_id:reviewedEdge,
+            expected_overrides:{type:'array', minItems:1, uniqueItems:true, items:{
+              type:'object', required:['id','mode'], properties:{
+                id:{type:'string'}, mode:{type:'string',enum:['forced_on','forced_off','external_override']},
+                override_id:{type:'string',description:'Include the identity when present in the fixture reading.'},
+              },
+            }},
+          },
+        }}}},
+        responses: {200:{description:'Property ID and number of overrides accepted for release'},
+          409:{description:'Controller, configuration or override set changed. Review again.'},
+          428:{description:'Expected configuration revision required'}},
       },
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/set': {

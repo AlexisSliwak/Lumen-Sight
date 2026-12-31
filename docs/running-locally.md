@@ -400,6 +400,13 @@ For a blank project, choose **File → New Empty Layout**. See the
 
 ### Find a light or sensor
 
+Studio reopens the last property on startup if the signed-in account still
+has access. Use **Properties** to switch homes. Zoom with `Ctrl` (or `⌘` on
+macOS) and `+` or `-`. Press the same modifier with `0` to reset.
+Observation times use the device's local time. Lights, Cameras and Occupancy
+keep the list you opened. When newer property events arrive, choose
+**Refresh** to update the list without losing the current filter.
+
 Open **Go to** with `Ctrl+K` or `⌘K`. Search properties from the property
 list. Search for **Account details** or **Active sessions** when signed in.
 Owners can also find **Paired phones** in a property. Once inside a
@@ -484,6 +491,41 @@ review clearing its count. Read the property and target, scrolling with
 the arrow keys or End in a small terminal. `Y` or Enter checks the current
 state before sending. `N` or Escape cancels. A changed target needs a new
 review. If an accepted action is followed by a failed read, use `R`.
+
+### Light overrides
+
+In Studio, choose a fixture in **Overview**. Select **Force on** or **Force
+off**, then review **Return to Auto**. In the phone's **Lights** tab, choose
+**Force duration** before confirming the force. Owners and Managers can choose
+15 minutes, 1 hour, 4 hours, **Until rooms are empty** or **Until I resume
+Auto** (default). A timer starts when the coordinator accepts the request.
+Check the reported state after each change. A deadline on a disconnected
+screen cannot confirm that Auto has resumed.
+
+For an assigned, managed light, **Until rooms are empty** waits for fresh,
+confirmed zero counts in every assigned room and for all assigned zones to
+be inactive. Missing readings and uncertain occupancy keep the hold in place.
+You can always end an override early with **Resume auto**.
+
+To change what happens after a physical switch or another Home Assistant
+automation overrides Auto, open **Lights → Manage fixture → Wall-switch
+behavior**. The default keeps the override until you resume Auto. Changing
+this setting leaves an existing override alone.
+
+To release several holds, open **Overview → Overrides → Resume all** or
+choose **Resume all** in the phone's **Lights** tab. Review every affected
+fixture, including those hidden by filters. A replacement hold requires a
+new review. Returning to Auto in Shadow never operates hardware.
+
+The source-only command harness supports the same force durations. After
+`pnpm run build`, for example, the following requests a 15-minute hold.
+
+```bash
+node dist/cli/main.js lights set "$LIGHT_ID" on --home "$HOME_ID" --return-to-auto 15m
+```
+
+Use `manual`, `15m`, `1h`, `4h` or `when_empty`. Omitting the option keeps
+the manual default. Use `lights resume-auto` to end the hold early.
 
 ### Reopen a layout or recover an interruption
 

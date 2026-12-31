@@ -15,7 +15,7 @@ export function confirm(title: string, message: string): Promise<boolean> {
   );
 }
 export function observation(value: number | null): string {
-  return value === null ? "Not observed" : new Date(value).toISOString();
+  return value === null ? "Not observed" : new Date(value).toLocaleString();
 }
 export function Button({
   title,

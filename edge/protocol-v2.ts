@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {cameraIssue} from './generated/camera-health.js';
+import {overrideWireFields} from './generated/light-overrides.js';
 import {
   CameraConnectionState,
   EdgeEnvelope,
@@ -143,6 +144,7 @@ function overrideMode(value: EdgeLight['overrideMode']): LightOverrideMode {
 
 function light(value: EdgeLight): LightRuntimeState {
   return {
+    ...overrideWireFields(value),
     homeId: value.homeId,
     lightId: value.id,
     name: value.name,

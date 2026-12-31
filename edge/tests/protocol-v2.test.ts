@@ -530,6 +530,7 @@ function pausedSnapshot(): RuntimeSnapshot {
       homeId: home.id, id: 'desk', name: 'Desk', entityId: 'light.desk', zoneIds: ['work'],
       outside: false, allowInferredOccupancy: false, managed: true, desiredOn: false,
       reportedState: 'on', overrideMode: 'external_override', connected: true,
+      overrideId: 'switch', overrideUntil: 900_500, wallSwitchReturn: '15m',
       lastReason: 'external_override', observedAt: 123_000,
     }],
     occupancy: [],
@@ -563,6 +564,10 @@ test('single-message snapshots preserve pause, camera timing, consent and fixtur
   assert.equal(light?.entityId, 'light.desk');
   assert.equal(light?.managed, true);
   assert.equal(light?.lastReason, 'manual_override');
+  assert.equal(light?.overrideId, 'switch');
+  assert.equal(light?.overrideExpiresAtUnixMs, 900_500);
+  assert.equal(light?.overrideUntilEmpty, undefined);
+  assert.equal(light?.wallSwitchReturn, '15m');
 });
 
 test('historical camera events cannot resend private fields or nested discovery data', () => {

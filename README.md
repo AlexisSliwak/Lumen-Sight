@@ -85,7 +85,8 @@ Pins clear when you leave the property.
 In **Overview**, use **Zone activity** to find active or missing readings.
 Open **Assigned zones** on a light or **Lights in this zone**
 on a zone to trace the connection in either direction. **Overrides**
-shows which fixtures are outside Auto. On the phone, open **Home → Zone
+shows which fixtures are outside Auto. Owners and Managers can review
+them together and choose **Resume all**. On the phone, open **Home → Zone
 activity** to see which zones are holding lights on and inspect each linked
 fixture. The [interface tour](docs/interfaces.md) covers these controls,
 editor shortcuts and saved steps in the offline guide.
@@ -124,7 +125,9 @@ A confirmed portal crossing can keep a blind section occupied. Indoor counts
 persist through uncertainty until an exit or operator correction. Outdoor
 inference requires opt-in and expires after ten minutes by default. Fresh
 visibility at the off deadline cancels the transition. A manual override
-lasts until you resume Auto.
+lasts until you resume Auto by default. You can choose 15 minutes, 1 hour,
+4 hours or a return when every assigned room is confirmed empty. Wall
+switches keep the manual default unless you [opt in for a fixture](docs/running-locally.md#light-overrides).
 
 Fixed-camera video stays at the property by default. An Owner can opt an
 individual camera into encrypted, memory-only cloud inference. The phone

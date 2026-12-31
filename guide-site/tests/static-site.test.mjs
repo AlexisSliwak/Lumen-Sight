@@ -130,7 +130,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /id="quickstart"/);
   for (const action of ["Release edge", "Connect Home Assistant", "Bind local edge", "Pair a phone",
     "Bind authored camera", "Allow cloud inference", "Disable cloud inference", "Classify fixture", "Assign zones", "Force on",
-    "Resume auto", "Clear count", "Open property model", "Activate automation", "Use shadow mode"]) {
+    "Resume auto", "Resume all", "Force duration", "Wall-switch behavior", "Until rooms are empty",
+    "Clear count", "Open property model", "Activate automation", "Use shadow mode"]) {
     assert.ok(html.includes(action), action);
   }
   assert.match(html, /expected_config_revision/);

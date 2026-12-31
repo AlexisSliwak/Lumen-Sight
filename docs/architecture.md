@@ -677,15 +677,29 @@ passes; live observations received during a pass take precedence over its rows
 and missing-entity results.
 During a failed read, cached telemetry is retained only for the same entity;
 rebinding a fixture cannot transfer the previous entity's reported state.
+Permanent On or Off settings follow the fixture. A rebind clears temporary
+holds and wall-switch overrides and waits for fresh demand on the new device.
 
 Activation reasons are `direct_visibility`, `blind_occupancy`, and
 `manual_override`. Manual modes are `auto`, `forced_on`, `forced_off`, and
-`external_override`. Forced modes persist until Resume Auto. In Auto, a
+`external_override`. Overrides persist until Resume Auto by default. In Auto, a
 managed light enters `external_override` when it changes between known on
 and off states against demand and no pending request explains the change.
-For an interactive mode change, the coordinator compares the reviewed mode
-and configuration inside the write transaction. This prevents a stale
-confirmation from replacing another operator's newer override.
+The per-fixture wall-switch setting applies to future external changes.
+Each new hold gets its own identity, even if the mode is unchanged. The
+coordinator compares the reviewed identity, mode and configuration inside
+the write transaction. Resume all checks the complete property set and the
+controller rechecks individual identities before releasing them.
+
+The coordinator assigns timed forces an absolute deadline at acceptance.
+The edge timestamps external holds locally. The edge stores the deadline with
+the override, restores timers on restart and can release a hold offline.
+An expired delivery cannot send a forced value. An empty-room hold requires
+a committed fresh frame with confirmed zero occupancy in every assigned
+section and an inactive reading for every assigned zone. A pending-off
+zone, missing evidence, uncertain coverage or a count correction alone
+cannot end the hold. The next fresh evaluation after release supplies Auto
+demand. Shadow, ownership and lease gates still apply.
 
 A command request does not confirm a physical change. The adapter waits for a
 matching observation and uses a shared state read before retrying with bounded

@@ -9,6 +9,11 @@ and [React Native app](mobile.md). Cedar House is a simulated property.
 
 ## Choose a setup path
 
+When it can verify access, Studio reopens the last property. Choose
+**Properties** to switch. To zoom, hold `Ctrl` or `⌘` and press `+` or `-`.
+Use `0` with the same modifier to reset. On a captured list, **Refresh**
+loads newer property events while keeping the filter.
+
 In Studio choose **Application → Operator guide**. In the native editor,
 open **Workspace** and choose **Open operator guide**. Pick a hardware-free
 test, local desktop, standalone editor or full property.
@@ -116,7 +121,10 @@ capture, choose **Return to Map** to reach the recording controls.
 
 To find a healthy device too, search **Home** by name, ID, Home Assistant
 entity or assigned zone. Choose **Light overrides** to see fixtures outside
-Auto. Open a light to compare each assigned zone with the requested and
+Auto. Owners and Managers can review the property with **Resume all**.
+Choose **Force duration** for a single action or **Wall switch** for
+future external changes. [Light overrides](running-locally.md#light-overrides)
+explains the release conditions. Open a light to compare each assigned zone with the requested and
 reported states. **Home → Zone activity** lists zones even if they have no
 assigned fixture. Filter to active zones to see **On** and **Pending off**.
 Open a zone and choose a linked fixture, then return to the filtered results.

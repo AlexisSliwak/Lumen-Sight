@@ -270,6 +270,10 @@ test('binary home stream resumes exact sequences and refreshes authentication on
     lights: [{
       ...baseUpdate.lights[0]!,
       reportedState: 'on',
+      overrideMode: 'external_override',
+      overrideId: 'wall',
+      overrideUntil: 'when_empty',
+      wallSwitchReturn: 'when_empty',
     }],
   };
   harness.sockets[0]!.binary(
@@ -282,6 +286,9 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   assert.equal(snapshots[0]!.eventSequence, 2);
   assert.equal(snapshots[0]!.lights[0]!.reportedState, 'on');
   assert.equal(snapshots[0]!.lights[0]!.entityId, 'light.hall');
+  assert.equal(snapshots[0]?.lights[0]?.overrideId, 'wall');
+  assert.equal(snapshots[0]?.lights[0]?.overrideUntil, 'when_empty');
+  assert.equal(snapshots[0]?.lights[0]?.wallSwitchReturn, 'when_empty');
   assert.deepEqual(snapshots[0]?.occupancy.map(o =>
     [o.count, o.uncertainCount, o.coverageUncertain, o.coverage, o.inferredOccupancyEnabled]),
     [[2, 1, false, 'blind', true], [0, 0, true, 'partial', false]]);

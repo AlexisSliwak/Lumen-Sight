@@ -102,17 +102,46 @@ An authorized retry of an accepted request with the same key and body still
 returns the original receipt. Only a controller report confirms the outcome.
 
 Manual light commands (`POST …/set`, `POST …/resume-auto` and `PATCH …/mode`)
-accept `expected_config_revision` and `expected_override_mode`. Interactive
-clients send both the configuration revision and the **previous** mode shown
-at confirmation. A mode change advances only the event sequence. The coordinator
-checks both values in the same transaction as the command, after checking
+accept `expected_config_revision`, `expected_override_mode` and
+`expected_override_id` (null for no identity). Interactive clients review
+the previous mode and identity, so a second hold in the same mode can
+invalidate a stale confirmation. A mode change advances only the event sequence.
+The coordinator checks these values in the write transaction, after checking
 for an accepted retry. A mismatch returns `409 revision_conflict` and leaves
 the light and any queued command unchanged. An invalid revision returns 428
 and an invalid reviewed mode returns 400. Older clients may omit these fields.
 
+Owners and Managers can use the following property-scoped operations. Each
+requires an idempotency key and `expected_config_revision`.
+
+- `POST …/lights/{light_id}/hold` takes `mode` (`forced_on` or `forced_off`),
+  the same optional review fields and `return_to_auto` (`15m`, `1h`, `4h` or
+  `when_empty`). The response includes `override_id` and `override_until`,
+  either an absolute Unix millisecond deadline or `when_empty`. Timed holds
+  start at acceptance. Retry with the same body and key to retain the
+  original deadline. Use a managed fixture with assigned zones for `when_empty`.
+- `POST …/lights/{light_id}/wall-switch` takes `return_to_auto` with those
+  choices or `manual` (default). This advances the configuration revision and
+  sets `wall_switch_return` for future external changes.
+- `POST …/lights/resume-all` takes `expected_overrides`, the complete nonempty
+  array of `{id, mode, override_id}` from this property. Omit `override_id` only
+  where absent. Clients also send `expected_edge_id`. A stale set returns 409.
+  The receipt contains `home_id` and `resumed`, the number accepted for release.
+  A later local override is left alone. Check controller feedback.
+
+Upgrade the controller and coordinator before using temporary holds. The
+edge actions are `light.hold`, `light.wall_switch` and `light.resume_all`.
+The local controller accepts `POST …/lights/{light_id}/hold` and the
+`wall_switch_return` field on a fixture PATCH. Binary readings carry
+`override_id`, optional `override_expires_at_unix_ms` or `override_until_empty`,
+and `wall_switch_return`. The controller publishes the release. A client
+does not infer Auto from the clock.
+
 A newer manual mode replaces a provably unsent mode for the same fixture,
 home, writer and configuration. The coordinator records the start of delivery
-before sending. It preserves the order of attempts whose delivery may have
+before sending. If unsent replacements are withdrawn, the release carries
+the previous override ID still known to the controller. A different local
+override is preserved and reported. The coordinator preserves the order of attempts whose delivery may have
 started, including older records without that marker. Target changes do not
 refresh a device observation timestamp.
 

@@ -1,4 +1,6 @@
 import {randomUUID} from 'node:crypto';
+import {holdTiming, isAutoReturn, isOverrideUntil, type AutoReturn, type OverrideUntil,
+  type ReviewedOverride} from './generated/light-overrides.js';
 import {parseHomeLifecycle, parseManualLightMode} from './types.js';
 import type {
   CameraConnectionState,
@@ -76,10 +78,24 @@ export interface AddLightInput {
 }
 
 export interface LightUpdate {
+  readonly wallSwitchReturn?: AutoReturn;
   readonly zoneIds?: readonly string[];
   readonly outside?: boolean;
   readonly allowInferredOccupancy?: boolean;
   readonly managed?: boolean;
+}
+
+interface ManualOptions {
+  readonly previousOverrideId?: string | null;
+  readonly overrideId?: string;
+  readonly overrideUntil?: OverrideUntil;
+  readonly returnToAuto?: AutoReturn;
+}
+
+interface Hold {
+  readonly light: EdgeLight;
+  readonly rooms?: ReadonlyMap<string, string>;
+  timer?: NodeJS.Timeout;
 }
 
 export interface ZoneSight {
@@ -172,6 +188,27 @@ interface PendingLightCommand {
   awaitingReport: boolean;
 }
 
+// A single-room hold can reject a busy room on sight. Across several
+// rooms, build one index per frame. Repeated IDs cannot prove vacancy.
+function matchingReadings<T>(readings: readonly T[], key: (item: T) => string,
+                             qualifies: (item: T) => boolean, single: boolean) {
+  if (single) return (id: string) => {
+    let seen = false;
+    for (const item of readings) {
+      if (key(item) !== id) continue;
+      if (seen || !qualifies(item)) return false;
+      seen = true;
+    }
+    return seen;
+  };
+  const matches = new Map<string, boolean>();
+  for (const item of readings) {
+    const id = key(item);
+    matches.set(id, !matches.has(id) && qualifies(item));
+  }
+  return (id: string) => matches.get(id) === true;
+}
+
 function lightTopology(bindings: WorldBindings | undefined) {
   if (!bindings) return;
   const {sections, zones} = bindings.configuration;
@@ -179,6 +216,7 @@ function lightTopology(bindings: WorldBindings | undefined) {
   return {
     bindings,
     zones: new Map(zones.map(zone => [zone.id, {
+      sectionId: zone.sectionId,
       confirmed: zone.confirmed,
       sectionConfirmed: confirmedSections.has(zone.sectionId),
       fixtureIds: new Set(zone.fixtureIds),
@@ -201,6 +239,7 @@ export class EdgeRuntime {
   } | undefined;
   readonly #retryTimers = new Map<string, NodeJS.Timeout>();
   readonly #latestMode = new Map<string, symbol>();
+  readonly #holds = new Map<string, Map<string, Hold>>();
   readonly #cameraFrames = new Map<string, number>();
   readonly #cloudRequests = new Map<string, {camera: EdgeCamera; controller: AbortController}>();
   readonly #awaitingDemand = new Set<string>();
@@ -261,7 +300,9 @@ export class EdgeRuntime {
 
   start(): void {
     this.#stopped = false;
-    if (!this.authorityReleased) this.#cloud?.start();
+    if (this.authorityReleased) return;
+    for (const home of this.listHomes()) this.#restoreHolds(home.id);
+    this.#cloud?.start();
   }
 
   attachCore(core: CoreControlPort): void {
@@ -271,6 +312,7 @@ export class EdgeRuntime {
   stop(): void {
     this.#store.invalidateAuthority();
     this.#stopped = true;
+    this.#clearHolds();
     this.#preview?.abort();
     this.#latestSight.clear();
     this.#idleCheckpoints.clear();
@@ -308,6 +350,7 @@ export class EdgeRuntime {
     if (homeId) this.#requiredHome(homeId);
     if (this.authorityReleased) return;
     this.#store.releaseAuthority(this.#edgeId);
+    this.#clearHolds();
     this.#activeLease = false;
     this.#idleCheckpoints.clear();
     this.#stableFrame = undefined;
@@ -398,6 +441,7 @@ export class EdgeRuntime {
   ): void {
     this.#requiredHome(homeId);
     this.#bindings.set(homeId, new WorldBindings(configuration));
+    this.#restoreHolds(homeId);
     this.#idleCheckpoints.delete(homeId);
     this.#stableFrame = undefined;
     this.#awaitingDemand.add(homeId);
@@ -407,6 +451,7 @@ export class EdgeRuntime {
 
   homeSynchronized(homeId: string): void {
     this.#requiredHome(homeId);
+    this.#restoreHolds(homeId);
     this.#idleCheckpoints.delete(homeId);
     this.#stableFrame = undefined;
     this.#awaitingDemand.add(homeId);
@@ -545,8 +590,19 @@ export class EdgeRuntime {
       const reportedState =
         actual?.reportedState ??
         (candidates ? 'unavailable' : previousTelemetry?.reportedState ?? 'unknown');
-      const mode = previous?.overrideMode ?? wireString(source, 'override_mode', 'auto');
+      // A permanent force is a fixture setting. A temporary hold or a wall
+      // switch belongs to the physical device that was under control.
+      const reset = previous && !previousTelemetry &&
+        (previous.overrideUntil !== undefined || previous.overrideMode === 'external_override');
+      const mode = reset ? 'auto' : previous?.overrideMode ?? wireString(source, 'override_mode', 'auto');
       const overrideMode = mode === 'external_override' ? mode : parseManualLightMode(mode);
+      const overrideId = previous ? previous.overrideId : source.override_id;
+      const overrideUntil = previous ? previous.overrideUntil : source.override_until;
+      const wallSwitchReturn = source.wall_switch_return;
+      if ((wallSwitchReturn !== undefined && !isAutoReturn(wallSwitchReturn)) ||
+          (overrideUntil !== undefined && !isOverrideUntil(overrideUntil))) {
+        throw new Error('Invalid synchronized override settings.');
+      }
       this.#store.upsertLight({
         homeId,
         id,
@@ -558,13 +614,14 @@ export class EdgeRuntime {
         managed: source.managed === true,
         desiredOn: overrideMode === 'forced_on' || overrideMode === 'forced_off'
           ? overrideMode === 'forced_on'
-          : previous?.desiredOn ?? (reportedState === 'on' || source.desired_on === true),
+          : reset ? reportedState === 'on' : previous?.desiredOn ?? (reportedState === 'on' || source.desired_on === true),
         reportedState,
         overrideMode,
+        ...(overrideMode !== 'auto' && typeof overrideId === 'string' && {overrideId}),
+        ...(overrideMode !== 'auto' && overrideUntil !== undefined && {overrideUntil}),
+        ...(wallSwitchReturn && {wallSwitchReturn}),
         connected: actual?.connected ?? (candidates ? false : previousTelemetry?.connected ?? false),
-        lastReason:
-          previous?.lastReason ??
-          wireString(source, 'last_reason', 'catalog_sync'),
+        lastReason: reset ? 'resume_auto' : previous?.lastReason ?? wireString(source, 'last_reason', 'catalog_sync'),
         observedAt: actual?.observedAt ?? (candidates ? Date.now() : previousTelemetry?.observedAt ?? 0),
       });
     }
@@ -1146,7 +1203,7 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<EdgeLight> {
-    return await this.#store.runCommand(idempotencyKey, homeId,
+    const result = await this.#store.runCommand<EdgeLight>(idempotencyKey, homeId,
       ['light.update', expectedRevision, lightId, update], async (record) => this.#store.transaction(() => {
       this.#expectRevision(homeId, expectedRevision);
       const previous = this.#requiredLight(homeId, lightId);
@@ -1165,7 +1222,12 @@ export class EdgeRuntime {
           ? {allowInferredOccupancy: update.allowInferredOccupancy}
           : {}),
         ...(update.managed !== undefined ? {managed: update.managed} : {}),
+        ...(update.wallSwitchReturn !== undefined ? {wallSwitchReturn: update.wallSwitchReturn} : {}),
       };
+      if (update.wallSwitchReturn !== undefined && (!isAutoReturn(update.wallSwitchReturn) ||
+          (update.wallSwitchReturn === 'when_empty' && (!light.managed || !light.zoneIds.length)))) {
+        throw new Error('Invalid wall-switch setting for this light.');
+      }
       if (update.zoneIds !== undefined || update.managed === true) {
         const blockers = this.#lightTopologyBlockers(light, lightTopology(this.#bindings.get(homeId)));
         if (blockers.length > 0) {
@@ -1184,6 +1246,11 @@ export class EdgeRuntime {
       record(light);
       return light;
     }));
+    if (update.zoneIds || update.managed !== undefined) {
+      const current = this.#store.light(homeId, lightId);
+      if (current) this.#trackHold(current);
+    }
+    return result;
   }
 
   async setManualMode(
@@ -1191,47 +1258,212 @@ export class EdgeRuntime {
     lightId: string,
     mode: Exclude<LightOverrideMode, 'external_override'>,
     idempotencyKey: string,
+    options?: ManualOptions,
   ): Promise<EdgeLight> {
     parseManualLightMode(mode);
-    return await this.#store.runCommand(idempotencyKey, homeId,
-      ['light.mode', lightId, mode], async (record) => {
-        const previous = this.#requiredLight(homeId, lightId);
-        const core = this.#core;
-        const authority = this.authorityGeneration;
-        const nonce = Symbol();
-        const slot = JSON.stringify([homeId, lightId]);
-        this.#latestMode.set(slot, nonce);
-        try {
-          if (core && (previous.managed || !this.#bindings.has(homeId))) {
-            await core.mode(this.#authoredFixtureId(previous), mode);
-          }
-          const current = this.#requiredLight(homeId, lightId);
-          if (this.#latestMode.get(slot) !== nonce) return current;
-          if (authority !== this.authorityGeneration || this.#stopped ||
-              current.entityId !== previous.entityId || this.#core !== core) {
-            throw new Error('Light binding or authority changed during mode update.');
-          }
-          // Resume Auto waits for the next evaluated frame. Never replay a forced value as Auto.
-          const light: EdgeLight = {
-            ...current,
-            desiredOn: mode === 'auto' ? current.desiredOn : mode === 'forced_on',
-            overrideMode: mode,
-            lastReason: mode === 'auto' ? 'resume_auto' : 'manual_override',
-          };
-          this.#store.transaction(() => {
-            this.#store.upsertLight(light);
-            this.#event(homeId, 'light_runtime', light);
-            record(light);
-          });
-          // Retain attribution for any outstanding forced command. Resume Auto
-          // cannot retry that command before new evidence, but the next frame
-          // may need to compensate for it even if telemetry has not caught up.
-          if (mode !== 'auto') await this.#sendDesiredIfActive(homeId, lightId);
-          return light;
-        } finally {
-          if (this.#latestMode.get(slot) === nonce) this.#latestMode.delete(slot);
+    const request = ['light.mode', lightId, mode, ...(options ? [options] : [])];
+    return await this.#store.runCommand<EdgeLight>(idempotencyKey, homeId, request, async record => {
+      const until = options?.returnToAuto
+        ? holdTiming(options.returnToAuto, Date.now()).overrideUntil : options?.overrideUntil;
+      const light = this.#requiredLight(homeId, lightId);
+      if (until === 'when_empty' && (!light.managed || !light.zoneIds.length)) {
+        throw new Error('Assign and manage a fixture before using room occupancy.');
+      }
+      const expired = typeof until === 'number' && until <= Date.now();
+      const replaces = options?.previousOverrideId !== undefined &&
+        options.previousOverrideId === (light.overrideId ?? null);
+      if ((expired && light.overrideId !== options?.overrideId && !replaces) ||
+          (options?.previousOverrideId !== undefined && light.overrideMode !== 'auto' &&
+            light.overrideId !== options.overrideId && !replaces)) {
+        // Delayed commands cannot replace a newer local override.
+        this.#event(homeId, 'light_runtime', light);
+        return light;
+      }
+      return await this.#changeMode(light, mode, options?.overrideId, until, record);
+    });
+  }
+
+  async resumeOverrides(homeId: string, reviewed: readonly (ReviewedOverride & {previousOverrideId?: string})[],
+                        key: string, revision: number): Promise<void> {
+    if (!reviewed.length || new Set(reviewed.map(item => item.id)).size !== reviewed.length) {
+      throw new Error('Review each override once.');
+    }
+    await this.#store.runCommand(key, homeId, ['light.resume_all', revision, reviewed], async () => {
+      this.#expectRevision(homeId, revision);
+      const authority = this.authorityGeneration;
+      for (const item of reviewed) {
+        if (authority !== this.authorityGeneration || this.#stopped) throw new Error('Authority changed.');
+        this.#expectRevision(homeId, revision);
+        const light = this.#requiredLight(homeId, item.id);
+        // Queued commands can outlive both a local switch change and an expiry.
+        const matches = (light.overrideMode === item.mode && light.overrideId === item.overrideId) ||
+          (item.previousOverrideId !== undefined && item.previousOverrideId === light.overrideId);
+        if (!matches || this.#latestMode.has(JSON.stringify([homeId, item.id]))) {
+          this.#event(homeId, 'light_runtime', light);
+          continue;
         }
+        await this.#changeMode(light, 'auto');
+      }
+      return {completed: true};
+    });
+  }
+
+  async #changeMode(
+    previous: EdgeLight,
+    mode: Exclude<LightOverrideMode, 'external_override'>,
+    overrideId?: string,
+    until?: OverrideUntil,
+    record?: (light: EdgeLight) => void,
+  ): Promise<EdgeLight> {
+    const {homeId, id: lightId} = previous;
+    const core = this.#core;
+    const authority = this.authorityGeneration;
+    const nonce = Symbol();
+    const slot = JSON.stringify([homeId, lightId]);
+    this.#latestMode.set(slot, nonce);
+    try {
+      const expired = () => typeof until === 'number' && until <= Date.now();
+      if (expired()) mode = 'auto';
+      if (core && (previous.managed || !this.#bindings.has(homeId))) {
+        const fixture = this.#authoredFixtureId(previous);
+        await core.mode(fixture, mode);
+        if (mode !== 'auto' && expired() && this.#latestMode.get(slot) === nonce &&
+            this.#core === core && this.authorityGeneration === authority) {
+          await core.mode(fixture, 'auto');
+          mode = 'auto';
+        }
+      }
+      const current = this.#requiredLight(homeId, lightId);
+      if (this.#latestMode.get(slot) !== nonce) return current;
+      if (authority !== this.authorityGeneration || this.#stopped ||
+          current.entityId !== previous.entityId || this.#core !== core) {
+        throw new Error('Light binding or authority changed during mode update.');
+      }
+      if (mode === 'auto' && (current.overrideId !== previous.overrideId ||
+          current.overrideMode !== previous.overrideMode)) return current;
+      const {overrideId: _priorId, overrideUntil: _priorUntil, ...fixture} = current;
+      const light: EdgeLight = {
+        ...fixture,
+        ...(mode !== 'auto' && {overrideId: overrideId ?? randomUUID(),
+          ...(until !== undefined && {overrideUntil: until})}),
+        desiredOn: mode === 'auto' ? current.desiredOn : mode === 'forced_on',
+        overrideMode: mode,
+        lastReason: mode === 'auto' ? 'resume_auto' : 'manual_override',
+      };
+      this.#store.transaction(() => {
+        this.#store.upsertLight(light);
+        this.#event(homeId, 'light_runtime', light);
+        record?.(light);
       });
+      this.#latestMode.delete(slot);
+      this.#trackHold(light);
+      // Keep outstanding command attribution. Auto must wait for fresh demand.
+      if (mode !== 'auto') await this.#sendDesiredIfActive(homeId, lightId);
+      return light;
+    } finally {
+      if (this.#latestMode.get(slot) === nonce) this.#latestMode.delete(slot);
+    }
+  }
+
+  #clearHolds(): void {
+    for (const holds of this.#holds.values()) {
+      for (const hold of holds.values()) clearTimeout(hold.timer);
+    }
+    this.#holds.clear();
+  }
+
+  #restoreHolds(homeId: string): void {
+    for (const hold of this.#holds.get(homeId)?.values() ?? []) clearTimeout(hold.timer);
+    this.#holds.delete(homeId);
+    if (this.#stopped || this.authorityReleased) return;
+    let topology: ReturnType<typeof lightTopology>;
+    for (const light of this.#store.lights(homeId)) {
+      if (light.overrideUntil === undefined) continue;
+      if (light.overrideUntil === 'when_empty') topology ??= lightTopology(this.#bindings.get(homeId));
+      this.#trackHold(light, topology);
+    }
+  }
+
+  #trackHold(light: EdgeLight, topology?: ReturnType<typeof lightTopology>): void {
+    const {homeId, id, overrideUntil} = light;
+    const existing = this.#holds.get(homeId);
+    clearTimeout(existing?.get(id)?.timer);
+    if (existing?.delete(id) && !existing.size) this.#holds.delete(homeId);
+    if (overrideUntil === undefined || light.overrideMode === 'auto' || this.#stopped || this.authorityReleased) return;
+    let hold: Hold;
+    if (overrideUntil === 'when_empty') {
+      topology ??= lightTopology(this.#bindings.get(homeId));
+      if (!topology || !light.managed || this.#lightTopologyBlockers(light, topology).length) return;
+      const rooms = new Map<string, string>();
+      for (const zone of light.zoneIds) {
+        const section = topology.zones.get(zone)?.sectionId;
+        if (!section) return;
+        rooms.set(zone, section);
+      }
+      hold = {light, rooms};
+    } else {
+      hold = {light};
+      this.#scheduleReturn(hold);
+    }
+    const holds = existing ?? new Map<string, Hold>();
+    holds.set(id, hold);
+    this.#holds.set(homeId, holds);
+  }
+
+  #scheduleReturn(hold: Hold, minimumDelay = 0): void {
+    if (typeof hold.light.overrideUntil !== 'number') return;
+    const delay = Math.min(2_147_483_647, Math.max(minimumDelay, hold.light.overrideUntil - Date.now()));
+    hold.timer = setTimeout(() => this.#releaseHold(hold), delay);
+    hold.timer.unref();
+  }
+
+  #releaseHold(hold: Hold): void {
+    const {homeId, id, overrideUntil} = hold.light;
+    const current = () => this.#holds.get(homeId)?.get(id) === hold;
+    if (!current()) return;
+    if (typeof overrideUntil === 'number' && overrideUntil > Date.now()) {
+      this.#scheduleReturn(hold);
+      return;
+    }
+    if (this.#latestMode.has(JSON.stringify([homeId, id]))) {
+      this.#scheduleReturn(hold, 1_000);
+      return;
+    }
+    const light = this.#store.light(homeId, id);
+    if (!light || light.entityId !== hold.light.entityId || light.overrideMode !== hold.light.overrideMode ||
+        light.overrideId !== hold.light.overrideId || light.overrideUntil !== overrideUntil) return;
+    void this.#changeMode(light, 'auto').catch(() => {
+      if (current()) this.#scheduleReturn(hold, 5_000);
+      reportRuntimeFailure();
+    });
+  }
+
+  #releaseEmptyRooms(homeId: string, occupancy: readonly EdgeOccupancy[], demands: readonly ZoneDemand[]): void {
+    const holds = this.#holds.get(homeId);
+    if (!holds || !occupancy.length || !demands.length) return;
+    let emptySection: ((id: string) => boolean) | undefined;
+    let inactiveZone: ((id: string) => boolean) | undefined;
+    for (const hold of holds.values()) {
+      if (!hold.rooms) continue;
+      const single = holds.size === 1 && hold.rooms.size === 1;
+      emptySection ??= matchingReadings(occupancy, section => section.sectionId,
+        section => section.count === 0 && section.confidence === 'confirmed' &&
+          !section.uncertainCount && !section.coverageUncertain, single);
+      let empty = true;
+      for (const [zoneId, sectionId] of hold.rooms) {
+        if (!emptySection(sectionId)) {
+          empty = false;
+          break;
+        }
+        inactiveZone ??= matchingReadings(demands, zone => zone.zoneId,
+          zone => !zone.active && (zone.transition === undefined || zone.transition === 'off'), single);
+        if (!inactiveZone(zoneId)) {
+          empty = false;
+          break;
+        }
+      }
+      if (empty) this.#releaseHold(hold);
+    }
   }
 
   /** Native-frame entry point: owns its transaction and dispatches only after commit. */
@@ -1325,6 +1557,7 @@ export class EdgeRuntime {
       this.#latestSight.delete(homeId);
     }
     if (dispatch) this.#dispatchZoneDemand(homeId, updated);
+    if (freshEvidence && this.#holds.size) this.#releaseEmptyRooms(homeId, occupancy, demands);
   }
 
   async applyZoneDemand(
@@ -1510,19 +1743,22 @@ export class EdgeRuntime {
         : pending.superseded > 0);
       const external =
         light.managed &&
-        light.overrideMode === 'auto' &&
+        known &&
+        ((light.overrideMode === 'auto' && light.lastReason !== 'resume_auto' && actualOn !== light.desiredOn) ||
+          light.overrideMode === 'external_override') &&
         !commanded &&
         (light.reportedState === 'on' || light.reportedState === 'off') &&
-        light.reportedState !== state.reportedState &&
-        (state.reportedState === 'on' || state.reportedState === 'off') &&
-        actualOn !== light.desiredOn;
+        light.reportedState !== state.reportedState;
+      const {overrideUntil: _priorUntil, ...prior} = light;
       const updated: EdgeLight = {
-        ...light,
+        ...(external ? prior : light),
         reportedState: state.reportedState,
         connected: state.connected,
         ...(external
           ? {
               overrideMode: 'external_override' as const,
+              overrideId: randomUUID(),
+              ...holdTiming(light.wallSwitchReturn ?? 'manual', Date.now()),
               desiredOn: actualOn,
               lastReason: 'external_override',
             }
@@ -1548,6 +1784,7 @@ export class EdgeRuntime {
         }
       } else if (external) {
         this.#clearRetry(state.entityId);
+        this.#trackHold(updated);
       }
       if (updated.managed) {
         await this.#core?.reported(
@@ -1788,6 +2025,7 @@ export class EdgeRuntime {
       !this.#activeLease ||
       !light.managed ||
       light.overrideMode === 'external_override' ||
+      (typeof light.overrideUntil === 'number' && light.overrideUntil <= Date.now()) ||
       (light.overrideMode === 'auto' &&
         (this.#awaitingDemand.has(homeId) || light.lastReason === 'resume_auto' ||
           (light.desiredOn && this.#heldOnly.get(homeId)?.has(lightId))))

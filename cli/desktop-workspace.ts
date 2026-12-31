@@ -1,6 +1,8 @@
 import {type Reading, liveGroups, exportStatus} from '../shared/live-status.js';
 import {reviewCalibration} from '../shared/calibration-input.js';
 import {cameraAdvice} from '../shared/camera-health.js';
+import {autoReturns, returnChoices, returnDescription, returnLabels, reviewedOverrides, sameOverrides,
+  type AutoReturn} from '../shared/light-overrides.js';
 import {occupancyCorrectionProblem, parseOccupancyCount} from '../shared/occupancy.js';
 import type {HomeLiveConnectionState, HomeLiveSubscription} from './services/home-live-stream.js';
 import {UnreadableSessionError} from './services/session-store.js';
@@ -21,7 +23,7 @@ function householdDetails(h: AccountHousehold) {
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'restartOwnerEnrollment' | 'signInFromDesktop' |
   'prepareAuthenticatorReplacement' | 'checkAuthenticatorReplacement' | 'replaceAuthenticator' | 'cancelAuthenticatorReplacement' |
   'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteOwner' | 'acceptInvitation' | 'pairedPhones' | 'revokePhone' |
-  'resetUnreadableSession' | 'lastOpenedHome' | 'beginDesktopLogin' | 'readiness'>;
+  'resetUnreadableSession' | 'lastOpenedHome' | 'beginDesktopLogin' | 'readiness' | 'setWallSwitchReturn' | 'resumeAll'>;
 type Fields = Readonly<Record<string, string>>;
 export interface Input {
   key: string;
@@ -52,6 +54,7 @@ export interface Row {
 }
 export interface Page {
   title: string;
+  capturedSequence?: number;
   description?: string;
   rows?: Row[];
   actions?: Action[];
@@ -94,6 +97,18 @@ const secret = (key: string, label: string): Input => field(key, label, {kind: '
 const choice = (key: string, label: string, choices: string[], initial = choices[0]): Input =>
   field(key, label, {kind: 'choice', choices, ...(initial ? {initial} : {})});
 const action = (key: string, label: string, options: Omit<Action, 'key' | 'label'> = {}): Action => ({key, label, ...options});
+function returnField(light: LightRuntimeState, wallSwitch = false): Input {
+  const options = returnChoices(light.managed, light.zoneIds.length > 0);
+  const policy = wallSwitch ? light.wallSwitchReturn ?? 'manual' : 'manual';
+  return choice('returnToAuto', wallSwitch ? 'After a wall switch' : 'Return to Auto',
+    options.map(key => returnLabels[key]), returnLabels[options.includes(policy) ? policy : 'manual']);
+}
+
+function returnPolicy(value: string | undefined): AutoReturn {
+  const policy = autoReturns.find(option => value === option || value === returnLabels[option]);
+  if (!policy) throw new Error('Choose when this light should return to Auto.');
+  return policy;
+}
 const email = field('email', 'Email');
 const password = secret('password', 'Password');
 const code = secret('code', 'Authenticator or recovery code');
@@ -151,21 +166,32 @@ function required(input: Fields, key: string): string {
   return value;
 }
 
+function localObservation(value: string | null | undefined) {
+  return value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : 'never';
+}
+
 function cameraDetail(camera: CameraStatus): string {
   const calibration = !camera.calibrated ? 'uncalibrated' : camera.eyeCalibrated ? 'eye height calibrated'
     : camera.eyeCalibrated === false ? 'floor only' : 'eye height unconfirmed';
   const issue = camera.state === 'online' ? undefined : cameraAdvice(camera.healthIssue);
   const processing = camera.cloudInferenceActive == null ? 'Processing unknown' : camera.cloudInferenceActive
     ? 'Processing in cloud' : camera.state === 'online' ? 'Processing locally' : 'Cloud processing inactive';
-  return `${camera.id} · ${camera.sourceKind}/${camera.profile} · ${camera.inferenceFps} fps · Last frame: ${camera.lastFrameAt ?? 'never'}` +
+  return `${camera.id} · ${camera.sourceKind}/${camera.profile} · ${camera.inferenceFps} fps · Last frame: ${localObservation(camera.lastFrameAt)}` +
     `\n${camera.state.replaceAll('_', ' ')} · ${calibration} · ${camera.calibrationStatus ?? 'no receipt'}${camera.calibrationError ? ' · ' + camera.calibrationError : ''}` +
     `\nCloud permission ${camera.cloudInferenceEnabled ? 'on' : 'off'} · ${processing}` +
-    `\nLast health report: ${camera.lastHealthAt ?? 'none'}` +
+    `\nLast health report: ${localObservation(camera.lastHealthAt)}` +
     (issue ? ` · ${issue.label}\n${issue.action}` : '');
 }
 
 function lightDetail(light: LightRuntimeState): string {
-  return `Reported ${light.reportedState} · Desired ${light.desiredOn ? 'on' : 'off'} · ${light.connected ? 'connected' : 'disconnected'}\n${light.overrideMode} · ${light.classification} · ${light.managed ? 'managed' : 'unmanaged'}\nFixture: ${light.id} · ${light.entityId}\nReason: ${light.lastReason ?? 'none'}\nZones: ${light.zoneIds.join(', ') || 'unassigned'} · Last observed: ${light.observedAt ?? 'never'}`;
+  return [
+    `Reported ${light.reportedState} · Desired ${light.desiredOn ? 'on' : 'off'} · ${light.connected ? 'connected' : 'disconnected'}`,
+    `${light.overrideMode} · ${light.classification} · ${light.managed ? 'managed' : 'unmanaged'}`,
+    ...(light.overrideMode === 'auto' ? [] : [returnDescription(light.overrideUntil)]),
+    'After a wall switch · ' + returnLabels[light.wallSwitchReturn ?? 'manual'],
+    `Fixture: ${light.id} · ${light.entityId}`, `Reason: ${light.lastReason ?? 'none'}`,
+    `Zones: ${light.zoneIds.join(', ') || 'unassigned'} · Last observed: ${localObservation(light.observedAt)}`,
+  ].join('\n');
 }
 
 function signInRow(session: AccountSession, title: string): Row {
@@ -416,7 +442,7 @@ export class DesktopWorkspace {
     switch (key) {
       case 'start':
         this.#signedIn = await client.authenticated();
-        return this.#signedIn ? this.#properties() : this.#account();
+        return this.#signedIn ? this.#properties(!!this.services.studioStream) : this.#account();
       case 'account': return this.#account();
       case 'device': {
         const authorization = await client.beginDesktopLogin();
@@ -642,7 +668,6 @@ export class DesktopWorkspace {
     if (!selected || !this.#signedIn) throw new Error('Sign in and select a property first.');
     const id = selected.id;
     const owner = selected.role === 'owner';
-    const manage = selected.role !== 'viewer';
     const revision = input.reviewedRevision === undefined ? selected.configRevision : Number(input.reviewedRevision);
     if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('Reopen the property and review the latest changes.');
     const back = homeNav.filter(item => item.key === 'overview');
@@ -696,7 +721,7 @@ export class DesktopWorkspace {
       }
       case 'edge': {
         const {edge, home} = await this.#runtime(id);
-        return view('Property edge', `${edge.state} · Last seen: ${edge.lastSeenAt ?? 'never'}`, home.role === 'owner' ? [
+        return view('Property edge', `${edge.state} · Last seen: ${localObservation(edge.lastSeenAt)}`, home.role === 'owner' ? [
           action('pair', 'Generate edge code'),
           action('bind', 'Bind local edge', {fields: [field('url', 'Local HTTPS address'), secret('token', 'Local edge token')]}),
           action('ha', 'Connect Home Assistant', {fields: [field('url', 'Home Assistant URL'), secret('token', 'Access token')]}),
@@ -758,8 +783,12 @@ export class DesktopWorkspace {
       }
       case 'release': this.#home = await client.releaseEdge(id, revision); return view('Property edge', 'Edge released.', back);
       case 'lights': {
-        const lights = await client.listLights(id);
+        const snapshot = this.services.studioStream ? await this.#runtime(id) : undefined;
+        const lights = snapshot?.lights ?? await client.listLights(id);
+        const role = snapshot?.home.role ?? selected.role;
+        const owner = role === 'owner', manage = role !== 'viewer';
         return {title: 'Lights', description: !owner && manage ? 'An Owner can select new fixtures from the local Home Assistant connection.' : lights.length ? '' : 'No fixtures selected.', actions: owner ? [action('candidates', 'Choose Home Assistant lights')] : [],
+          ...(snapshot && {capturedSequence: snapshot.eventSequence}),
           rows: lights.map(l => ({id: l.id, overrideMode: l.overrideMode, title: l.displayName, detail: lightDetail(l),
             actions: manage ? [action('fixture', 'Manage fixture', {target: l.id})] : []}))};
       }
@@ -794,11 +823,15 @@ export class DesktopWorkspace {
         if (snapshot.home.role === 'viewer') return view(l.displayName, lightDetail(l));
         const paused = this.#pauses.has(id);
         const mode = (key: string, label: string) => action(key, label, {target,
+          ...(!this.services.studioStream && key !== 'auto' && {fields: [returnField(l)]}),
           confirm: `${label} for ${l.displayName}? The reported state changes only after device feedback.` +
             (this.services.studioStream ? '' : `\n${l.entityId} · Currently ${l.overrideMode.replaceAll('_', ' ')}` +
-              (key === 'auto' ? '\nResume Auto releases the override.' : '\nThis override stays in place until you resume Auto.') +
+              (key === 'auto' ? '\nResume Auto releases the override.' : '\nBy default this stays in place until you resume Auto.') +
               (l.managed ? '' : '\nUnmanaged. The controller will not operate this fixture.'))});
         const controls = paused ? [] : [mode('on', 'Force on'), mode('off', 'Force off'), mode('auto', 'Resume auto')];
+        if (!paused) controls.push(action('wallSwitch', 'Wall-switch behavior', {target, fields: [returnField(l, true)],
+          confirm: `Apply to future wall-switch changes on ${l.displayName} (${l.entityId}). This leaves any current override in place.`,
+          submit: 'Save behavior'}));
         if (snapshot.home.role === 'owner') controls.push(action('classify', 'Classify fixture', {target, fields: [
           choice('kind', 'Location', ['indoor', 'outdoor_property'], l.classification),
           choice('blind', 'Allow inferred outdoor occupancy', ['No', 'Yes'], l.inferredOccupancyEligible ? 'Yes' : 'No')]}));
@@ -841,9 +874,25 @@ export class DesktopWorkspace {
         return view('Fixture added', added.displayName + '\n' + lightDetail(added),
           [action('fixture', 'Manage fixture', {target: added.id}), action('candidates', 'Choose another light'), action('lights', 'Back to lights')]);
       }
-      case 'on': case 'off': case 'auto': case 'classify': case 'assign': {
+      case 'resumeAll': {
+        const latest = this.services.studioStream?.();
+        const overrides = latest && reviewedOverrides(latest.lights.filter(light => light.homeId === id));
+        let review: unknown;
+        try { review = JSON.parse(input.reviewedOverrides ?? 'null'); } catch { review = null; }
+        if (!latest || latest.homeId !== id || latest.home.id !== id || this.#pauses.has(id) ||
+            latest.edge.state !== 'online' || !latest.edge.id || latest.edge.id !== input.reviewedEdgeId ||
+            (!owner && selected.role !== 'manager') || latest.home.role !== selected.role ||
+            selected.role !== input.reviewedRole || revision !== latest.configRevision ||
+            !overrides?.length || !sameOverrides(review, overrides)) {
+          throw new Error('Light overrides changed. Review this property again.');
+        }
+        await client.resumeAll(id, revision, latest.edge.id, overrides);
+        return view('Resume all accepted', 'Check the reported state of each fixture.', back);
+      }
+      case 'on': case 'off': case 'auto': case 'wallSwitch': case 'classify': case 'assign': {
         let reviewedMode: LightRuntimeState['overrideMode'] | undefined;
-        if (key === 'on' || key === 'off' || key === 'auto') {
+        let overrideId: string | null = null;
+        if (key === 'on' || key === 'off' || key === 'auto' || key === 'wallSwitch') {
           if (!owner && selected.role !== 'manager') throw new Error('Manager or Owner access is required.');
           if (this.#pauses.has(id)) throw new Error('Local Shadow is awaiting sync. Refresh the property before changing overrides.');
           // The native form retains its snapshot. Studio can receive a new override between redraws.
@@ -854,13 +903,16 @@ export class DesktopWorkspace {
               (this.services.studioStream && (latest.home.role !== input.reviewedRole ||
                 String(latest.configRevision) !== input.reviewedRevision || !fixture.entityId ||
                 fixture.entityId !== input.reviewedEntityId || fixture.overrideMode !== input.reviewedMode ||
+                fixture.overrideId !== input.reviewedOverrideId ||
                 typeof fixture.managed !== 'boolean' || String(fixture.managed) !== input.reviewedManaged))) {
             throw new Error('Fixture controls changed. Close this dialog and review the light again.');
           }
           reviewedMode = fixture.overrideMode;
+          overrideId = fixture.overrideId ?? null;
         }
         let l: LightRuntimeState;
-        if (key === 'auto') l = await client.resumeAuto(target, id, revision, reviewedMode);
+        if (key === 'auto') l = await client.resumeAuto(target, id, revision, reviewedMode, overrideId);
+        else if (key === 'wallSwitch') l = await client.setWallSwitchReturn(target, returnPolicy(input.returnToAuto), id, revision);
         else if (key === 'assign') {
           const zones = Object.entries(input).filter(([k, v]) => k.startsWith('zone/') && v === 'Yes').map(([k]) => k.slice(5));
           if (!zones.length && input.managed === 'Yes') throw new Error('Select at least one authored zone to enable automation.');
@@ -869,14 +921,15 @@ export class DesktopWorkspace {
           if (input.kind !== 'indoor' && input.kind !== 'outdoor_property') throw new Error('Choose a location.');
           if (input.blind === 'Yes' && input.kind !== 'outdoor_property') throw new Error('Inferred outdoor occupancy requires an outdoor fixture.');
           l = await client.classifyLight(target, input.kind, input.blind === 'Yes', id, revision);
-        } else l = await client.setLight(target, key === 'on' ? 'forced_on' : 'forced_off', id, revision, reviewedMode);
+        } else l = await client.setLight(target, key === 'on' ? 'forced_on' : 'forced_off', id, revision, reviewedMode,
+          {overrideId, returnToAuto: returnPolicy(input.returnToAuto ?? 'manual')});
         return view(l.displayName, lightDetail(l), [action('lights', 'Back to lights')]);
       }
       case 'cameras': {
-        const {cameras, home} = await this.#runtime(id);
+        const {cameras, home, eventSequence} = await this.#runtime(id);
         const owner = home.role === 'owner';
         const manage = home.role !== 'viewer';
-        return {title: 'Cameras', description: !owner && manage ? 'An Owner can connect new local sources. You can review existing calibrations here.' : cameras.length ? '' : 'No cameras are configured.',
+        return {title: 'Cameras', capturedSequence: eventSequence, description: !owner && manage ? 'An Owner can connect new local sources. You can review existing calibrations here.' : cameras.length ? '' : 'No cameras are configured.',
           actions: owner ? [action('discover', 'Discover cameras'), action('connect', 'Bind authored camera', {fields: [
             field('camera', 'Authored camera ID'), field('name', 'Display name', {optional: true}), secret('source', 'ONVIF or RTSP address'),
             field('user', 'Username', {optional: true}), field('password', 'Camera password', {kind: 'secret', optional: true}),
@@ -913,7 +966,7 @@ export class DesktopWorkspace {
         return view(c.name, `Cloud inference ${c.cloudInferenceEnabled ? 'enabled' : 'disabled'}`, back);
       }
       case 'occupancy': {
-        const {home, occupancy: sections, worldRevision} = await this.#runtime(id);
+        const {home, occupancy: sections, worldRevision, eventSequence} = await this.#runtime(id);
         const canCorrect = home.role === 'owner' || home.role === 'manager';
         const rows = sections.map(s => {
           const problem = occupancyCorrectionProblem(s.coverage, s.inferredOccupancyEnabled);
@@ -932,7 +985,7 @@ export class DesktopWorkspace {
           ] : [];
           return {id: s.sectionId, title: s.name, detail, actions};
         });
-        return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows};
+        return {title: 'Occupancy', capturedSequence: eventSequence, description: sections.length ? '' : 'No sections reported.', rows};
       }
       case 'clear': case 'reconcile': {
         const count = key === 'clear' ? 0 : parseOccupancyCount(input.count ?? '');
@@ -990,13 +1043,25 @@ export class DesktopWorkspace {
     return view('Account', this.#client.endpoint, [homesNav, action('identity', 'Account details'), action('logout', 'Sign out')]);
   }
 
-  async #properties(): Promise<Page> {
+  async #properties(restore = false): Promise<Page> {
     const homes = await this.#client.listHomes();
     const recent = await this.#client.lastOpenedHome();
     this.#signedIn = true;
     this.#home = undefined;
     this.#snapshot = undefined;
-    return {title: 'Properties', description: homes.length ? 'Select a property.' : 'No properties yet.',
+    let description = homes.length ? 'Select a property.' : 'No properties yet.';
+    if (restore && recent && homes.some(home => home.id === recent)) {
+      try {
+        this.#home = await this.#client.selectHome(recent);
+        return await this.#overview();
+      } catch (error) {
+        this.#home = undefined;
+        this.#snapshot = undefined;
+        if (isAccessLoss(error)) throw error;
+        description = 'Could not reopen the last property. Select a property to try again.';
+      }
+    }
+    return {title: 'Properties', description,
       actions: [action('create', 'Create property', {fields: [field('name', 'Property name'),
         field('household', 'Household ID (blank uses the first household you own)', {optional: true})]}),
         action('identity', 'Choose household')],

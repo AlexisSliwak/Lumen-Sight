@@ -738,6 +738,14 @@ test('health, TOTP enrollment, device authorization, and role-aware identity wor
     >;
   }>();
   assert.equal(apiDocument.openapi, '3.1.0');
+  for (const [suffix, fields] of [
+    ['{light_id}/hold', ['mode', 'expected_config_revision', 'return_to_auto']],
+    ['{light_id}/wall-switch', ['return_to_auto', 'expected_config_revision']],
+    ['resume-all', ['expected_overrides', 'expected_config_revision']],
+  ] as const) {
+    assert.deepEqual(apiDocument.paths['/api/v2/homes/{home_id}/lights/' + suffix]?.post
+      ?.requestBody?.content['application/json'].schema.required, fields);
+  }
   assert.deepEqual(
     apiDocument.paths['/api/v2/internal/inference/authorize']?.post
       ?.requestBody?.content['application/json'].schema.required,

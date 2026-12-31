@@ -74,6 +74,17 @@ for (const cleanupFails of [false, true]) test(cleanupFails
   const home = (await workspace.request('create', '', '', {name: 'North'})).home;
   assert.ok(home);
   assert.equal((await session.load(endpoint)).selectedHomeId, home);
+  const studio = new DesktopWorkspace(endpoint, {
+    connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore: session}),
+    studioStream: () => undefined, guide: async () => '', stopGuide: async () => {},
+    diagnostics: async () => ({description: '', healthy: true}), openModel: async () => {},
+  });
+  context.after(() => studio.close());
+  const restored = await studio.request('start', '', '', {});
+  assert.equal(restored.home, home);
+  assert.equal(studio.lastSnapshot?.homeId, home);
+  assert.equal((await studio.request('homes', home, '', {})).home, '');
+  assert.equal((await studio.request('homes', '', '', {})).title, 'Properties');
   await assert.rejects(workspace.request('lights', 'another-home', '', {}), /property changed/);
   assert.deepEqual((await workspace.request('lights', home, '', {})).rows, []);
   assert.deepEqual((await workspace.request('cameras', home, '', {})).rows, []);

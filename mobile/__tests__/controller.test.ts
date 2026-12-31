@@ -114,7 +114,7 @@ test('fixture mode binds the reviewed revision and separates acceptance from fai
   jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(new Error('private network error'));
   await c.command('mode', 'fixture', {mode: 'forced_on'});
   expect(submit).toHaveBeenCalledWith(home.id, 'mode', 'fixture', {
-    mode: 'forced_on', expected_config_revision: 7, expected_override_mode: 'external_override',
+    mode: 'forced_on', expected_config_revision: 7, expected_override_mode: 'external_override', expected_override_id: null,
   });
   expect(c.getSnapshot().commandStatus).toMatch(/accepted/);
   expect(c.getSnapshot().error).toMatch(/Refresh/);

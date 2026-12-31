@@ -1,5 +1,6 @@
 import {timingSafeEqual} from 'node:crypto';
 import {toWire} from './generated/wire.js';
+import {isAutoReturn} from './generated/light-overrides.js';
 import {parseCalibrationOptions} from './calibration-options.js';
 import {parseHomeLifecycle, parseManualLightMode} from './types.js';
 import {
@@ -628,11 +629,15 @@ export class EdgeApi {
         const zoneIds = Array.isArray(body.zone_ids)
           ? body.zone_ids.map((value) => String(value))
           : undefined;
+        if (body.wall_switch_return !== undefined && !isAutoReturn(body.wall_switch_return)) {
+          throw new Error('Invalid wall-switch setting.');
+        }
         const light = await this.#options.runtime.updateLight(
           homeId,
           tail[0] ?? '',
           {
             ...(zoneIds ? {zoneIds} : {}),
+            ...(body.wall_switch_return !== undefined && {wallSwitchReturn: body.wall_switch_return}),
             ...(typeof body.outside === 'boolean' ? {outside: body.outside} : {}),
             ...(typeof body.allow_inferred_occupancy === 'boolean'
               ? {allowInferredOccupancy: body.allow_inferred_occupancy}
@@ -644,13 +649,18 @@ export class EdgeApi {
         );
         return json(response, 200, toWire(light));
       }
-      if (method === 'POST' && tail[1] === 'set') {
+      if (method === 'POST' && (tail[1] === 'set' || tail[1] === 'hold')) {
         const body = await this.#jsonBody(context.request);
+        const mode = parseManualLightMode(body.mode);
+        const policy = body.return_to_auto;
+        if (tail[1] === 'hold' ? (!isAutoReturn(policy) || policy === 'manual' || mode === 'auto')
+          : policy !== undefined) throw new Error('Choose a valid duration for a forced light.');
         const light = await this.#options.runtime.setManualMode(
           homeId,
           tail[0] ?? '',
-          parseManualLightMode(body.mode),
+          mode,
           idempotencyKey(context.request),
+          isAutoReturn(policy) ? {returnToAuto: policy} : undefined,
         );
         return json(response, 200, toWire(light));
       }

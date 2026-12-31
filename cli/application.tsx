@@ -11,6 +11,7 @@ import type {
   SectionOccupancy,
 } from '../shared/contracts.js';
 import {liveGroups} from '../shared/live-status.js';
+import {isAutoReturn, returnDescription} from '../shared/light-overrides.js';
 import {fromWire, toWire} from '../shared/wire.js';
 import {belongsToHome, Dashboard} from './dashboard.js';
 import {
@@ -296,6 +297,7 @@ function lightLine(light: LightRuntimeState): string {
   return [
     light.id, light.displayName, `actual:${reported}`, `desired:${light.desiredOn ? 'on' : 'off'}`,
     `mode:${light.overrideMode}`, light.classification, light.entityId, light.managed ? 'managed' : 'unmanaged',
+    light.overrideMode === 'auto' ? '' : returnDescription(light.overrideUntil),
     `zones:${light.zoneIds.join(',') || 'unassigned'}`,
     light.lastReason?.replaceAll('_', ' '), light.observedAt ? `observed:${light.observedAt}` : 'no observation',
   ].filter(Boolean).join('  ');
@@ -1076,21 +1078,23 @@ export function createProgram(
     );
   lights
     .command('set')
-    .description('force a light on or off until Resume Auto')
+    .description('force a light on or off until Resume Auto or a chosen return condition')
     .argument('<light-id>')
     .argument('<state>', 'on or off')
+    .option('--return-to-auto <choice>', 'manual (default), 15m, 1h, 4h, or when_empty')
     .option('--home <id>', 'home id')
     .option('--json', 'emit machine-readable JSON')
     .action(
-      async (lightId: string, state: string, options: ManagedOptions) => {
+      async (lightId: string, state: string, options: ManagedOptions & {returnToAuto?: string}) => {
         if (state !== 'on' && state !== 'off') {
           throw new Error('state must be on or off.');
         }
-        const light = await controlPlane(dependencies).setLight(
-          lightId,
-          state === 'on' ? 'forced_on' : 'forced_off',
-          options.home,
-        );
+        const policy = options.returnToAuto ?? 'manual';
+        if (!isAutoReturn(policy)) throw new Error('Choose manual, 15m, 1h, 4h, or when_empty.');
+        const client = controlPlane(dependencies);
+        const mode = state === 'on' ? 'forced_on' : 'forced_off';
+        const light = policy === 'manual' ? await client.setLight(lightId, mode, options.home)
+          : await client.setLight(lightId, mode, options.home, undefined, undefined, {returnToAuto: policy});
         if (options.json) writeJson(dependencies.stdout, light);
         else writeLine(dependencies.stdout, `Force ${state} requested. Check device feedback.\n${lightLine(light)}`);
       },

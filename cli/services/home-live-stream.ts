@@ -1,4 +1,5 @@
 import {occupancyDetails} from '../../shared/occupancy.js';
+import {overrideDetails} from '../../shared/light-overrides.js';
 import {cameraIssue} from '../../shared/camera-health.js';
 import {observeFreshness} from './live-freshness.js';
 import WebSocket, {type RawData} from 'ws';
@@ -392,6 +393,7 @@ function snapshotFromWire(
         reportedState: reportedState(light.reported),
         connected: light.connected,
         overrideMode: overrideMode(light.overrideMode),
+        ...overrideDetails(light),
         lastReason: reason,
         observedAt: timestamp(light.observedAtUnixMs),
       };

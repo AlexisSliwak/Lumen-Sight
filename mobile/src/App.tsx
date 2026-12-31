@@ -20,6 +20,8 @@ import {
 } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { occupancyCorrectionProblem, parseOccupancyCount } from "../../shared/occupancy";
+import { returnDescription } from "../../shared/light-overrides";
+import { LightControls, ResumeOverrides } from "./LightControls";
 import { canConfigure, Controller, pinnedLight, propertyNeedsRefresh, samePropertyReview, type LightPin, type State } from "./controller";
 import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
@@ -167,6 +169,13 @@ export function Application({ controller }: { controller: Controller }) {
   const needsAddress = new URL(controller.api.origin).hostname.endsWith(".invalid");
   const [coordinatorDraft, editCoordinator] = useState<string | null>(null);
   const signInLocked = state.busy || state.signOutPending || needsAddress || coordinatorDraft !== null;
+  function signOut() {
+    void controller.confirm(
+      () => confirm("Sign out on this phone?",
+        "This ends your account session and stops any active capture. Saved passes and local controller pairings stay on this phone."),
+      () => controller.logout(),
+    );
+  }
   useEffect(() => { editCoordinator(null); }, [controller.api.origin, state.session]);
   useEffect(() => {
     if (!home) {
@@ -312,13 +321,7 @@ export function Application({ controller }: { controller: Controller }) {
                 void controller.refresh();
               }}
             />
-            <Button
-              title="Sign out"
-              tone="quiet"
-              onPress={() => {
-                void controller.logout();
-              }}
-            />
+            <Button title="Sign out" tone="quiet" onPress={signOut} />
           </View>
         ) : (
           <View style={styles.fill}>
@@ -355,13 +358,7 @@ export function Application({ controller }: { controller: Controller }) {
                       void controller.refresh();
                     }}
                   />
-                  <Button
-                    title="Sign out"
-                    tone="quiet"
-                    onPress={() => {
-                      void controller.logout();
-                    }}
-                  />
+                  <Button title="Sign out" tone="quiet" onPress={signOut} />
                 </View>
                 <Text style={styles.status}>
                   {state.runtime ? edgeLabel(state.runtime.edge) : "No runtime snapshot"} · {state.live}
@@ -467,7 +464,7 @@ export function Application({ controller }: { controller: Controller }) {
                     focus={lightPin && state.runtime && state.pins.includes(lightPin) ? pinnedLight(state.runtime, lightPin)?.id : focus}
                     flag={lightFlag} search="Search lights"
                     override={isOverride} overridesOnly={overrides}
-                    header={zone && <View style={styles.card}>
+                    header={zone ? <View style={styles.card}>
                       <Text style={styles.kicker}>LINKED LIGHTS</Text>
                       <Text style={styles.label} accessibilityRole="header">{group ? zoneLabel(group.zone) : zone}</Text>
                       {stale && <Text style={styles.highlight}>Last known readings. Live controller status is unconfirmed.</Text>}
@@ -476,7 +473,8 @@ export function Application({ controller }: { controller: Controller }) {
                           tone="quiet" onPress={() => setTab("home")}/>
                         <Button title="Show all lights" tone="quiet" onPress={() => setTab("lights")}/>
                       </View>
-                    </View>}
+                    </View> : configure && state.runtime && <ResumeOverrides controller={controller} name={state.home.name}
+                      runtime={state.runtime} disabled={disabled || stale}/>}
                     empty={!zone ? "No managed lights in this snapshot." : group ? "No lights linked by ID in this snapshot." :
                       "This zone is no longer in the snapshot."}
                     renderItem={({ item }) => (
@@ -491,6 +489,7 @@ export function Application({ controller }: { controller: Controller }) {
                           {item.connected ? "Connected" : "Disconnected"} ·{" "}
                           {item.mode.replace(/_/g, " ")} · {item.reason.replace(/_/g, " ")}
                         </Text>
+                        {isOverride(item) && <Text style={styles.highlight}>{returnDescription(item.overrideUntil)}</Text>}
                         {item.zones.length ? <>
                           <Text style={styles.kicker}>ASSIGNED ZONES</Text>
                           <Text style={styles.label}>{item.zones.map(zoneLabel).join("\n")}</Text>
@@ -504,35 +503,8 @@ export function Application({ controller }: { controller: Controller }) {
                           {item.classification === "outdoor_property" && (item.inferred ? " · Inferred occupancy enabled" : " · Inferred occupancy disabled")}
                         </Text>
                         {configure && <>
-                          <View style={styles.row}>
-                            {[
-                              { label: "Resume Auto", mode: "auto" },
-                              { label: "Force On", mode: "forced_on" },
-                              { label: "Force Off", mode: "forced_off" },
-                            ].map((action) => (
-                              <Button
-                                key={action.mode}
-                                title={action.label}
-                                disabled={disabled || item.managed === false}
-                                tone={item.mode === action.mode ? "primary" : "quiet"}
-                                onPress={() => {
-                                  void controller.confirm(
-                                    () => confirm(
-                                      action.label + " for " + item.name + "?",
-                                      (item.entity ?? item.id) + " · " + (action.mode === "auto"
-                                        ? "Clear the manual override and let automation control this fixture."
-                                        : "This overrides automation and can switch the fixture immediately. Choose Resume Auto to release it."),
-                                    ),
-                                    () => controller.command("mode", item.id, {mode: action.mode}),
-                                    false,
-                                    current => current?.lights.some(light => light.id === item.id &&
-                                      light.entity === item.entity && light.name === item.name &&
-                                      light.managed === item.managed && light.mode === item.mode) === true,
-                                  );
-                                }}
-                              />
-                            ))}
-                          </View>
+                          <LightControls controller={controller} item={item} disabled={disabled}
+                            key={JSON.stringify([item.id, item.entity, item.overrideId, state.runtime?.configRevision])}/>
                           <Button
                             title={
                               item.classification === "indoor"

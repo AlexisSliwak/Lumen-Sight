@@ -40,13 +40,14 @@ export function publicReceipt(
   const result = fromWire(message.result);
   if (!record(result) || !record(payload)) return invalid;
   const only = (...allowed: string[]) => Object.keys(result).every((key) => allowed.includes(key));
-  if (action === 'light.mode' || action === 'occupancy.reconcile') {
+  if (action === 'light.mode' || action === 'light.hold' || action === 'light.resume_all' || action === 'occupancy.reconcile') {
     return only('completed') && result.completed === true ? {kind: 'completed'} : invalid;
   }
   if (message.configRevision !== revision) return invalid;
   switch (action) {
     case 'light.add':
     case 'light.assign':
+    case 'light.wall_switch':
     case 'light.classify':
       return only('completed') && result.completed === true ? {kind: 'configured', revision} : invalid;
     case 'home.sync':

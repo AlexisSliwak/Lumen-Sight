@@ -12,6 +12,7 @@ import Fastify, {
   type FastifyRequest,
 } from 'fastify';
 import type WebSocket from 'ws';
+import {holdTiming, isAutoReturn, reviewedOverrides, sameOverrides} from '../shared/light-overrides.js';
 import type {
   AuthTokens,
   CameraStatus,
@@ -986,6 +987,10 @@ function homeSyncPayload(home: HomeRecord): Readonly<Record<string, unknown>> {
   };
 }
 
+function isLightMode(action: string) {
+  return action === 'light.mode' || action === 'light.hold';
+}
+
 function enqueueEdgeCommand(
   state: EdgeDraft,
   home: HomeRecord,
@@ -1015,30 +1020,48 @@ function enqueueEdgeCommand(
     idempotencyKey,
     expectedConfigRevision,
     command: {action, payload: redactSecrets(payload)},
-    ...(action === 'light.mode' ? {dispatchStarted: false} : {}),
+    ...(isLightMode(action) ? {dispatchStarted: false} : {}),
     createdAt,
     completedAt: null,
     result: null,
   };
-  if (insertAt === undefined && (action !== 'light.mode' || !hasPendingEdgeCommand(state, home.edge.id, home.summary.id))) {
+  if (insertAt === undefined && ((!isLightMode(action) && action !== 'light.resume_all') ||
+      !hasPendingEdgeCommand(state, home.edge.id, home.summary.id))) {
     appendEdgeCommand(state, nextCommand);
     return;
   }
   const position = insertAt ?? state.edgeCommands.length;
-  if (action === 'light.mode') {
-    const lightId = recordValue(payload)?.lightId;
+  if (isLightMode(action) || action === 'light.resume_all') {
+    // Rewrite only the detached delivery payload. Receipts and audits retain the actual review.
+    const fields = recordValue(nextCommand.command.payload);
+    const targets = new Map<string, Record<string, unknown>>();
+    if (action === 'light.resume_all' && Array.isArray(fields?.overrides)) {
+      for (const entry of fields.overrides) {
+        const item = recordValue(entry);
+        if (typeof item?.id === 'string') targets.set(item.id, item);
+      }
+    } else if (typeof fields?.lightId === 'string') targets.set(fields.lightId, fields);
     for (let i = position - 1; i >= 0; --i) {
       const prior = state.edgeCommands[i];
       if (!prior || prior.edgeId !== home.edge.id || prior.homeId !== home.summary.id) continue;
       if (prior.expectedConfigRevision !== expectedConfigRevision || prior.command.action === 'home.sync') break;
-      if (prior.command.action !== 'light.mode' || prior.completedAt !== null ||
-          typeof lightId !== 'string' || recordValue(prior.command.payload)?.lightId !== lightId) continue;
+      if (!isLightMode(prior.command.action) || prior.completedAt !== null) continue;
+      const earlier = recordValue(prior.command.payload);
+      if (typeof earlier?.lightId !== 'string') continue;
+      const target = targets.get(earlier.lightId);
+      if (!target) continue;
+      targets.delete(earlier.lightId);
       // Preserve the request identity for retries. A delivered force must still
       // settle before a reversal, even after reconnecting to another coordinator.
       if (prior.dispatchStarted === false) {
+        // A withdrawn force never reached the edge. Carry forward the last
+        // installed identity even when several replacements were withdrawn.
+        if (target.overrideId === earlier.overrideId || action !== 'light.resume_all') {
+          target.previousOverrideId = earlier.previousOverrideId ?? null;
+        }
         state.edgeCommands[i] = {...prior, completedAt: createdAt, result: {ok: false}};
       }
-      break;
+      if (!targets.size) break;
     }
   }
   if (insertAt === undefined) state.edgeCommands.push(nextCommand);
@@ -1209,7 +1232,7 @@ function settleEdgeCommand(
 
   if (failure && (action === 'config.reconcile' || action === 'camera.cloud_inference' ||
       action === 'camera.remove' || action === 'light.assign' ||
-      action === 'light.classify' || action === 'light.add')) {
+      action === 'light.classify' || action === 'light.wall_switch' || action === 'light.add')) {
     enqueueEdgeCommand(state, home, 'home.sync', homeSyncPayload(home),
       `config-repair:${sha256(command.idempotencyKey)}`);
   }
@@ -4122,6 +4145,55 @@ export async function createControlPlane(
     return sendMutation(reply, result);
   });
 
+  function automaticLight(light: LightRuntimeState): LightRuntimeState {
+    const {overrideId, overrideUntil, ...fixture} = light;
+    return {...fixture, overrideMode: 'auto', lastReason: null};
+  }
+
+  function manualLight(light: LightRuntimeState, body: Readonly<Record<string, unknown>>, temporary = false): LightRuntimeState {
+    const mode = body.mode;
+    if (mode !== 'forced_on' && mode !== 'forced_off') {
+      throw new HttpError(400, 'invalid_mode', 'Mode must be forced_on or forced_off.');
+    }
+    const policy = temporary ? body.returnToAuto : 'manual';
+    if (!isAutoReturn(policy) || (temporary && policy === 'manual')) {
+      throw new HttpError(400, 'invalid_return', 'Choose a duration or wait for confirmed empty rooms.');
+    }
+    if (policy === 'when_empty' && (!light.managed || !light.zoneIds.length)) {
+      throw new HttpError(400, 'invalid_return', 'Assign and manage this fixture before using room occupancy.');
+    }
+    return {
+      ...automaticLight(light), overrideMode: mode, overrideId: randomUUID(),
+      ...holdTiming(policy, Date.now()), desiredOn: mode === 'forced_on', lastReason: 'manual_override',
+    };
+  }
+
+  app.post(`${API_PREFIX}/homes/:homeId/lights/resume-all`, async (request, reply) => {
+    const homeId = pathId(request, 'homeId');
+    const result = await idempotentMutation(
+      request, repository, config.signingSecret, `homes.${homeId}.lights.resume_all`,
+      (state, actor) => requireHomeRole(state, actor.userId, homeId, 'manager'),
+      (state, actor, home) => {
+        const body = objectBody(request);
+        requireConfigRevision(body, home);
+        checkReviewedEdge(body.expectedEdgeId, home);
+        const overrides = reviewedOverrides(home.lights);
+        if (!overrides.length || !sameOverrides(body.expectedOverrides, overrides)) {
+          throw new HttpError(409, 'revision_conflict', 'Light overrides changed. Review the list again.');
+        }
+        const lights = home.lights.map(light => light.overrideMode === 'auto' ? light : automaticLight(light));
+        const data = {homeId, resumed: overrides.length};
+        const changed = eventfulHome(home, 'light.changed', data, {lights});
+        replaceHome(state, changed.home);
+        enqueueEdgeCommand(state, changed.home, 'light.resume_all', {overrides}, requireIdempotencyKey(request));
+        audit(state, actor.userId, 'light.auto_resumed_all', {overrides}, changed.home);
+        return {statusCode: 200, data, event: changed.event};
+      },
+    );
+    if (result.event) await eventBus.publish(result.event);
+    return sendMutation(reply, result);
+  });
+
   async function mutateLight(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -4157,6 +4229,13 @@ export async function createControlPlane(
         }
         const light = home.lights.find((candidate) => candidate.id === lightId);
         if (!light) throw new HttpError(404, 'light_not_found', 'Light not found.');
+        if (body.returnToAuto !== undefined && action !== 'held' && action !== 'wall_switch') {
+          throw new HttpError(400, 'invalid_return', 'Use the hold or wall-switch action to choose a return to Auto.');
+        }
+        if (options.configuration === false && 'expectedOverrideId' in body &&
+            body.expectedOverrideId !== (light.overrideId ?? null)) {
+          throw new HttpError(409, 'revision_conflict', 'The override changed. Review the light again.');
+        }
         // Another operator can change the override without advancing config_revision.
         const expected = body.expectedOverrideMode;
         if (options.configuration === false && expected !== undefined) {
@@ -4180,12 +4259,10 @@ export async function createControlPlane(
           {config: options.configuration !== false},
         );
         replaceHome(state, changed.home);
-        const commandAction =
-          action === 'assigned'
-            ? 'light.assign'
-            : action === 'classified'
-              ? 'light.classify'
-              : 'light.mode';
+        const commandAction = action === 'assigned' ? 'light.assign'
+          : action === 'classified' ? 'light.classify'
+          : action === 'wall_switch' ? 'light.wall_switch'
+          : action === 'held' ? 'light.hold' : 'light.mode';
         enqueueEdgeCommand(
           state,
           changed.home,
@@ -4199,6 +4276,10 @@ export async function createControlPlane(
             managed: updated.managed,
             mode: updated.overrideMode,
             desiredOn: updated.desiredOn,
+            ...(isLightMode(commandAction) && {previousOverrideId: light.overrideId ?? null}),
+            ...(isLightMode(commandAction) && updated.overrideId && {overrideId: updated.overrideId}),
+            ...(action === 'held' && {overrideUntil: updated.overrideUntil}),
+            ...(action === 'wall_switch' && {wallSwitchReturn: updated.wallSwitchReturn}),
           },
           requireIdempotencyKey(request),
           home.summary.configRevision,
@@ -4259,31 +4340,26 @@ export async function createControlPlane(
       }),
   );
 
-  app.post(
-    `${API_PREFIX}/homes/:homeId/lights/:lightId/set`,
-    async (request, reply) =>
-      mutateLight(request, reply, 'override_set', (light, body) => {
-        const mode = body.mode;
-        if (mode !== 'forced_on' && mode !== 'forced_off') {
-          throw new HttpError(400, 'invalid_mode', 'Mode must be forced_on or forced_off.');
-        }
-        return {
-          ...light,
-          overrideMode: mode,
-          desiredOn: mode === 'forced_on',
-          lastReason: 'manual_override',
-        };
-      }, {configuration: false, requireRevision: false}),
-  );
+  app.post(`${API_PREFIX}/homes/:homeId/lights/:lightId/wall-switch`, (request, reply) =>
+    mutateLight(request, reply, 'wall_switch', (light, body) => {
+      if (!isAutoReturn(body.returnToAuto) ||
+          (body.returnToAuto === 'when_empty' && (!light.managed || !light.zoneIds.length))) {
+        throw new HttpError(400, 'invalid_return', 'Choose a valid wall-switch policy for this fixture.');
+      }
+      return {...light, wallSwitchReturn: body.returnToAuto};
+    }));
+
+  app.post(`${API_PREFIX}/homes/:homeId/lights/:lightId/hold`, (request, reply) =>
+    mutateLight(request, reply, 'held', (light, body) => manualLight(light, body, true), {configuration: false}));
+
+  app.post(`${API_PREFIX}/homes/:homeId/lights/:lightId/set`, (request, reply) =>
+    mutateLight(request, reply, 'override_set', (light, body) => manualLight(light, body),
+      {configuration: false, requireRevision: false}));
 
   app.post(
     `${API_PREFIX}/homes/:homeId/lights/:lightId/resume-auto`,
     async (request, reply) =>
-      mutateLight(request, reply, 'auto_resumed', (light) => ({
-        ...light,
-        overrideMode: 'auto',
-        lastReason: null,
-      }), {configuration: false, requireRevision: false}),
+      mutateLight(request, reply, 'auto_resumed', automaticLight, {configuration: false, requireRevision: false}),
   );
 
   app.patch(
@@ -4293,26 +4369,7 @@ export async function createControlPlane(
         request,
         reply,
         'mode_set',
-        (light, body) => {
-          const mode = body.mode;
-          if (
-            mode !== 'auto' &&
-            mode !== 'forced_on' &&
-            mode !== 'forced_off'
-          ) {
-            throw new HttpError(400, 'invalid_mode', 'Invalid light mode.');
-          }
-          return {
-            ...light,
-            overrideMode: mode,
-            ...(mode === 'auto'
-              ? {lastReason: null}
-              : {
-                  desiredOn: mode === 'forced_on',
-                  lastReason: 'manual_override' as const,
-                }),
-          };
-        },
+        (light, body) => body.mode === 'auto' ? automaticLight(light) : manualLight(light, body),
         {configuration: false, requireRevision: false},
       ),
   );

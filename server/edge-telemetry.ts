@@ -1,5 +1,6 @@
 import {occupancyDetails} from '../shared/occupancy.js';
 import {cameraIssue} from '../shared/camera-health.js';
+import {isOverrideUntil} from '../shared/light-overrides.js';
 import type {
   ActivationReason,
   CameraStatus,
@@ -91,6 +92,12 @@ function lightObservation(light: LightRuntimeState, payload: Observation): Light
   const mode = external ? 'external_override' : payload.overrideMode;
   const overrideMode = mode === 'auto' || mode === 'forced_on' || mode === 'forced_off' ||
     mode === 'external_override' ? mode : light.overrideMode;
+  const {overrideId, overrideUntil, ...fixture} = light;
+  const same = overrideMode === light.overrideMode &&
+    (payload.overrideId === undefined || payload.overrideId === overrideId);
+  const identity = typeof payload.overrideId === 'string' && /^[\w-]{1,64}$/u.test(payload.overrideId)
+    ? payload.overrideId : same ? overrideId : undefined;
+  const until = isOverrideUntil(payload.overrideUntil) ? payload.overrideUntil : same ? overrideUntil : undefined;
   // Explicit empty, no_active_zone, resume_auto and unrecognized causes clear
   // a previous sightline. A partial report without a cause preserves it.
   const cause = payload.lastReason;
@@ -98,7 +105,9 @@ function lightObservation(light: LightRuntimeState, payload: Observation): Light
     : activationReason(cause) ? cause
       : cause === undefined && overrideMode === light.overrideMode ? light.lastReason : null;
   return {
-    ...light,
+    ...fixture,
+    ...(overrideMode !== 'auto' && identity && {overrideId: identity}),
+    ...(overrideMode !== 'auto' && until !== undefined && {overrideUntil: until}),
     desiredOn: external ? reportedState === 'on'
       : typeof payload.desiredOn === 'boolean' ? payload.desiredOn : light.desiredOn,
     reportedState,
