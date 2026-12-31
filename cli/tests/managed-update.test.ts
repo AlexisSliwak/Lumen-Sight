@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {test, type TestContext} from 'node:test';
@@ -24,7 +24,8 @@ const pkg = (version: string): Package => ({
 const plan: Replacement = {pid: process.pid, product: 'studio', current: pkg(stable), next: pkg(nightly)};
 
 async function fixture(t: TestContext, version = stable, target = nightly) {
-  const directory = await mkdtemp(join(tmpdir(), 'package-runner-'));
+  // macOS temp directories can be aliases. Model an installation at its physical location.
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'package-runner-'));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const file = join(directory, 'download.' + kind);
   const request: RestartRequest = {product: 'studio', pid: process.pid, executable: join(directory, 'copy'), version,
@@ -147,6 +148,12 @@ test('moved, incompatible, and partially updated installations never authorize a
   await writeFile(paths.manifest, JSON.stringify(metadata));
   await writeFile(paths.studioManifest, JSON.stringify({...metadata, name: 'lumensight'}));
   assert.equal(await installedVersion(paths), stable);
+  const original = join(directory, 'original');
+  const alias = join(directory, 'alias');
+  await mkdir(original);
+  await writeFile(join(original, 'app'), data(stable));
+  await symlink(original, alias, 'junction');
+  await assert.rejects(installedVersion({...paths, executable: join(alias, 'app')}), /installed file moved/);
   for (const invalid of [{name: 'other'}, {version: nightly}, {desktopFormat: 100}, {platform: 'other'}, {arch: 'other'}]) {
     await writeFile(paths.manifest, JSON.stringify({...metadata, ...invalid}));
     await assert.rejects(installedVersion(paths));
