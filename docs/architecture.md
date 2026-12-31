@@ -955,6 +955,9 @@ determine whether it contributes an odd number of crossings.
 Compiled spatial queries retain voxel keys and format object IDs only for
 competitive ray hits. Hits carry the original voxel key back to editor picking,
 avoiding a second voxel scan while preserving ignored-object and equal-hit order.
+The world library and its consumers round cell bounds consistently. Fusing a
+multiply and add in just one path can move a face by one representable value,
+so the native build disables that contraction for inline geometry as well.
 A hierarchy of occupied voxel ranges spans chunk boundaries, allowing ray
 queries to skip whole groups of chunks. Large sets of stationary objects
 use the same traversal, partitioned by position because object IDs need not

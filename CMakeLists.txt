@@ -132,6 +132,11 @@ lumen_target(lumen_core)
 add_library(lumen_world src/world.cpp src/voxel_grid.cpp)
 target_link_libraries(lumen_world PUBLIC lumen_core)
 lumen_target(lumen_world)
+# A stored voxel face and the same inline calculation during picking must
+# round identically, including in translation units that consume world.hpp.
+if(NOT MSVC)
+    target_compile_options(lumen_world PUBLIC -ffp-contract=off)
+endif()
 
 add_library(lumen_protocol src/protocol.cpp)
 target_link_libraries(lumen_protocol PUBLIC lumen_world)

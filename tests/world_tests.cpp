@@ -2381,6 +2381,29 @@ void testSpatialVoxelIdentityAndSnapshotParity() {
             "invalid rays must remain non-hits after query compilation");
 }
 
+void testVoxelFacePicking() {
+    // Fusing the grid multiplication with the addition of a cell's width
+    // changes these faces by one representable value, in both directions.
+    for (const int x : {-6, -3, 5, 12}) {
+        const double size = lumen::voxelSize(lumen::PrecisionLevel::Base);
+        const auto key = lumen::addressFor({(x + 0.5) * size, 0, 0}).key;
+        lumen::SpatialWorld world;
+        lumen::VoxelCell cell;
+        cell.occupancy = 1.0F;
+        world.voxels.emplace(key, cell);
+        const lumen::SpatialQuery query(lumen::InMemoryWorldStore(std::move(world)).snapshot());
+        const double face = lumen::voxelBounds(key).max.x;
+        const auto pick = [&](double at) {
+            return query.firstVoxel({at, 0.5 * size, -1}, {0, 0, 1}, 0, 2);
+        };
+        const auto onFace = pick(face);
+        require(onFace && onFace->key == key && onFace->distance == 1.0,
+                "a parallel ray on the published voxel face must hit that cell");
+        require(!pick(std::nextafter(face, std::numeric_limits<double>::infinity())),
+                "a parallel ray just outside the published voxel face must miss");
+    }
+}
+
 void testSpatialChunkBroadPhaseParity() {
     lumen::SpatialWorld world;
     std::uint32_t randomState = 0x7341U;
@@ -4761,6 +4784,7 @@ int main() {
          testCompiledSpatialQueryHitSemantics},
         {"spatial_voxel_identity_and_snapshot_parity",
          testSpatialVoxelIdentityAndSnapshotParity},
+        {"voxel_face_picking", testVoxelFacePicking},
         {"spatial_chunk_broad_phase_parity", testSpatialChunkBroadPhaseParity},
         {"dense_spatial_hierarchy_parity", testDenseSpatialHierarchyParity},
         {"spatial_entity_range_parity", testSpatialEntityRangeParity},

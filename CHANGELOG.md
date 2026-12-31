@@ -91,6 +91,8 @@
 - Publish a managed layout in the background. Later edits stay in your draft.
   Review the writer's active layout after an unconfirmed save. Each window
   uses its own verified project copy.
+- Repeated clicks on a voxel face now select the same cell as the first
+  click, including on Linux ARM64.
 - Vulkan reuses unchanged scenes and uploads compact voxel data. Live zone
   labels and changing overlays take less work on large maps.
 - Studio and phone clients space out reconnection attempts during outages.
