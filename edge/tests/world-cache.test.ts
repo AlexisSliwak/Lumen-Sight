@@ -357,3 +357,43 @@ for (const stage of ['install', 'bundle', 'promote'] as const) {
     assert.deepEqual(await reopened.bundle(digest), content);
   });
 }
+
+for (const target of ['world', 'bundle']) {
+  test(`world cache handles a short Windows reader lock and a persistent lock on the ${target}`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'lumen-cache-reader-'));
+    t.after(() => rmSync(directory, {recursive: true, force: true}));
+    const content = tarArchive([{name: 'manifest.json', content: Buffer.from('{}')}]);
+    const digest = createHash('sha256').update(content).digest('hex');
+    const cache = new WorldCache(directory, {fetchWorld: async () => content});
+    const destination = join(directory, target === 'world' ? digest : digest + '.bundle');
+    const original = filesystem.rename;
+    let persistent = true;
+    let released = false;
+    const rename = t.mock.method(filesystem, 'rename', async (...paths: Parameters<typeof original>) => {
+      if (String(paths[1]) === destination && !released) {
+        if (!persistent) released = true;
+        throw Object.assign(new Error('Synthetic cache reader lock'), {code: persistent ? 'EPERM' : 'EBUSY'});
+      }
+      await original(...paths);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(cache.installContent(digest, content), /Synthetic cache reader lock/u);
+      assert.deepEqual(readdirSync(directory), target === 'world' ? [] : [digest]);
+      assert.equal(await cache.bundle(digest), undefined);
+      persistent = false;
+      let attempt = cache.install('home', digest);
+      if (process.platform !== 'win32') {
+        await assert.rejects(attempt, /Synthetic cache reader lock/u);
+        attempt = cache.install('home', digest);
+      }
+      const installed = await attempt;
+      assert.equal(readFileSync(join(installed, 'manifest.json'), 'utf8'), '{}');
+      assert.deepEqual(await cache.bundle(digest), content);
+      assert.deepEqual(readdirSync(directory).sort(), [digest, digest + '.bundle']);
+    } finally {
+      rename.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}

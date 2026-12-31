@@ -96,6 +96,11 @@ collision behavior.
 - a reconnecting cloud link with sequence resumption and a 20-second
   authenticated heartbeat for the 60-second property lease.
 
+The world cache publishes a validated directory and its source archive
+with separate atomic renames. On Windows, the cache and active-world swap
+retry short sharing conflicts. Persistent locks still fail the operation.
+A retry can reuse an intact directory and finish storing its archive.
+
 The edge starts `lumen_edge_oracle`, a line-oriented native adapter around the
 deterministic core. Adapter-supplied monotonic and elapsed time makes checkpoint
 restore deterministic. Network loss does not stop the current local world,

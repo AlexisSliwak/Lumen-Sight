@@ -6,7 +6,6 @@ import {
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
   writeFile,
 } from 'node:fs/promises';
@@ -16,6 +15,7 @@ import {
   list as listTar,
   type ReadEntry,
 } from 'tar';
+import {renameWorld} from './active-world.js';
 
 export interface WorldDownload {
   fetchWorld(homeId: string): Promise<Uint8Array>;
@@ -159,7 +159,7 @@ export class WorldCache {
         throw new Error('World snapshot archive contains no regular manifest.json.');
       }
       try {
-        await rename(root, target);
+        await renameWorld(root, target);
       } catch (error) {
         const concurrentlyInstalled = await this.cached(digest);
         if (concurrentlyInstalled) {
@@ -209,7 +209,7 @@ export class WorldCache {
     try {
       await writeFile(temporary, content, {mode: 0o600});
       try {
-        await rename(temporary, target);
+        await renameWorld(temporary, target);
       } catch (error) {
         if (!(await this.bundle(digest))) throw error;
       }

@@ -42,13 +42,13 @@ export async function prepareActiveWorld(
   return await prepareWorldReplacement(target, sourcePath);
 }
 
-async function renameWorld(source: string, target: string): Promise<void> {
+export async function renameWorld(source: string, target: string): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
       await rename(source, target);
       return;
     } catch (error) {
-      // Windows readers can briefly lock a newly copied world. Keep the swap atomic.
+      // Windows readers can briefly lock a new world or bundle. Keep publication atomic.
       if (process.platform !== 'win32' || attempt >= 5 || !(error instanceof Error) ||
           !('code' in error) || !['EPERM', 'EACCES', 'EBUSY'].includes(String(error.code))) throw error;
       await delay(10 * 2 ** attempt);
