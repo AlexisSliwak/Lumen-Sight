@@ -8,7 +8,7 @@ RUN pnpm install --frozen-lockfile
 FROM dependencies AS production
 WORKDIR /production
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN --network=none pnpm install --prod --offline --frozen-lockfile
+RUN pnpm install --prod --offline --frozen-lockfile
 
 FROM dependencies AS build
 COPY cli ./cli
