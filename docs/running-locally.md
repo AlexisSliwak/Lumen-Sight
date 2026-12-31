@@ -124,6 +124,12 @@ default docking layout and leave the operator's saved layout intact.
 The desktop test launcher removes each temporary profile once Electron exits,
 when Chromium has released its cache files.
 
+The `native_editor_local_world` test sets `LUMEN_SMOKE_RUNTIME_PENDING` to a
+private marker path for one managed smoke run. The test server creates it
+when the background read arrives. The editor waits up to three seconds for
+that marker before shutting down. The full run still has to finish within
+five seconds without contacting the cloud or opening a WebSocket.
+
 For Vulkan failure cleanup, run a fresh smoke process with
 `LUMEN_VULKAN_SMOKE_FAILURE` set to each of `reset-pool`, `reset-fence`,
 `record-end`, `submit`, `present`, and `present-suboptimal`. These smoke-only injections verify that

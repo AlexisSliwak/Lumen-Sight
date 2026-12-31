@@ -16,6 +16,7 @@ import {createServer as createHttpsServer} from 'node:https';
 import {tmpdir} from 'node:os';
 import {join, relative} from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const [nativeEditor, portableEditor, openssl, tar, dpapi] =
   process.argv.slice(2);
@@ -236,6 +237,9 @@ try {
   let runtimeGets = 0;
   let stallBackgroundRuntime = false;
   let stalledRuntimeResponses = 0;
+  let runtimeDisconnected;
+  let cloudUpgrades = 0;
+  const runtimePending = join(temporary, 'runtime-pending');
   localServer = createHttpsServer(
     {
       cert: readFileSync(certificate),
@@ -253,6 +257,8 @@ try {
         if (stallBackgroundRuntime && runtimeGets === 3) {
           // Initial load reads twice; the worker's read must cancel on shutdown.
           stalledRuntimeResponses += 1;
+          runtimeDisconnected = new Promise((resolve) => response.once('close', () => resolve(true)));
+          writeFileSync(runtimePending, '', {flag: 'wx'});
           return;
         }
         json(response, 200, {
@@ -374,6 +380,7 @@ try {
     json(response, 503, {error: {code: 'cloud_offline'}});
   });
   cloudServer.on('upgrade', (request, socket) => {
+    cloudUpgrades += 1;
     const key = request.headers['sec-websocket-key'];
     if (!quietRecovery || typeof key !== 'string'
         || request.headers.authorization !== 'Bearer native-access-token-123456789'
@@ -526,14 +533,24 @@ try {
   runtimeGets = 0;
   stallBackgroundRuntime = true;
   const cloudBeforeShutdown = cloudRequests;
-  const shutdownStarted = Date.now();
+  const upgradesBeforeShutdown = cloudUpgrades;
+  const shutdownStarted = performance.now();
   const shutdownResult = await runEditor([
     '--home', homeId, '--endpoint', cloudEndpoint, '--smoke-test', '--renderer=portable',
-  ], environment);
+  ], {...environment, LUMEN_SMOKE_RUNTIME_PENDING: runtimePending});
   stallBackgroundRuntime = false;
-  if (shutdownResult.code !== 0 || stalledRuntimeResponses !== 1
-      || Date.now() - shutdownStarted > 5000 || cloudRequests !== cloudBeforeShutdown) {
-    throw new Error('Editor shutdown must cancel the background HTTP read without beginning fallback or upgrade.');
+  // Child exit and socket close can be delivered in either order.
+  const disconnected = runtimeDisconnected && await Promise.race([
+    runtimeDisconnected,
+    delay(Math.max(1, 5000 - (performance.now() - shutdownStarted)), false, {ref: false}),
+  ]);
+  const elapsed = performance.now() - shutdownStarted;
+  const upgrades = cloudUpgrades - upgradesBeforeShutdown;
+  if (shutdownResult.code !== 0 || stalledRuntimeResponses !== 1 || runtimeGets !== 3
+      || !disconnected || elapsed > 5000 || cloudRequests !== cloudBeforeShutdown || upgrades !== 0) {
+    throw new Error('Editor shutdown must cancel the background HTTP read without beginning fallback or upgrade. '
+      + `Elapsed=${Math.round(elapsed)}ms, pending=${stalledRuntimeResponses}, closed=${!!disconnected}, upgrades=${upgrades}. `
+      + describeRun(shutdownResult, undefined, protectedSession));
   }
   if (
     !protectedSession.includes('"version": 2') ||

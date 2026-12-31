@@ -3885,7 +3885,21 @@ public:
             return presented && workspace_->installationHealthy() ? 0 : 6;
         }
         if (commandLine_.smokeTest) {
-            return runSmokeTest() ? 0 : 3;
+            if (!runSmokeTest()) return 3;
+            // The writer fixture must observe the worker's request before we cancel it.
+            const auto pending = environment("LUMEN_SMOKE_RUNTIME_PENDING");
+            if (commandLine_.managedTarget && !pending.empty()) {
+                const auto marker = pathFromUtf8(pending.c_str());
+                const auto deadline = SDL_GetTicks() + 3'000;
+                while (!std::filesystem::exists(marker)) {
+                    if (SDL_GetTicks() >= deadline) {
+                        std::fputs("Background runtime request did not reach the test server\n", stderr);
+                        return 3;
+                    }
+                    SDL_Delay(10);
+                }
+            }
+            return 0;
         }
         if (commandLine_.runtimeSmokeTest) {
             return runRuntimeSmokeTest() ? 0 : 4;
