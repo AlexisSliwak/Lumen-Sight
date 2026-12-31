@@ -263,6 +263,9 @@ It also checks that a higher sampling limit never repeats a video frame.
 To repeat it with a local controller image, run
 `bash scripts/ci/smoke-rtsp.sh IMAGE`. Docker needs the pinned MediaMTX
 image. The test publishes no ports and uses no physical camera.
+If the controller image check fails, **List required package updates** shows
+the package and target version when the report supplies a fix. Check the
+original step for build or service errors. Both architectures must pass.
 The pinned model check reads the project-owned reference images in the
 checkout. Docker excludes the two source image files from its build context.
 The publisher runs [the mobile packaging script](../scripts/ci/package-mobile-source.sh)

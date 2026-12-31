@@ -116,7 +116,8 @@ jobs:
           image: lumensight-edge-smoke:${{ matrix.architecture }}
           artifact-name: lumensight-edge-${{ matrix.architecture }}.spdx.json
           output-file: /tmp/lumensight-edge-${{ matrix.architecture }}.spdx.json
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - id: image_policy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: lumensight-edge-smoke:${{ matrix.architecture }}
           format: sarif
@@ -124,3 +125,14 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      - name: List required package updates
+        if: failure() && steps.image_policy.outcome == 'failure'
+        run: |
+          report="trivy-${{ matrix.architecture }}.sarif"
+          if [[ -s "$report" ]]; then
+            jq -r '.runs[].results[]?.message.text // empty
+              | split("\n")
+              | (.[] | capture("^Package: (?<name>[-a-zA-Z0-9.+_@/]+)$").name) as $package
+              | (.[] | capture("^Fixed Version: (?<version>[-a-zA-Z0-9.:+_~, ]+)$").version) as $version
+              | "Update \($package) to \($version)"' "$report" | sort -u
+          fi
