@@ -604,7 +604,12 @@ Cloud-to-edge commands contain:
 
 The edge records command results and deduplicates retries. Runtime events enter
 the SQLite outbox before transmission. Cloud acknowledgements name exact
-outbox IDs. To bound disk growth during cloud outages, replaceable
+outbox IDs. Consecutive Protobuf readings already waiting on one connection
+can commit together. The coordinator applies them in edge sequence order,
+acknowledges all accepted IDs and publishes one property event per committed
+batch. Command results, local pauses, recovery snapshots and sequence gaps
+separate batches. The property event cursor advances independently of the
+controller outbox sequence. To bound disk growth during cloud outages, replaceable
 `camera_state`, `light_runtime`, `zone_runtime`, and `section_occupancy` events
 are retained within the latest 4,096 event sequences per home. Older telemetry
 is compacted transactionally, including when opening a legacy backlog; event

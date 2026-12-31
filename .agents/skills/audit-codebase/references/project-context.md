@@ -293,6 +293,9 @@ selected-home changes; canonical endpoint binding before token refresh/migration
 or local-edge access; endpoint path/port/IPv6; DPAPI/Keychain and permissions.
 Compare Pending On/On/Pending Off, occupancy uncertainty, actual/desired state,
 stale/error display and read-only state across every supported client.
+Delay a telemetry commit and send consecutive binary readings around a gap,
+local pause and command result. Compare exact outbox acknowledgements with
+the independent property cursor. Count every queued frame toward overload.
 Follow [account impact](../../../../server/account.ts) through transaction
 commit, restart and both clients. Verify revoke across access, refresh and
 live events. Race deletion with another membership or controller change and
@@ -322,6 +325,7 @@ Check request identity, accepted receipts and later readings separately.
 
 **Evidence:** `cli/tests/control-plane.test.ts`, `session-store.test.ts`,
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
+`server/tests/edge-control.test.ts`, `server/tests/socket-work-queue.test.ts`,
 `mobile/__tests__/live.test.ts`, `mobile/__tests__/api.test.ts`,
 native transport/WebSocket integration tests and rollout parity.
 **Owner boundary:** client lane plus contract-owner challenge; regenerate from

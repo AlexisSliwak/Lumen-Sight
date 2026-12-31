@@ -996,10 +996,16 @@ Runtime WebSocket clients resume after an `event_sequence`. The server closes
 connections at 12 minutes to enforce the same reconnect policy on all hosts. A gap or stale resume point forces a complete runtime snapshot.
 Reconnect timers belong to their sockets and are cancelled when a connection
 closes, including connections lost during authentication or subscription setup.
-Per-socket work admits at most 64 pending operations. A slow consumer or an
+Per-socket work admits at most 64 pending operations. Adjacent queued Protobuf
+camera, light, zone and occupancy readings for one controller and property
+can share a commit. Every message counts toward the limit until the commit
+finishes. The first reading starts without a batching delay. A slow consumer or an
 outbound buffer exceeding 16 MiB closes with code 1013; clients reconnect and
 resume or fetch a snapshot. Durable edge-command notifications coalesce while
-repository refresh is in flight. Mobile malformed frames and regressing
+repository refresh is in flight. Routine snapshots skip global command scans.
+A local pause can supersede a command and queue a safety sync, so the reporting
+connection checks its own queue after committing that pause.
+Mobile malformed frames and regressing
 revisions also trigger a fresh snapshot before reconnecting.
 Command dispatch takes one repository-owned projection of the requested edges'
 lease data and matching pending commands. It preserves command order and checks

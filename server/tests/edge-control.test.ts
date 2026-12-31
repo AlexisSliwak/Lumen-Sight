@@ -22,7 +22,7 @@ import {
 } from '../edge-snapshot.js';
 import {managedHomeTemplateBundle} from '../managed-world-template.js';
 import {sha256} from '../security.js';
-import {ControlRepository, MemorySnapshotStore, MemoryStatePersistence} from '../store.js';
+import {ControlRepository, MemoryEventBus, MemorySnapshotStore, MemoryStatePersistence} from '../store.js';
 import {inspectWorldConfiguration} from '../world-configuration.js';
 import {
   authenticated, collectBinaryEdgeEnvelopes, edgeClaimProof, edgeReleaseAttestation, registerOwner,
@@ -45,10 +45,11 @@ async function coordinator(
   t: TestContext,
   persistence = new MemoryStatePersistence(),
   snapshots = new ControlledSnapshots(),
+  eventBus = new MemoryEventBus(),
 ) {
   const repository = new ControlRepository(persistence);
   const app = await createControlPlane({
-    repository, snapshots,
+    repository, snapshots, eventBus,
     config: {
       host: '127.0.0.1', port: 0, publicUrl: 'http://127.0.0.1:8787',
       signingSecret: 'test-signing-secret-with-at-least-32-bytes',
@@ -56,7 +57,7 @@ async function coordinator(
     },
   });
   t.after(async () => app.close());
-  return {app, repository, persistence, snapshots};
+  return {app, repository, persistence, snapshots, eventBus};
 }
 
 /** A minimal valid checksummed assignment in an otherwise empty managed archive. */
@@ -972,6 +973,208 @@ test('signed release resets proof and private bindings, then replacement bootstr
   assert.equal((await f.upload(authoredBundle(), 0, 'old-publication', f.app, peer)).statusCode, 409);
 });
 
+function roomEvent(homeId: string, sequence: number, count = sequence) {
+  return EdgeEnvelope.create({homeId, edgeId: writer.id, sequence, outboxId: 100 + sequence,
+    payload: {$case: 'runtimeEvent', value: {homeId, sequence, kind: 'section_occupancy',
+      payload: {$case: 'occupancy', value: {homeId, sectionId: 'entry', count, name: 'Entry',
+        confidence: SectionOccupancyConfidence.SECTION_OCCUPANCY_CONFIDENCE_CONFIRMED}},
+    }},
+  });
+}
+
+async function acknowledgements(edge: Awaited<ReturnType<typeof connect>>, count: number) {
+  const ids: number[] = [];
+  while (ids.length < count) {
+    const response = (await edge.next()).payload;
+    assert.ok(response?.$case === 'outboxAck' && response.value.outboxIds.length);
+    ids.push(...response.value.outboxIds);
+  }
+  return ids;
+}
+
+// Hold the first save so subsequent frames reach the socket while a commit is in flight.
+function blockCommit(t: TestContext, persistence: MemoryStatePersistence) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const save = persistence.save.bind(persistence);
+  const writes = t.mock.method(persistence, 'save', async (...args: Parameters<typeof save>) => {
+    entered.resolve();
+    await release.promise;
+    return save(...args);
+  });
+  return {entered: entered.promise, resume: release.resolve, writes};
+}
+
+async function received(socket: WebSocket) {
+  const pong = once(socket, 'pong', {signal: AbortSignal.timeout(2_000)});
+  socket.ping();
+  await pong;
+}
+
+test('queued binary telemetry commits once per burst and preserves exact acknowledgements and live cursors',
+  {timeout: 10_000}, async t => {
+    const f = await property(t);
+    const edge = await connect(t, f.app, f.homeId);
+    const start = (await f.read()).event_sequence;
+    const viewer = new WebSocket(`${edge.url}/homes/${f.homeId}/events?after_sequence=${start}`,
+      LIVE_PROTOBUF_SUBPROTOCOL, {headers: authenticated(f.accessToken)});
+    t.after(() => viewer.terminate());
+    const live: ReturnType<typeof decodeLiveEnvelope>[] = [];
+    viewer.on('message', data => {
+      assert.ok(Buffer.isBuffer(data));
+      live.push(decodeLiveEnvelope(data));
+    });
+    await once(viewer, 'message');
+    const gate = blockCommit(t, f.persistence);
+    try {
+      edge.send(roomEvent(f.homeId, 1));
+      await gate.entered;
+      const homeId = f.homeId;
+      edge.send(EdgeEnvelope.create({homeId, edgeId: writer.id, sequence: 2, outboxId: 102,
+        payload: {$case: 'runtimeEvent', value: {homeId, sequence: 2, kind: 'zone_runtime',
+          payload: {$case: 'zone', value: {homeId, zoneId: 'zone-entry',
+            transition: ZoneTransitionState.ZONE_TRANSITION_STATE_ON}},
+        }},
+      }));
+      edge.send(EdgeEnvelope.create({homeId, edgeId: writer.id, sequence: 3, outboxId: 103,
+        payload: {$case: 'runtimeEvent', value: {homeId, sequence: 3, kind: 'light_runtime',
+          payload: {$case: 'light', value: {homeId, lightId: 'selected-light', connected: true,
+            reported: ReportedLightState.REPORTED_LIGHT_STATE_OFF, desiredOn: true,
+            overrideMode: LightOverrideMode.LIGHT_OVERRIDE_MODE_FORCED_ON, overrideId: 'manual-hold'}},
+        }},
+      }));
+      edge.send(EdgeEnvelope.create({homeId, edgeId: writer.id, sequence: 4, outboxId: 104,
+        payload: {$case: 'runtimeEvent', value: {homeId, sequence: 4, kind: 'camera_state',
+          payload: {$case: 'camera', value: {homeId, cameraId: 'camera-1',
+            connection: CameraConnectionState.CAMERA_CONNECTION_STATE_OFFLINE}},
+        }},
+      }));
+      for (let sequence = 5; sequence <= 16; ++sequence) edge.send(roomEvent(homeId, sequence));
+      await received(edge.socket);
+    } finally { gate.resume(); }
+    assert.deepEqual(await acknowledgements(edge, 16), Array.from({length: 16}, (_, i) => i + 101));
+    assert.equal(gate.writes.mock.callCount(), 2, 'one running save and one queued burst');
+    const current = await f.read();
+    assert.equal(current.event_sequence, start + 2);
+    assert.equal(current.occupancy[0]?.count, 16);
+    assert.equal(current.zones[0]?.active, true);
+    assert.equal(current.cameras[0]?.state, 'offline');
+    assert.partialDeepStrictEqual(current.lights[0], {
+      reported_state: 'off', desired_on: true, override_mode: 'forced_on', override_id: 'manual-hold',
+    });
+    const state = f.repository.read(state => state);
+    assert.equal(state.edgeSequences[0]?.lastSequence, 16);
+    assert.deepEqual(state.homes[0]?.events.slice(-2).map(event => [event.sequence, event.payload]),
+      [[start + 1, {source: 'edge', acceptedEvents: 1}], [start + 2, {source: 'edge', acceptedEvents: 15}]]);
+    if (live.length < 3) await once(viewer, 'message', {signal: AbortSignal.timeout(2_000)});
+    assert.deepEqual(live.map(packet => packet.sequence), [start, start + 1, start + 2]);
+    const event = live.at(-1)?.payload;
+    assert.ok(event?.$case === 'runtimeEvent' && event.value.payload?.$case === 'snapshot');
+    assert.equal(event.value.payload.value.occupancy[0]?.count, 16);
+  });
+
+test('telemetry avoids command scans while commands from another coordinator still reach the edge', async t => {
+  const f = await property(t, true);
+  const second = await coordinator(t, f.persistence, f.snapshots, f.eventBus);
+  const edge = await connect(t, f.app, f.homeId);
+  const scans = t.mock.method(f.repository, 'edgeDispatch');
+  edge.send(roomEvent(f.homeId, 1));
+  assert.deepEqual(await acknowledgements(edge, 1), [101]);
+  edge.send(runtimeMessage(f.homeId, 2, 1));
+  assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+  await received(edge.socket);
+  assert.equal(scans.mock.callCount(), 0);
+  const hold = await second.app.inject({method: 'POST', url: f.path + '/lights/selected-light/hold',
+    headers: authenticated(f.accessToken, 'remote-hold'), payload: {
+      mode: 'forced_on', return_to_auto: '15m', expected_config_revision: 1,
+    }});
+  assert.equal(hold.statusCode, 200, hold.body);
+  const command = await edge.command('light.hold');
+  assert.equal(command.idempotencyKey, 'remote-hold');
+  edge.respond(command, true, 1, {completed: true});
+  assert.deepEqual((await committed(f.repository, command.idempotencyKey)).result, {ok: true});
+});
+
+test('a binary burst still counts each pending message toward the socket overload limit',
+  {timeout: 10_000}, async t => {
+    const f = await property(t);
+    const edge = await connect(t, f.app, f.homeId);
+    const gate = blockCommit(t, f.persistence);
+    try {
+      edge.send(roomEvent(f.homeId, 1));
+      await gate.entered;
+      for (let i = 2; i <= 64; ++i) edge.send(roomEvent(f.homeId, i));
+      await received(edge.socket);
+      const closed = once(edge.socket, 'close', {signal: AbortSignal.timeout(2_000)});
+      edge.send(roomEvent(f.homeId, 65));
+      const [code] = await closed;
+      assert.equal(code, 1013);
+    } finally { gate.resume(); }
+    await f.repository.refresh();
+    assert.equal(gate.writes.mock.callCount(), 1);
+    assert.equal(f.repository.read(state => state.edgeSequences[0]?.lastSequence), 1);
+  });
+
+test('queued telemetry keeps valid prefixes across bad readings, gaps and duplicate replay',
+  {timeout: 10_000}, async t => {
+    const f = await property(t);
+    const edge = await connect(t, f.app, f.homeId);
+    const frame = (sequence: number) => roomEvent(f.homeId, sequence);
+    const invalid = frame(4);
+    assert.ok(invalid.payload?.$case === 'runtimeEvent' && invalid.payload.value.payload?.$case === 'occupancy');
+    invalid.payload.value.payload.value.uncertainCount = 5;
+    const gate = blockCommit(t, f.persistence);
+    try {
+      edge.send(frame(1));
+      await gate.entered;
+      edge.send(frame(2));
+      edge.send(frame(3));
+      edge.send(invalid);
+      edge.send(frame(5));
+      await received(edge.socket);
+    } finally { gate.resume(); }
+    assert.deepEqual(await acknowledgements(edge, 3), [101, 102, 103]);
+    const failure = (await edge.next()).payload;
+    assert.ok(failure?.$case === 'error' && failure.value.retryable);
+    const gap = (await edge.next()).payload;
+    assert.ok(gap?.$case === 'resyncRequired');
+    assert.equal(gap.value.expectedSequence, 4);
+    assert.equal((await f.read()).occupancy[0]?.count, 3);
+    edge.send(roomEvent(f.homeId, 3, 100));
+    edge.send(frame(4));
+    edge.send(frame(5));
+    assert.deepEqual(await acknowledgements(edge, 3), [103, 104, 105]);
+    assert.equal((await f.read()).occupancy[0]?.count, 5);
+    assert.equal(f.repository.read(state => state.edgeSequences[0]?.lastSequence), 5);
+  });
+
+test('command results and recovery snapshots remain ordered between queued telemetry frames',
+  {timeout: 10_000}, async t => {
+    const f = await property(t, true);
+    const edge = await connect(t, f.app, f.homeId);
+    const force = await f.post('/lights/selected-light/set', {mode: 'forced_on'}, 'ordered-force');
+    assert.equal(force.statusCode, 200, force.body);
+    const request = await edge.command('light.mode');
+    const gate = blockCommit(t, f.persistence);
+    try {
+      edge.send(roomEvent(f.homeId, 1));
+      await gate.entered;
+      edge.send(roomEvent(f.homeId, 2));
+      edge.respond(request, true, 1, {completed: true});
+      edge.send(roomEvent(f.homeId, 3));
+      edge.send(runtimeMessage(f.homeId, 4, 1));
+      edge.send(roomEvent(f.homeId, 5));
+      await received(edge.socket);
+    } finally { gate.resume(); }
+    assert.deepEqual(await acknowledgements(edge, 3), [101, 102, 103]);
+    assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+    assert.deepEqual(await acknowledgements(edge, 1), [105]);
+    assert.deepEqual(gate.writes.mock.calls.map(({arguments: [state]}) => [
+      state.edgeSequences[0]?.lastSequence, state.edgeCommands[0]?.completedAt !== null,
+    ]), [[1, false], [2, false], [2, true], [3, true], [4, true], [5, true]]);
+    assert.equal((await f.read()).occupancy[0]?.count, 5);
+  });
+
 function runtimeMessage(homeId: string, sequence: number, count: number, label = 'Entry') {
   return EdgeEnvelope.create({homeId, edgeId: writer.id, sequence,
     payload: {$case: 'runtimeSnapshot', value: {
@@ -1516,6 +1719,50 @@ test('a local pause fences a queued activation, stale results and replay until a
   assert.equal(active.config_revision, 4);
   assert.deepEqual(f.repository.read((state) => state.homes[0]?.localPause), {revision: 2, reviewed: true});
 });
+
+for (const source of ['snapshot', 'event'] as const) {
+  test(`a local pause by ${source} between queued telemetry frames dispatches the safety sync`,
+    {timeout: 10_000}, async t => {
+      const f = await property(t);
+      const homeId = f.homeId;
+      const edge = await connect(t, f.app, homeId);
+      assert.equal((await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 1})).statusCode, 200);
+      await edge.command('lifecycle.set');
+      const gate = blockCommit(t, f.persistence);
+      try {
+        edge.send(roomEvent(homeId, 1));
+        await gate.entered;
+        edge.send(roomEvent(homeId, 2));
+        if (source === 'snapshot') {
+          const snapshot = runtimeMessage(homeId, 3, 1);
+          assert.ok(snapshot.payload?.$case === 'runtimeSnapshot');
+          Object.assign(snapshot.payload.value, {configRevision: 2, lifecycleStatus: 'local_pause',
+            appliedLifecycle: HomeLifecycle.HOME_LIFECYCLE_SHADOW, appliedConfigRevision: 2});
+          edge.send(snapshot);
+        } else {
+          edge.send(EdgeEnvelope.create({homeId, edgeId: writer.id, sequence: 3, outboxId: 103,
+            payload: {$case: 'runtimeEvent', value: {homeId, sequence: 3, kind: 'home_lifecycle',
+              payload: {$case: 'adapterPayloadJson', value: Buffer.from(JSON.stringify({
+                origin: 'local', lifecycle: 'shadow', config_revision: 2,
+              }))},
+            }},
+          }));
+        }
+        edge.send(roomEvent(homeId, 4));
+        await received(edge.socket);
+      } finally { gate.resume(); }
+      assert.deepEqual(await acknowledgements(edge, 2), [101, 102]);
+      if (source === 'snapshot') assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+      else assert.deepEqual(await acknowledgements(edge, 1), [103]);
+      const command = await edge.command('home.sync');
+      assert.equal(command.expectedConfigRevision, 3);
+      assert.deepEqual(await acknowledgements(edge, 1), [104]);
+      const paused = await f.read();
+      assert.equal(paused.lifecycle, 'shadow');
+      assert.equal(paused.applied_config_revision, 2);
+      assert.equal(paused.occupancy[0]?.count, 4);
+    });
+}
 
 test('a missing pause event can be recovered by snapshot at the same event cursor', async (t) => {
   const f = await property(t, true);

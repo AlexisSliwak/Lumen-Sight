@@ -36,7 +36,7 @@ import {
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
-import {occupancyCorrectionProblem} from '../shared/occupancy.js';
+import {occupancyCorrectionProblem, occupancyDetails} from '../shared/occupancy.js';
 import {accountOverview, activityPage, removeAccount} from './account.js';
 import {devicePage} from './device-page.js';
 import {fromWire, toWire, toWireJson} from '../shared/wire.js';
@@ -630,6 +630,36 @@ function recordValue(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+interface TelemetryBatch {
+  lastSequence: number;
+  readonly events: unknown[];
+}
+
+// Group only replaceable, typed telemetry. A bad reading must fail on its
+// own so it cannot roll back earlier messages waiting for the same commit.
+function telemetryBatch(
+  envelope: EdgeEnvelope,
+  message: Record<string, unknown>,
+  homeId: string,
+): TelemetryBatch | undefined {
+  if (envelope.homeId !== homeId || envelope.payload?.$case !== 'runtimeEvent' ||
+      !Array.isArray(message.events) || message.events.length !== 1) return;
+  const {kind, payload} = envelope.payload.value;
+  if (kind === 'section_occupancy' && payload?.$case === 'occupancy') {
+    const reading = recordValue(recordValue(message.events[0])?.payload);
+    if (!reading) return;
+    try {
+      occupancyDetails(reading, payload.value.count, reading.confidence === 'confirmed');
+    } catch { return; }
+  } else {
+    const replaceable = (kind === 'light_runtime' && payload?.$case === 'light') ||
+      (kind === 'zone_runtime' && payload?.$case === 'zone') ||
+      (kind === 'camera_state' && payload?.$case === 'camera');
+    if (!replaceable) return;
+  }
+  return {lastSequence: envelope.sequence, events: message.events};
 }
 
 interface VerifiedLightCandidate {
@@ -1725,7 +1755,11 @@ export async function createControlPlane(
       app.log.error({err: error}, 'edge command dispatch failed');
     }
   });
-  const stopCommandDispatch = await eventBus.subscribe(() => commandDispatch.request());
+  const stopCommandDispatch = await eventBus.subscribe(event => {
+    // Ordinary observations never queue commands. A confirmed local pause
+    // is handled on the reporting connection after its transaction commits.
+    if (event.kind !== 'snapshot') commandDispatch.request();
+  });
   const attachEdgeSocket = (
     socket: WebSocket,
     request: FastifyRequest,
@@ -1955,6 +1989,7 @@ export async function createControlPlane(
             accepted,
             event,
             home: working,
+            paused: working.localPause !== original.localPause,
             resyncExpected,
           };
         });
@@ -1962,6 +1997,7 @@ export async function createControlPlane(
           send({type: 'outbox_ack', outboxIds: outcome.acknowledged});
         }
         if (outcome.event) await eventBus.publish(outcome.event);
+        if (outcome.paused) flushEdgeCommands([edgeId]);
         if (outcome.resyncExpected !== undefined) {
           send({
             type: 'resync_required',
@@ -2033,13 +2069,14 @@ export async function createControlPlane(
             },
           );
           replaceHome(state, changed.home);
-          return {...changed, sequence};
+          return {...changed, sequence, paused: current !== original};
         });
         if (outcome.event) {
           sequenceReset = undefined;
           await eventBus.publish(outcome.event);
         }
         send({type: 'runtime_snapshot_ack', homeId, eventSequence: outcome.sequence});
+        if (outcome.event && outcome.paused) flushEdgeCommands([edgeId]);
         return;
       }
       if (message.type === 'command_result') {
@@ -2132,8 +2169,12 @@ export async function createControlPlane(
       }
       sendError('unsupported_message', 'Edge message type is not supported.');
     };
+    let queued: TelemetryBatch | undefined;
     socket.on('message', (raw, isBinary) => {
       if (!isCurrentConnection() || socket.readyState !== socket.OPEN) return;
+      // Any intervening message, even a partial snapshot, ends a batch.
+      const pending = queued;
+      queued = undefined;
       if (isBinary !== (socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL)) {
         sendError('invalid_message', 'Edge message encoding does not match the negotiated protocol.');
         return;
@@ -2154,6 +2195,14 @@ export async function createControlPlane(
           const complete = assembler.accept(envelope);
           if (!complete) return;
           message = edgeEnvelopeToControlMessage(complete, edgeId);
+          const reading = telemetryBatch(complete, message, boundHomeId);
+          if (reading && pending && pending.lastSequence + 1 === reading.lastSequence) {
+            pending.events.push(reading.events[0]);
+            pending.lastSequence = reading.lastSequence;
+            queued = pending;
+          } else {
+            queued = reading;
+          }
         } else {
           const decoded = recordValue(fromWire(JSON.parse(raw.toString()) as unknown));
           if (!decoded) throw new Error('Expected an edge message.');
@@ -2165,15 +2214,18 @@ export async function createControlPlane(
         return;
       }
       if (digest) snapshotInFlight = true;
+      const batch = queued;
       messageQueue.enqueue(async () => {
+        if (queued === batch) queued = undefined;
         try {
           if (isCurrentConnection() && socket.readyState === socket.OPEN) await handle(message, digest);
         } finally {
           if (digest) snapshotInFlight = false;
         }
-      });
+      }, batch);
     });
     socket.on('close', () => {
+      queued = undefined;
       assembler.clear();
       messageQueue.stop();
       if (edgeSockets.get(edgeId) === socket) {

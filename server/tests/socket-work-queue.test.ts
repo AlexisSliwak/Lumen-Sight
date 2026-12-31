@@ -35,3 +35,24 @@ test('socket queue preserves order and releases capacity after failed work', asy
   await setImmediate();
   assert.deepEqual(applied, [1, 2, 3]);
 });
+
+test('only adjacent, waiting groups share work and every slot is released on failure', async () => {
+  const gate = Promise.withResolvers<void>();
+  const applied: number[] = [];
+  let failures = 0;
+  const queue = new SocketWorkQueue(assert.fail, () => { failures += 1; }, 5);
+  const group = {};
+  queue.enqueue(async () => { await gate.promise; applied.push(1); }, group);
+  await setImmediate();
+  queue.enqueue(async () => { applied.push(2); throw new Error('unavailable'); }, group);
+  queue.enqueue(async () => { applied.push(3); }, group);
+  queue.enqueue(async () => { applied.push(4); });
+  queue.enqueue(async () => { applied.push(5); }, group);
+  gate.resolve();
+  await setImmediate();
+  assert.equal(failures, 1);
+  assert.deepEqual(applied, [1, 2, 4, 5]);
+  for (let i = 6; i <= 10; ++i) queue.enqueue(async () => { applied.push(i); });
+  await setImmediate();
+  assert.deepEqual(applied, [1, 2, 4, 5, 6, 7, 8, 9, 10]);
+});
