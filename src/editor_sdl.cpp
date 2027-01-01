@@ -10993,7 +10993,11 @@ private:
             if (!running_ || !publishing_) break;
             if (!beginInteractiveFrame(SDL_GetWindowFlags(window_))) continue;
             drawEditor();
-            if (render()) ++frames;
+            if (render()) {
+                ++frames;
+                // Let the fixture observe progress before it acknowledges the save.
+                if (!flushManagedSmokeResult(std::puts("Managed save frame"))) return false;
+            }
             SDL_Delay(5);
         }
         if (publishing_ || managedWorld_->worldRevision != base + 1 || application_.dirty() || running_) {

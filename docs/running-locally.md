@@ -140,6 +140,10 @@ that an untrusted local controller receives no HTTP requests before cloud
 fallback. It checks that cloud outages leave the session intact and that
 only an HTTP 401 can trigger one renewal and retry of a cloud read.
 An unconfirmed save stays open for review without repeating the upload.
+During a successful save, the test server waits for the editor to present
+one frame during the revision check and two during the upload. Each phase
+must show that progress within two seconds.
+
 On Linux, run `bash scripts/ci/test-editor-writer.sh build/managed/debug`
 with a native build. It creates a temporary desktop and keyring, then
 limits the editor's search path to `secret-tool`. Both the full source

@@ -17,9 +17,12 @@ ln -s "$(command -v secret-tool)" "$profile/bin/secret-tool"
 unset DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS GNOME_KEYRING_CONTROL WAYLAND_DISPLAY
 export SDL_VIDEO_DRIVER=x11 NO_PROXY=localhost,127.0.0.1,::1
 
+# Keep display cleanup in the profile trap. A failing xvfb-run temp cleanup
+# can mask a test failure and exit before stopping the virtual display.
+: > "$profile/Xauthority"
 # Resolve fixture programs before restricting PATH to the native session provider.
 # shellcheck disable=SC2016
-timeout 45s xvfb-run -a dbus-run-session -- bash -euo pipefail -c '
+timeout 45s xvfb-run -a -f "$profile/Xauthority" dbus-run-session -- bash -euo pipefail -c '
   openssl rand -hex 32 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
   export PATH="$HOME/bin"
   exec "$@"

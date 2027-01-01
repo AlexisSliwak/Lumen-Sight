@@ -1,5 +1,7 @@
 import {openQuietStream} from './editor_live_websocket_fixture.mjs';
 import {createHash, randomUUID} from 'node:crypto';
+import {EventEmitter} from 'node:events';
+import {createInterface} from 'node:readline';
 import {isDeepStrictEqual} from 'node:util';
 import {
   closeSync,
@@ -107,6 +109,7 @@ function listen(server) {
 }
 
 // Only record fixture actions and byte counts, never credentials or response data.
+const saveFrames = new EventEmitter();
 let lastRequest;
 let launch = 0;
 function runEditor(scenario, arguments_, environment, output = 'pipe') {
@@ -128,6 +131,11 @@ function runEditor(scenario, arguments_, environment, output = 'pipe') {
         + `stdout ${Buffer.concat(stdout).length} bytes, stderr ${Buffer.concat(stderr).length} bytes.`));
     }, 20_000);
     child.stdout?.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
+    if (child.stdout && arguments_.includes('--managed-save-smoke-test')) {
+      createInterface({input: child.stdout, crlfDelay: Infinity}).on('line', line => {
+        if (line === 'Managed save frame') saveFrames.emit('presented');
+      });
+    }
     child.stderr.on('data', (chunk) => stderr.push(Buffer.from(chunk)));
     child.once('error', (error) => {
       clearTimeout(timeout);
@@ -239,6 +247,23 @@ try {
   let sentVerifiedProject = false;
   let sentReviewedEdit = false;
   let delayPublication = true;
+  let stalledPublication;
+  // Count actual presentations while each request is outstanding. A slow first
+  // software frame can consume most of a fixed network delay on a shared runner.
+  async function holdForFrames(method, minimumMs, required) {
+    const ready = Promise.withResolvers();
+    let count = 0;
+    const presented = () => {
+      if (++count === required) ready.resolve(true);
+    };
+    saveFrames.on('presented', presented);
+    const [responsive] = await Promise.all([
+      Promise.race([ready.promise, delay(2000, false, {ref: false})]),
+      delay(minimumMs),
+    ]);
+    saveFrames.off('presented', presented);
+    if (!responsive) stalledPublication ??= `${method} presented ${count} of ${required} frames in 2 seconds`;
+  }
   let receiptMode = 'valid';
   let metadataReads = 0;
   let metadataRevision = '0';
@@ -311,7 +336,7 @@ try {
         replaceSignIn?.('HEAD');
         lastRequest = 'local world HEAD';
         metadataReads += 1;
-        if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 300));
+        if (delayPublication) await holdForFrames('HEAD', 300, 1);
         response.writeHead(200, {
           etag: '"' + metadataDigest + '"',
           'x-lumen-world-revision': metadataRevision,
@@ -357,7 +382,7 @@ try {
         sentForeignProject ||= committed.includes(foreignId);
         sentVerifiedProject ||= committed.includes(verifiedId);
         sentReviewedEdit ||= committed.includes('writer-check') && committed.includes('reviewed');
-        if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 350));
+        if (delayPublication) await holdForFrames('PUT', 350, 2);
         const digest = createHash('sha256').update(committed).digest('hex');
         if (request.headers['idempotency-key'] !== `editor-world-0-${digest}`) {
           json(response, 400, {error: {code: 'changed_idempotency_key'}});
@@ -581,6 +606,7 @@ try {
   }
   delayPublication = false;
   const rendered = Number(/frames=(\d+)/u.exec(result.stdout)?.[1] ?? '0');
+  if (stalledPublication) throw new Error(`Publisher stopped presenting the UI. ${stalledPublication}.`);
   if (rendered < 3) {
     throw new Error(`Publisher stopped presenting the UI during delayed HEAD and PUT (${rendered} frames).`);
   }
