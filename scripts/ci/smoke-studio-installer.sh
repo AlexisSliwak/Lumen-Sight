@@ -9,9 +9,6 @@ packages=("$PWD"/outputs/desktop/LumenSight-Desktop-*."$kind")
 [[ ${#packages[@]} == 1 ]]
 initial=${packages[0]}
 launcher="$PWD/desktop/tests/run-electron.mjs"
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-if [[ $kind == pkg ]]; then pkgutil --pkgs > "$work/receipts"; fi
 
 select_package() {
   installer=$1
@@ -148,38 +145,73 @@ remove_package() {
   absent
 }
 
+case ${2:-} in ''|--upgrade|--step) ;; *) exit 2 ;; esac
 requested=${LUMEN_RELEASE_TAG:-}
 select_package "$initial"
 [[ -z $requested || $requested == "$LUMEN_RELEASE_TAG" ]]
-absent
-install_package "$installer"
-verify_package
-cp "$work/preferences.json" "$work/expected"
-if [[ ${2:-} == --upgrade ]]; then
-  # Follow the original shortcut through two channel changes and one failed upgrade.
+steps=(install)
+if [[ ${2:-} == --upgrade || ( ${2:-} == --step && ${VERIFY_UPGRADES:-} == true ) ]]; then
+  [[ $title == LumenSight ]]
   original_root=$root
   original_shortcut=${menu:-$app}
-  [[ $title == LumenSight ]]
   previews=("$PWD"/outputs/upgrade/LumenSight-Desktop-"$version"-nightly.*."$kind")
   [[ ${#previews[@]} == 2 ]]
-  select_package "${previews[0]}"
-  [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
-  install_package "$installer" downgrade
-  verify_package
-  head -c 128 "${previews[1]}" > "$work/interrupted.$kind"
-  if install_package "$work/interrupted.$kind"; then
-    echo 'An incomplete package was accepted.' >&2
-    exit 1
-  fi
-  verify_package
-  cmp "$work/expected" "$work/preferences.json"
-  select_package "${previews[1]}"
-  install_package "$installer"
-  verify_package
-  select_package "$initial"
-  [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
-  install_package "$installer"
-  verify_package
+  steps+=(nightly reject advance restore)
 fi
-remove_package
-cmp "$work/expected" "$work/preferences.json"
+steps+=(remove)
+
+# Windows uses separate Actions steps so a lost host leaves a checkpoint.
+# Require the same sequence and profile as the single-process test.
+if [[ ${2:-} == --step ]]; then
+  [[ $kind == msi && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+  work="$PWD/outputs/studio-smoke"
+  if [[ ${3:?Missing installation step} == install ]]; then
+    mkdir "$work"
+    printf '%s\n' "${steps[@]}" > "$work/remaining"
+  fi
+  read -r expected < "$work/remaining"
+  [[ $3 == "$expected" ]] || { echo "Expected $expected before $3." >&2; exit 1; }
+  steps=("$3")
+else
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  if [[ $kind == pkg ]]; then pkgutil --pkgs > "$work/receipts"; fi
+fi
+
+for step in "${steps[@]}"; do
+  case "$step" in
+    install)
+      absent
+      install_package "$installer"
+      verify_package
+      cp "$work/preferences.json" "$work/expected"
+      ;;
+    nightly|reject)
+      select_package "${previews[0]}"
+      [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
+      if [[ $step == nightly ]]; then
+        install_package "$installer" downgrade
+      else
+        head -c 128 "${previews[1]}" > "$work/interrupted.$kind"
+        if install_package "$work/interrupted.$kind"; then
+          echo 'An incomplete package was accepted.' >&2
+          exit 1
+        fi
+      fi
+      verify_package
+      ;;
+    advance|restore)
+      if [[ $step == advance ]]; then select_package "${previews[1]}"; else select_package "$initial"; fi
+      [[ $root == "$original_root" && ${menu:-$app} == "$original_shortcut" ]]
+      install_package "$installer"
+      verify_package
+      ;;
+    remove) remove_package ;;
+    *) exit 2 ;;
+  esac
+  cmp "$work/expected" "$work/preferences.json"
+done
+if [[ ${2:-} == --step ]]; then
+  tail -n +2 "$work/remaining" > "$work/next"
+  mv "$work/next" "$work/remaining"
+fi

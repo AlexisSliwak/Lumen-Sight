@@ -218,8 +218,11 @@ The **Installed Windows apps** jobs download the exact packages from the same
 run onto clean machines. They install the standalone editor, test Studio,
 then verify that removing Studio leaves the editor usable before removing
 it too. Both jobs must pass before the update feed or release can publish.
-If a hosted runner loses contact, rerun the affected install job to reuse
-the same packages. The test Nightlies expire after one day.
+Each install, channel change, damaged upgrade and removal has its own
+Actions step. All steps share the same test preferences. If a hosted runner
+loses contact, check the last completed step and rerun the affected job.
+The new machine starts at the first step with the same packages. The test
+Nightlies expire after one day.
 The Windows job in **Light Engine CI** also exercises changes of the standalone
 editor’s bundled Node runtime. Keep installation tests off operator machines.
 

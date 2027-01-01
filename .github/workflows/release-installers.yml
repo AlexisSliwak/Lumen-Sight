@@ -305,6 +305,7 @@ jobs:
   windows-installers:
     name: Installed Windows apps / ${{ matrix.arch }}
     needs: [metadata, native-installers]
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -341,12 +342,32 @@ jobs:
       - name: Install and test the standalone editor
         timeout-minutes: 5
         run: bash scripts/ci/smoke-installer.sh msi
-      - name: Install, launch and remove the full studio
-        timeout-minutes: 12
-        run: bash scripts/ci/smoke-studio-installer.sh msi "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
+      - name: Install and launch Studio
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step install
+      - name: Switch to the first Nightly at the same shortcut
+        if: env.VERIFY_UPGRADES == 'true'
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step nightly
+      - name: Reject a damaged upgrade and relaunch the working version
+        if: env.VERIFY_UPGRADES == 'true'
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step reject
+      - name: Install and launch the second Nightly
+        if: env.VERIFY_UPGRADES == 'true'
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step advance
+      - name: Return to Stable at the original shortcut
+        if: env.VERIFY_UPGRADES == 'true'
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step restore
+      - name: Remove Studio and check the saved preferences
+        timeout-minutes: 4
+        run: bash scripts/ci/smoke-studio-installer.sh msi --step remove
       - name: Verify the standalone editor survived Studio removal, then uninstall it
         timeout-minutes: 5
         run: |
+          [[ -f outputs/studio-smoke/remaining && ! -s outputs/studio-smoke/remaining ]]
           root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/Lumen"
           "$root/runtime/node.exe" "$PWD/scripts/check-installation.mjs" "$root" "$LUMEN_RELEASE_VERSION"
           MSYS2_ARG_CONV_EXCL='*' msiexec.exe /x "$(cygpath -aw "$INSTALLER")" /qn /norestart
