@@ -84,10 +84,11 @@ function json(response, status, value) {
   response.end(content);
 }
 
-function listen(server, host = '127.0.0.1') {
+function listen(server) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, host, () => {
+    // Use the same hostname as the editor so a second address family is not required.
+    server.listen(0, 'localhost', () => {
       server.off('error', reject);
       const address = server.address();
       if (!address || typeof address === 'string') {
@@ -99,7 +100,13 @@ function listen(server, host = '127.0.0.1') {
   });
 }
 
-function runEditor(arguments_, environment, output = 'pipe') {
+// Only record fixture actions and byte counts, never credentials or response data.
+let lastRequest;
+let launch = 0;
+function runEditor(scenario, arguments_, environment, output = 'pipe') {
+  const label = `Launch ${++launch} (${scenario})`;
+  console.log(label);
+  lastRequest = 'none';
   return new Promise((resolve, reject) => {
     const child = spawn(nativeEditor, arguments_, {
       env: environment,
@@ -109,8 +116,10 @@ function runEditor(arguments_, environment, output = 'pipe') {
     const stdout = [];
     const stderr = [];
     const timeout = setTimeout(() => {
+      const state = child.exitCode === null ? 'running' : `exited ${child.exitCode}, waiting for pipes`;
       child.kill('SIGKILL');
-      reject(new Error('Native editor local-world smoke timed out.'));
+      reject(new Error(`${label} timed out after 20 seconds. Process ${state}, last request ${lastRequest}, `
+        + `stdout ${Buffer.concat(stdout).length} bytes, stderr ${Buffer.concat(stderr).length} bytes.`));
     }, 20_000);
     child.stdout?.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
     child.stderr.on('data', (chunk) => stderr.push(Buffer.from(chunk)));
@@ -255,6 +264,7 @@ try {
       const runtimePath = `/api/v2/homes/${homeId}/runtime`;
       const worldPath = `/api/v2/homes/${homeId}/world`;
       if (request.method === 'GET' && request.url === runtimePath) {
+        lastRequest = 'local runtime';
         runtimeGets += 1;
         if (stallBackgroundRuntime && runtimeGets === 3) {
           // Initial load reads twice; the worker's read must cancel on shutdown.
@@ -283,12 +293,14 @@ try {
         return;
       }
       if (request.method === 'GET' && request.url === `/api/v2/homes/${homeId}/sight`) {
+        lastRequest = 'local sight';
         sightGets += 1;
         json(response, 200, {home_id: homeId, world_revision: 0, age_ms: 0, zones: []});
         return;
       }
       if (request.method === 'HEAD' && request.url === worldPath) {
         replaceSignIn?.('HEAD');
+        lastRequest = 'local world HEAD';
         metadataReads += 1;
         if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 300));
         response.writeHead(200, {
@@ -300,6 +312,7 @@ try {
       }
       if (request.method === 'GET' && request.url === worldPath) {
         replaceSignIn?.('GET');
+        lastRequest = 'local world GET';
         localGets += 1;
         response.writeHead(200, {
           'content-type': 'application/octet-stream',
@@ -311,6 +324,7 @@ try {
         return;
       }
       if (request.method === 'PUT' && request.url === worldPath) {
+        lastRequest = 'local world PUT';
         localPuts += 1;
         if (
           typeof request.headers['idempotency-key'] !== 'string' ||
@@ -353,9 +367,10 @@ try {
   let localRequests = 0;
   localServer.on('connection', () => { localConnections += 1; });
   localServer.on('request', () => { localRequests += 1; });
-  const localPort = await listen(localServer, 'localhost');
+  const localPort = await listen(localServer);
 
   cloudServer = createHttpServer((request, response) => {
+    lastRequest = request.url === '/api/v2/auth/refresh' ? 'cloud refresh' : 'cloud API';
     cloudRequests += 1;
     if (quietRecovery && request.url === '/api/v2/homes/' + homeId + '/runtime') {
       json(response, 200, {home_id: homeId, event_sequence: 7, world_revision: 0,
@@ -385,6 +400,7 @@ try {
     json(response, 503, {error: {code: 'cloud_offline'}});
   });
   cloudServer.on('upgrade', (request, socket) => {
+    lastRequest = 'stream upgrade';
     cloudUpgrades += 1;
     const key = request.headers['sec-websocket-key'];
     if (!quietRecovery || typeof key !== 'string'
@@ -458,7 +474,7 @@ try {
     [`${cloudEndpoint}/other`, '--graphics-info'],
     [`${cloudEndpoint}/other`, '--smoke-test'],
   ]) {
-    const mismatch = await runEditor([
+    const mismatch = await runEditor(`mismatched endpoint, ${mode}`, [
       '--home', homeId, '--endpoint', endpoint, mode, '--renderer=portable',
     ], environment);
     const expected = 'another control-plane endpoint';
@@ -471,7 +487,7 @@ try {
   }
 
   // The controller's temporary CA is trusted only by the runs that opt into it.
-  const untrusted = await runEditor([
+  const untrusted = await runEditor('untrusted controller', [
     '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
   ], {...environment, CURL_CA_BUNDLE: '', SSL_CERT_FILE: ''});
   if (untrusted.code !== 2 || localConnections === 0 || localRequests !== 0
@@ -481,6 +497,7 @@ try {
   }
 
   const result = await runEditor(
+    'publish reviewed edit',
     [
       '--home',
       homeId,
@@ -518,7 +535,7 @@ try {
     metadataDigest = digest;
     const previousReads = metadataReads;
     const priorSession = readFileSync(sessionPath, 'utf8');
-    const stale = await runEditor([
+    const stale = await runEditor('stale writer', [
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
@@ -533,7 +550,7 @@ try {
   for (const mode of ['dropped', 'different']) {
     receiptMode = mode;
     const priorPuts = localPuts;
-    const unconfirmed = await runEditor([
+    const unconfirmed = await runEditor(`${mode} receipt`, [
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
@@ -551,7 +568,7 @@ try {
   const cloudBeforeShutdown = cloudRequests;
   const upgradesBeforeShutdown = cloudUpgrades;
   const shutdownStarted = performance.now();
-  const shutdownResult = await runEditor([
+  const shutdownResult = await runEditor('pending read during shutdown', [
     '--home', homeId, '--endpoint', cloudEndpoint, '--smoke-test', '--renderer=portable',
   ], {...environment, LUMEN_SMOKE_RUNTIME_PENDING: runtimePending});
   stallBackgroundRuntime = false;
@@ -577,7 +594,7 @@ try {
   }
   async function runQuietStream(mode, output) {
     resumeCursors.length = 0;
-    const run = await runEditor([
+    const run = await runEditor(output === undefined ? mode : 'read-only output', [
       '--home', homeId, '--endpoint', cloudEndpoint, mode, '--renderer=portable',
     ], environment, output);
     if (!resumeCursors.length || resumeCursors.some(cursor => cursor !== '7')) {
@@ -619,7 +636,7 @@ try {
       writeFileSync(sessionPath, JSON.stringify(next), {mode: 0o600});
       replaced = true;
     };
-    const stale = await runEditor([
+    const stale = await runEditor(`account replaced during ${phase}`, [
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
@@ -638,7 +655,7 @@ try {
   };
   writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
   oversizedRuntime = true;
-  const oversized = await runEditor([
+  const oversized = await runEditor('oversized cloud response', [
     '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
   ], environment);
   oversizedRuntime = false;
@@ -655,7 +672,7 @@ try {
     writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
     refreshReplacement = replacement;
     const previousResponses = refreshResponses;
-    const failedRuntime = await runEditor([
+    const failedRuntime = await runEditor('refresh during session replacement', [
       '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
     ], environment);
     if (failedRuntime.code !== 2 || refreshResponses !== previousResponses + 1) {

@@ -114,7 +114,12 @@ configures a fresh build using the new source path.
 
 Run renderer diagnostics with the built `lumen_editor_native` executable.
 Diagnostics and smoke tests report errors to stderr without waiting for a
-dialog. The `--graphics-info` flag reports the device. Using
+dialog. The `--graphics-info` flag reports the device or the active SDL
+driver. The portable backend uses CPU geometry but lets SDL select its
+presentation driver. To avoid an unavailable graphics driver, set
+`LUMEN_FORCE_SOFTWARE_RENDERER=1` for the process. This selects the portable
+backend and SDL's software driver even if `SDL_RENDER_DRIVER` requests
+another driver. It leaves the saved graphics preference unchanged. Using
 `--smoke-test --renderer=portable`
 or `--smoke-test --renderer=vulkan` exercises presentation. Both smoke modes
 check software triangle coverage for transparent shared edges. Vulkan requires

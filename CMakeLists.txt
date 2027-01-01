@@ -754,6 +754,19 @@ if(BUILD_TESTING)
         SUITE smoke
         DISPLAY "Portable editor startup"
         COMMAND lumen_editor --snapshot)
+    if(TARGET lumen_editor_native)
+        lumen_register_test(
+            NAME native_editor_software_override
+            SUITE editor
+            DISPLAY "Forced software rendering with an unavailable SDL preference"
+            COMMAND lumen_editor_native --graphics-info --renderer=portable)
+        set_tests_properties(
+            native_editor_software_override
+            PROPERTIES
+                ENVIRONMENT
+                    "LUMEN_FORCE_SOFTWARE_RENDERER=1;SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=unavailable-test-driver"
+                TIMEOUT 15)
+    endif()
     if(WIN32 AND TARGET lumen_editor_native)
         lumen_register_test(
             NAME native_editor_runtime_smoke

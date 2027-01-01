@@ -4219,7 +4219,10 @@ private:
                 stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
             return false;
         }
-        sdlRenderer_ = SDL_CreateRenderer(window_, nullptr);
+        // The portable rasterizer can still use a GPU for SDL presentation.
+        const auto* driver = lumen::forceSoftwareRendererFromEnvironment()
+            ? SDL_SOFTWARE_RENDERER : nullptr;
+        sdlRenderer_ = SDL_CreateRenderer(window_, driver);
         if (!sdlRenderer_) {
             std::fprintf(
                 stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
@@ -11104,6 +11107,9 @@ private:
         }
 #endif
         std::puts("Renderer: Portable SDL\nGPU: not required");
+        if (const auto* driver = SDL_GetRendererName(sdlRenderer_)) {
+            std::printf("SDL driver: %s\n", driver);
+        }
     }
 
     [[nodiscard]] static bool flushManagedSmokeResult(int written) {

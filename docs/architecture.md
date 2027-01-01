@@ -1229,6 +1229,10 @@ The current-space vertex solver reuses a positions buffer and scalar transform
 while correcting the bounds-derived pivot. Residual evaluations do not copy
 mesh topology or entity metadata; arithmetic, convergence checks, and final
 target verification remain unchanged.
+The portable rasterizer lets SDL select the presentation driver. Setting
+`LUMEN_FORCE_SOFTWARE_RENDERER=1` bypasses Vulkan and requests the SDL
+software driver explicitly. It leaves the saved renderer choice unchanged.
+
 Both renderer backends consume camera-relative scene geometry. Edited simple
 concave mesh faces are triangulated within their authored contour, and shared
 triangle edges contribute opacity once in the portable rasterizer. The
