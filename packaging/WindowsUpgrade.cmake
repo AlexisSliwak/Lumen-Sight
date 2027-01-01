@@ -1,6 +1,9 @@
 # MSI costs files before removing the previous product. An older private
 # runtime must still be copied when an operator switches channels.
 set(CPACK_WIX_PROPERTY_REINSTALLMODE "amus")
+# /norestart only covers the computer. Detect locked files without asking
+# Restart Manager to close another application on the operator's behalf.
+set(CPACK_WIX_PROPERTY_MSIRESTARTMANAGERCONTROL "DisableShutdown")
 # CMake 3.30+ keeps the Candle template separately from the WiX 4 one.
 if(CMAKE_VERSION VERSION_LESS 3.30)
     file(READ "${CMAKE_ROOT}/Modules/Internal/CPack/WIX.template.in" wix)

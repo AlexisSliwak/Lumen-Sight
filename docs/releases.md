@@ -105,8 +105,11 @@ transfers and verified installers intact.
 5. Confirm when you’re ready. The updater starts after confirmation and
    checks the installation again. Approve the system prompt if asked.
    Windows uses Windows Installer, macOS uses Installer and Linux uses `pkexec` with
-   `dpkg` or `rpm`. Keep OS protections enabled. After replacement the
-   updater checks startup in a temporary profile and reopens the same path.
+   `dpkg` or `rpm`. Keep OS protections enabled. If Windows reports files
+   in use, save your work and close the listed apps before retrying. The
+   Studio and editor packages ask Windows to detect file locks without
+   automatically closing those apps. After replacement the updater checks
+   startup in a temporary profile and reopens the same path.
    If startup fails, it tries to restore the original version. The system may
    ask for approval again. Check the running version and result on return.
    The startup check works with a locked keyring. On Debian the updater also

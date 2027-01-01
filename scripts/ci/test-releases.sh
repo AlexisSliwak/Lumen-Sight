@@ -189,6 +189,7 @@ for arch in x64 arm64; do
     > "configure-win-$arch.log"
   config="win-$arch/CPackConfig.cmake"
   grep -Fxq 'set(CPACK_WIX_ROOT_FOLDER_ID "ProgramFiles64Folder")' "$config"
+  grep -Fxq 'set(CPACK_WIX_PROPERTY_MSIRESTARTMANAGERCONTROL "DisableShutdown")' "$config"
   grep -Fxq "set(CPACK_PACKAGE_INSTALL_DIRECTORY \"LumenSight/LumenSight Studio $arch\")" "$config"
   guid=F5EAB8C0-E5D8-4A95-8B10-BFCCB4FCA85E
   if [[ $arch == arm64 ]]; then guid=D60432AF-C45F-431B-B670-3D4B088F9402; fi
