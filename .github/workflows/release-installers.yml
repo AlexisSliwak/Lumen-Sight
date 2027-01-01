@@ -240,6 +240,7 @@ jobs:
           xcrun notarytool submit "$installer" --keychain-profile lumen-ci --wait
           xcrun stapler staple "$installer"
       - name: Install and test the desktop and renderer
+        if: matrix.kind != 'msi'
         run: bash scripts/ci/smoke-installer.sh "${{ matrix.kind }}"
       - name: Package and exercise the extracted Electron studio
         timeout-minutes: 12
@@ -274,13 +275,14 @@ jobs:
             find outputs -type f -name wix.log -print -exec tail -n 50 {} \;
           fi
       - name: Install, launch and remove the full studio
+        if: matrix.kind != 'msi'
         timeout-minutes: 12
         run: bash scripts/ci/smoke-studio-installer.sh "${{ matrix.kind }}" "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.VERIFY_UPGRADES == 'true' && matrix.kind == 'deb'
+        if: env.VERIFY_UPGRADES == 'true' && (matrix.kind == 'deb' || matrix.kind == 'msi')
         with:
-          name: verification-linux-${{ matrix.arch }}
-          path: outputs/fixtures/*.tar.gz
+          name: verification-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ matrix.kind == 'msi' && 'outputs/upgrade/*.msi' || 'outputs/fixtures/*.tar.gz' }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -297,6 +299,58 @@ jobs:
           path: ${{ env.INSTALLER }}
           if-no-files-found: error
           retention-days: 7
+
+  # Keep the exact MSI builds when a hosted runner disconnects during an
+  # upgrade. Each retry starts on a clean machine with the same artifacts.
+  windows-installers:
+    name: Installed Windows apps / ${{ matrix.arch }}
+    needs: [metadata, native-installers]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+      LUMEN_RELEASE_TAG: ${{ inputs.release_tag }}
+      INSTALLER: outputs/editor/LumenSight-${{ needs.metadata.outputs.version }}-win32-${{ matrix.arch }}.msi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-win32-${{ matrix.arch }}-msi
+          path: outputs/editor
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-win32-${{ matrix.arch }}
+          path: outputs/desktop
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.VERIFY_UPGRADES == 'true'
+        with:
+          name: verification-win32-${{ matrix.arch }}
+          path: outputs/upgrade
+      - name: Install and test the standalone editor
+        timeout-minutes: 5
+        run: bash scripts/ci/smoke-installer.sh msi
+      - name: Install, launch and remove the full studio
+        timeout-minutes: 12
+        run: bash scripts/ci/smoke-studio-installer.sh msi "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
+      - name: Verify the standalone editor survived Studio removal, then uninstall it
+        timeout-minutes: 5
+        run: |
+          root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/Lumen"
+          "$root/runtime/node.exe" "$PWD/scripts/check-installation.mjs" "$root" "$LUMEN_RELEASE_VERSION"
+          MSYS2_ARG_CONV_EXCL='*' msiexec.exe /x "$(cygpath -aw "$INSTALLER")" /qn /norestart
+          [[ ! -e "$root" ]]
 
   studio-rpm:
     name: Full studio RPM / ${{ matrix.arch }}
@@ -444,7 +498,7 @@ jobs:
 
   update-feed:
     name: Assemble local update feed
-    needs: [metadata, native-installers, rpm-installers]
+    needs: [metadata, native-installers, windows-installers, rpm-installers]
     runs-on: ubuntu-latest
     env:
       LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}

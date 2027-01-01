@@ -214,6 +214,12 @@ data while keeping the application profile isolated.
 Each installed Studio bundle must pass a separate Keychain round trip.
 Windows jobs expose the WiX 3 compiler and linker to CPack after installation.
 Both Windows architectures install Studio under 64-bit Program Files.
+The **Installed Windows apps** jobs download the exact packages from the same
+run onto clean machines. They install the standalone editor, test Studio,
+then verify that removing Studio leaves the editor usable before removing
+it too. Both jobs must pass before the update feed or release can publish.
+If a hosted runner loses contact, rerun the affected install job to reuse
+the same packages. The test Nightlies expire after one day.
 The Windows job in **Light Engine CI** also exercises changes of the standalone
 editor’s bundled Node runtime. Keep installation tests off operator machines.
 
