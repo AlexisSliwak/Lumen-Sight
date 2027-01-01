@@ -250,13 +250,19 @@ Windows and macOS run the
 service tests with their native credential providers in both branch CI
 and release packaging. The root suite limits each test to one minute,
 and the platform service step fails after eight minutes if a process hangs.
-Archive and installed Studio checks each have a twelve-minute limit. The
-Windows archive check briefly retries removal after Studio exits. A file
-that stays locked still fails the check.
+Archive checks and installed Studio checks on macOS and Linux have a
+twelve-minute limit. Each **Installed Windows apps** job has fifteen
+minutes total, with four minutes per Studio step and five per editor
+step. The Windows archive check briefly retries removal after Studio
+exits. A file that stays locked still fails the check.
 
 1. Match the version and package manager in all six manifests. Update the
    corresponding heading in [the changelog](../CHANGELOG.md), retain the
    frozen lockfiles and review the [upgrade path](deployment.md#coordinator-upgrades).
+   Put upgrade instructions near the top of the release notes. Studio saves
+   up to 8,000 characters of displayed notes when someone chooses **Later**.
+   The [update test](../cli/tests/studio-updates.test.ts) reopens the current
+   notes offline and checks that the full text survived.
 2. Run `bash scripts/verify.sh` and `pnpm run test:e2e:rollout` from the root.
    Review the staged diff, commit and push. Confirm branch checks complete.
 3. Select **Actions → Release LumenSight → Run workflow** on the current

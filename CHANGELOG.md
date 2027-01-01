@@ -2,197 +2,125 @@
 
 ## 0.9.0
 
-### LumenSight Studio
+### Start here
 
-- Find exact IDs across large properties, pin live readings and filter zone
-  activity and fixture history. Open the relevant camera or occupancy section
-  from Overview. Create a property directly in a reviewed household.
-- Edit individual calibration coordinates, undo marker changes and revert
-  single zone assignments. Compare how moving, changing eye height or
-  adjusting a counter affects a sightline in Light study.
-- Pin a service check, compare later results and review recent update
-  attempts. Open troubleshooting from an offline checklist and return to
-  the same instruction.
+- Install LumenSight Studio for the workspace, model editor and offline
+  operator guide. The standalone editor is also available separately.
+- Try Light study without an account or hardware. Move the observer, change
+  eye height or raise a partition. Compare sightlines, undo an experiment
+  and see how a late return to view affects the desk light.
+- New properties start empty. Select your Home Assistant lights, confirm
+  their zones and check camera coverage in Shadow before enabling automation.
+  The controller keeps working locally during coordinator outages.
+- Create properties in a reviewed household and pair each controller with
+  the intended property. Check readiness before switching to active lighting.
 
-- Trace a zone to its lights and a light to its zones from Overview. Review
-  changes across filtered assignments and keep links with missing readings.
-- Add another Home Assistant light from the fixture receipt. Reposition a
-  calibration marker on a local still without retyping its measurements.
-- Open an already added light directly from the picker. Review the selection
-  again after a controller change. A stale confirmation can no longer
-  replace another operator's newer light mode.
-- Compare an on-time and late return to view in Light study. Inspect new
-  requests alongside the final desk light state.
-- Find objects by linked IDs, isolate a selection or preview up to 32 spaced
-  copies of a shape. Undo the copies together.
-- Compare settings with defaults, restore individual choices and work
-  through service checks without losing your place. Save exact setup steps
-  and download runnable examples in the offline guide.
-- Use the new Electron workspace to set up a property, study an example
-  sightline without an account and open the model editor. Search for views,
-  properties, fixtures, zones, cameras and occupancy sections with Ctrl+K or ⌘K.
-- Press Ctrl+F or ⌘F to filter lists. Find manual and external overrides,
-  review hidden zone selections, and open a camera or light from a failed
-  readiness check. Session history identifies which lights changed.
-- Drag the observer in Light study, pin a comparison and undo experiments.
-  Frame a selection or a collection in the editor, return to the previous
-  view and step between keyframes. Bookmark an exact topic in the guide.
-- Find settings by keyboard. Switch between service checks while they run,
-  filter services that need attention and review recent operations.
-- Choose Live status to filter problem readings and save a private snapshot.
-  Sign in through your own browser or recover a damaged local login. Ending
-  a session also closes its open views on the coordinator.
-- Try a sample walk in the editor’s local demo. Use Cutaway to select objects
-  behind walls without changing how lighting responds. Follow the offline
-  guide’s examples and return to your saved setup steps.
-- Inspect the eye position, ray, obstruction and activation volume in plan
-  or elevation. Select a fixture to compare automatic demand, operator override
-  and the last state reported by Home Assistant.
-- Manage the private Docker Compose stack or connect an existing Railway
-  environment. The Linux controller stays at the property and keeps lighting
-  working during coordinator outages.
-- The private stack now uses Silo for object storage. Before upgrading an
-  existing MinIO volume, follow the [backup steps](docs/deployment.md).
-- Pair controllers with a specific property. Review readiness and requested
-  versus applied modes before activating. Use the protected local pause if
-  the coordinator is unreachable.
-- Studio and the phone ask once at launch about automatic GitHub checks.
-  Opt in to see available Stable or Nightly releases from the main screen
-  at launch and during use. Manual checks and alerts remain independent.
-  Read release notes in the app. Studio and the standalone editor can
-  download updates with separate permission. Choose **Later** to keep the
-  verified package or **Update and Restart** to switch at the same shortcut.
-  Both check startup and attempt recovery if the new version fails.
-  Both channels include installers, the offline guide and phone source.
-  Publisher-signed direct Android builds can download and verify an update
-  in the app, then ask Android to confirm installation.
-- Export, import and reset preferences without removing personal data.
-  Studio, Light study and the model editor restore window placement.
-- Review sessions, sign out another device, export personal data and review
-  account deletion on desktop and phone. Owners can invite a successor
-  without leaving a shared property or paired controller unattended.
-- Restart an interrupted authenticator enrollment. After verification, replace
-  an authenticator using the current password, an existing factor or spare
-  recovery code and proof from the new authenticator. Review the result
-  after a connection drop.
-- Find surfaces, fixtures, cameras, zones and sections in the model editor.
-  Use Save As to keep a separate local copy. A stale window can no longer
-  overwrite a changed project. Undo restores object visibility and collections.
-- Review a light override before sending it. A successful request stays
-  visible even if refreshing the property fails. Retrying an uncertain count
-  correction or invitation reuses its original request.
-- Match a phone by its device fingerprint and revoke local controller access
-  separately from signing it out. Keep encrypted passes when forgetting a pairing.
-- Concurrent Studio and model editor session writes now retry temporary
-  Windows file sharing conflicts without repeating an account change.
-- Large layouts share unchanged geometry across undo and redo. Saving,
-  checkpointing and publishing reuse the last encoding of an unchanged map.
-  Recover an interrupted draft with this editor before opening it in an older version.
-- Publish a managed layout in the background. Later edits stay in your draft.
-  Review the writer's active layout after an unconfirmed save. Each window
-  uses its own verified project copy.
-- Repeated clicks on a voxel face now select the same cell as the first
-  click, including on Linux ARM64.
-- Vulkan reuses unchanged scenes and uploads compact voxel data. Live zone
-  labels and changing overlays take less work on large maps.
-- Studio and phone clients space out reconnection attempts during outages.
-  Manual upload retries remain available while map frames are queued.
+### Before upgrading an existing deployment
 
-### Lighting and mapping
+- Save your work and recover interrupted drafts in this editor before
+  opening a project in an older version.
+- Follow the coordinator upgrade instructions in the deployment guide.
+  Drain commands, stop every coordinator and back up PostgreSQL, object
+  storage, controller volumes and keys together. Verify a restore, run the
+  migration once and start matching replicas. Older writers cannot use
+  the migrated database. Controllers can keep their last confirmed settings.
+- The private stack now uses Silo for object storage. Test an existing
+  download and a new publication on a restored copy before upgrading a
+  MinIO volume. External S3 buckets need no change.
+- Upgrade the inference worker before its controllers. Update the bound
+  controller before relying on Local Shadow. Check the applied mode and
+  device feedback before resuming automation.
 
-- Select a waypoint by its label, edit time, position and gaze together,
-  insert a pose at the playhead and frame a route in the native editor.
-  Review filtered zone assignments in the property workspace.
+### Find and control lights
 
-- Check a camera's last reported issue and suggested next step. Review a
-  corrected count for an eligible blind section and refresh to check the
-  controller's report. A changed controller invalidates a pending review.
-- Check the reviewed world before activation and the reported count before
-  a correction. Removing a zone or section retires its readings without
-  changing fixture assignments. Missing eye-height evidence stays unconfirmed.
-- Use less memory when reconstructing a room or opening a large map. The
-  phone can upload a verified mapping frame without encoding it twice.
-- Send light commands faster on properties with long histories. When a
-  controller reconnects, only its property needs to check for pending work.
-  A replaced controller can no longer interrupt the new connection.
-- Give each camera batch its full collection window and reduce idle
-  database writes when cameras are unavailable.
-- Calibrate in the camera's normalized image space using surveyed floor
-  and elevated points. Reachable tests estimated eye-to-volume visibility.
-  In view also requires a measured viewing direction. Use Shadow to verify
-  sightlines in the actual room before enabling automation.
-- Wait for the controller to apply the camera catalog before binding a private
-  stream. Keep existing calibrations when adding another camera.
-  Reduce decoder buffering so a 5 fps feed can start before the
-  controller marks it offline. Sample each actual camera frame at most once.
-  Limit RTMO threads on the controller and the optional inference worker to
-  keep frame processing responsive.
-- Keep usable observations when a camera fails. A healthy peer can still
-  prove visibility. Incomplete coverage cannot confirm an empty scene or
-  extend the uncertainty hold indefinitely.
-- Use the longest applicable delay among people who can see each zone.
-  Check the bend of each leg so standing people with long torsos no longer
-  trigger the seated delay or the wider seated viewing angle.
-- Reject mirror ghosts before fusion, preserve authored apertures and limit
-  dynamic obstacle carving to the current frame. Index obstacles to reduce
-  repeated intersection work in large scenes.
-- Create managed properties with an empty world. Confirm physical fixtures
-  explicitly and link each to one or more activation zones. A fixture stays
-  requested while any of its eligible zones demands light.
-- Track portal crossings for blind sections and require opt-in for outdoor
-  occupancy. Restore occupancy across restarts and keep overrides intact
-  through reconnects, delayed reports and controller replacement.
-- Import legacy layouts into a separate checksummed project. Review mapping
-  passes before applying them and recover earlier models as new revisions.
+- Press Ctrl+K or ⌘K to find properties, tools, lights, zones, cameras and
+  sections. Exact IDs appear first. Use Ctrl+F or ⌘F to filter the current
+  list. Search settings by keyboard and compare individual choices with
+  their defaults.
+- In Overview, follow a zone to its lights or a light to its zones. Filter
+  activity and fixture history. Open the camera or occupancy section behind
+  a warning. Pin live readings, show only issues and save a private snapshot.
+- Compare automatic demand, a manual override and the last state reported
+  by Home Assistant. Review an override before sending it. Owners and
+  Managers can review several overrides and return them to Auto together.
+  A stale confirmation cannot replace another operator’s newer choice.
+- Add a light from the previous fixture receipt or open an existing one
+  from the picker. Review hidden selections, undo individual assignments
+  and confirm the selection again if the controller changes.
+- Pause locally when the coordinator is unreachable. Review a confirmed
+  pause after restarting Studio. A failed refresh keeps a successful action
+  visible. Retrying an uncertain count correction or invitation reuses the
+  original request. Studio and the editor retry brief Windows file locks
+  without repeating account changes.
 
-### Services and mobile
+### Edit a room and check coverage
 
-- Pin readings in the terminal or on the phone. Return to unsent count
-  corrections, prepare surveyed positions, filter saved passes and inspect
-  reconstruction previews from three directions on the phone.
-- Switch between authenticator and recovery code entry during browser
-  approval. Edge and worker health failures now give a short diagnostic
-  without displaying credentials or service response bodies.
+- Inspect a person’s eye position, sightline, obstruction and activation
+  volume in plan or elevation. Use Cutaway to select objects behind walls
+  without changing lighting behavior. Find linked objects, isolate them or
+  preview up to 32 spaced copies and undo them together.
+- Try a sample walk. Edit a waypoint’s time, position and gaze at the
+  playhead, step between keyframes and return to the previous view.
+  Reposition calibration markers on a local still or edit one coordinate
+  at a time. Undo changes without retyping measurements.
+- Review a mapping pass before applying it. Import legacy layouts into
+  separate projects. Save a local copy or recover an earlier layout as a
+  new revision. Background publishing leaves later edits in your draft.
+  If confirmation is interrupted, check the writer’s active layout.
+- Each editor window uses its own verified project copy. A stale window cannot
+  overwrite a newer layout. Undo restores visibility and collections.
+- Repeated picks on a voxel face select the same cell on ARM64. Large
+  projects share unchanged geometry across undo and redo. Reconstruction
+  and map loading use less memory. Saving reuses unchanged map data, and
+  Vulkan reuses unchanged scenes.
 
-- Inspect zone activity and linked fixtures from the phone. Resume one
-  saved mapping pass from its acknowledged frames.
-- Find other sign-ins by client or date. Check active grants per device
-  fingerprint in Studio and see when a one-time pairing code expires.
-- Check device approval codes before sending. Search and open readings
-  in the terminal dashboard and review individual light overrides.
-- Search the phone's property and device lists. Inspect each assigned zone,
-  adjust occupancy drafts and check activation requirements from Home.
-  Find interrupted passes by property, coordinator or pass ID.
-- Approve a sign-in in a narrow browser window and check the original app
-  after an uncertain response. The terminal dashboard can filter issues
-  and overrides and rechecks reviewed actions before sending.
-- Use the React Native companion for sign-in, device pairing, guided mapping
-  and property controls. Encrypted capture journals preserve separate passes
-  across interruptions and resume from acknowledged progress.
-- Restore Android release bundling with pnpm and check the signed test APK
-  for 16 KiB page compatibility on ARM64 and x86-64 in CI.
-- Keep fixed-camera video local by default. An Owner can allow encrypted,
-  memory-only inference per camera. The workspace shows when fallback is
-  actually processing frames. Stopping the worker lets active model calls
-  finish and clear frame buffers before the process exits.
-- Scope persistence to the changed property, bound reconnect payloads and
-  recover missed events without overwriting newer configuration or models.
-  The rollout suite exercises two properties, a coordinator interruption
-  and recovery through PostgreSQL, Redis and object storage.
-- Ship only the target CPU inference binding and leave package managers in
-  the build stage. Verify the native binding as each image is assembled.
+### Lighting and camera behavior
 
-### Upgrading and distribution
+- A fixture stays requested while any assigned zone needs it. Returning to
+  view at the off deadline cancels the transition. Each zone uses the longest
+  applicable delay across people who can see it. Leg position helps distinguish
+  sitting from standing.
+- Each camera batch gets its full collection window. A healthy camera can
+  still establish visibility if another fails. Incomplete coverage cannot
+  confirm an empty room. Mirror reflections are filtered before fusion.
+  Portal crossings help track occupancy in blind sections. Outdoor tracking
+  requires opt-in. Missing camera readings stay visible as missing.
+- Sample each camera frame at most once and reduce decoder buffering for
+  low frame rates. Fixed-camera video stays local by default. An Owner can
+  opt individual cameras into encrypted, memory-only cloud inference.
+- Light commands take less time on properties with long histories.
+  Reconnecting controllers check only their own property for pending work.
+  A replaced controller cannot interrupt its successor. Overrides and
+  occupancy survive reconnects and restarts.
 
-- Stop all coordinators, back up PostgreSQL and follow the database upgrade
-  instructions. Older writers cannot use the migrated database. Property
-  controllers can continue running locally.
-- Install the Electron archive for the complete workspace or a separate
-  native editor package. Nightlies use their own profile, window title and
-  icon. Check the release checksums and commit before use.
-- Build and verify with Bash, Node 24 and pinned pnpm dependencies. CI covers
-  Linux, Windows, macOS, Android and unsigned iOS builds. The operator guide
-  ships with the app and includes a hardware-free walkthrough.
+### Accounts, phone and updates
+
+- Sign in through your browser or recover a damaged local login. Review
+  sessions, sign out another device, export personal data and review account
+  deletion. Owners can invite a successor. Resume authenticator enrollment
+  or replace a lost authenticator with a spare recovery code and fresh proof.
+- Match phones by device fingerprint. Revoke a local grant separately from
+  signing out. Forgetting a pairing preserves encrypted mapping passes.
+  Search saved passes, resume from acknowledged frames, retry uploads and
+  review reconstruction previews. Verified frames avoid a second encoding.
+- Use the phone to pin readings, inspect assigned zones and return to
+  unfinished count edits. The phone source archive includes shared contracts
+  and build instructions. Publisher-signed Android builds verify the update
+  before asking Android to confirm installation.
+- Studio and the phone ask once about checking GitHub at launch and daily.
+  Keep checks manual with No thanks. Manage alerts and background downloads
+  separately. In Application, read What’s new, review recent update attempts
+  and choose Later to keep a verified download.
+- Save edits, close the editor and choose Update and Restart. The same
+  shortcut opens the updated version. Studio and the standalone editor
+  check startup and attempt recovery on failure. Nightly uses a separate
+  profile and shows its channel in the title.
+- Export, import or reset preferences without losing personal data. Studio,
+  Light study and the model editor remember their window positions.
+- Manage a private Compose stack or connect an existing Railway environment.
+  Pin service checks and compare later results. Save setup steps in the
+  offline guide and return to the same instruction after troubleshooting.
+  Both desktop channels include installers, portable archives and the guide.
 
 ## 0.8.0
 

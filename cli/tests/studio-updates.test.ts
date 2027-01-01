@@ -7,6 +7,7 @@ import {basename, dirname, join} from 'node:path';
 import {test, type TestContext} from 'node:test';
 import {assetUrl, dataFormats, desktopPackageName, formatMarker, latestRelease, releaseFrom, requireAsset, updateInfo} from '../../shared/releases.js';
 import {setTimeout as delay} from 'node:timers/promises';
+import {packageRoot} from '../runtime.js';
 import {prepareRestart} from '../services/managed-update.js';
 import {retireInstalledDownload} from '../services/package-runner.js';
 import {cleanPortable, replacePortable, stagePortable, treeDigest} from '../services/portable-update.js';
@@ -137,6 +138,20 @@ async function staged(t: TestContext, version: string) {
   const offer = await checkDesktop(target, channel, http);
   return {directory, output, name, files, row, http, offer, channel: offer.release.channel, bin};
 }
+
+test('the current changelog stays complete when Studio reopens a postponed update', async t => {
+  const changelog = await readFile(join(packageRoot, 'CHANGELOG.md'), 'utf8');
+  const changes = changelog.split(/^## .+$/mu)[1]?.trim();
+  assert.ok(changes, 'The current release needs notes.');
+  const {row, output, channel, http} = await staged(t, stable);
+  row.body = formatMarker + '\n\n## Changes\n\n' + changes;
+  const offer = await checkDesktop(target, channel, http);
+  const ready = await stageInstaller(offer, output, new AbortController().signal, () => {}, http);
+  const reopened = await readyInstaller(output, target, channel);
+  assert.equal(reopened?.info.notes.length, offer.info.notes.length,
+    'Shorten the current release notes so Studio can show them in full after Later.');
+  assert.deepEqual(reopened, ready);
+});
 
 async function portableSwitch(t: TestContext, version: string) {
   const running = await staged(t, version === stable ? nightly : stable);
