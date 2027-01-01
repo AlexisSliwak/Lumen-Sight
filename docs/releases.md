@@ -241,7 +241,10 @@ Regular builds use the checked-in files.
 Local activation and CI read the toolchain revision from `vcpkg.json`.
 When updating it, verify the Windows bootstrap checksums against the new
 tool metadata. CI caches native dependencies after CMake configures
-successfully. Each platform still builds and tests its application and
+successfully. Linux cache keys include the C and C++ compiler binaries,
+CMake and the hosted image version when available. A previous image can
+supply packages for the same tools. vcpkg checks compatibility before reuse.
+Each platform still builds and tests its application and
 checks the extracted package on every release. Native packages and desktop
 archives include the static operator guide, its local dependencies and notices.
 The hosting worker in `guide-site/dist/server/` is only for web deployment.

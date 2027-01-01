@@ -15,6 +15,13 @@ runs:
       run: |
         revision=$(bash scripts/vcpkg-revision.sh)
         echo "revision=$revision" >> "$GITHUB_OUTPUT"
+        # A hosted image update can invalidate every vcpkg binary even when
+        # GCC reports the same version. Let a compatible cache seed the new key.
+        if [[ $RUNNER_OS == Linux ]]; then
+          tools=$(sha256sum "$(command -v cc)" "$(command -v c++)" "$(command -v cmake)" | sha256sum)
+          echo "tools=${tools%% *}-" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageVersion:+-$ImageVersion}" >> "$GITHUB_OUTPUT"
+        fi
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: microsoft/vcpkg
@@ -25,10 +32,10 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .vcpkg-cache
-        key: ${{ inputs.cache-prefix }}-${{ hashFiles('vcpkg.json') }}
+        key: ${{ inputs.cache-prefix }}-${{ steps.pin.outputs.tools }}${{ hashFiles('vcpkg.json') }}${{ steps.pin.outputs.image }}
         restore-keys: |
-          ${{ inputs.cache-prefix }}-
-          ${{ inputs.mode == 'package' && format('vcpkg-{0}-{1}-', runner.os, runner.arch) || '' }}
+          ${{ inputs.cache-prefix }}-${{ steps.pin.outputs.tools }}
+          ${{ inputs.mode == 'package' && format('vcpkg-{0}-{1}-{2}', runner.os, runner.arch, steps.pin.outputs.tools) || '' }}
     - shell: bash
       env:
         BUILD_MODE: ${{ inputs.mode }}
