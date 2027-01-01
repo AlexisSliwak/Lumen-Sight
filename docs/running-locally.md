@@ -124,11 +124,22 @@ default docking layout and leave the operator's saved layout intact.
 The desktop test launcher removes each temporary profile once Electron exits,
 when Chromium has released its cache files.
 
+The `editor_live_http` test uses a loopback server to check bearer
+authentication, response limits, redirects, partial replies, timeouts and
+cancellation. The `native_editor_local_world` fixture also verifies that an
+untrusted local controller receives no HTTP requests before cloud fallback.
+
 The `native_editor_local_world` test sets `LUMEN_SMOKE_RUNTIME_PENDING` to a
 private marker path for one managed smoke run. The test server creates it
 when the background read arrives. The editor waits up to three seconds for
 that marker before shutting down. The full run still has to finish within
 five seconds without contacting the cloud or opening a WebSocket.
+
+The same fixture checks that each quiet connection resumes from the cloud
+cursor even when the local controller has a higher counter. Managed smoke
+runs flush their report before closing the editor. A failed output write
+returns exit code 4 for runtime and sight checks or 5 for the save check.
+The fixture sends one runtime report to a read-only handle to test that case.
 
 For Vulkan failure cleanup, run a fresh smoke process with
 `LUMEN_VULKAN_SMOKE_FAILURE` set to each of `reset-pool`, `reset-fence`,

@@ -2798,12 +2798,12 @@ WorldVersion fetchWriterVersion(
     std::stop_token stop = {}) {
     const auto url = endpointApiBase(local.endpoint)
         + "/homes/" + percentEncodePath(target.homeId) + "/world";
-    auto response = runCurl({"--silent", "--show-error", "--head", "--config", "-", url},
-        bearerCurlConfiguration(local.token, 4), 64U * 1024U, stop);
-    if (response.exitCode != 0) {
+    const auto response = lumen::readEditorHttp(url, local.token,
+        {.timeoutSeconds = 4, .maximumBytes = 64U * 1024U, .headersOnly = true}, stop);
+    if (!response) {
         throw std::runtime_error("Unable to verify the local writer's current world. Check its connection and version.");
     }
-    return responseWorldVersion(response.output);
+    return responseWorldVersion(*response);
 }
 
 std::filesystem::path managedHomeCache(
@@ -2865,30 +2865,22 @@ fetchCloudRuntimeSnapshot(
         endpointApiBase(target.endpoint)
         + "/homes/" + percentEncodePath(target.homeId)
         + "/runtime";
-    const auto request = [&]() {
-        return runCurl(
-            {
-                "--silent",
-                "--show-error",
-                "--config",
-                "-",
-                runtimeUrl,
-            },
-            curlConfiguration(credential, 20), lumen::kEditorLiveMaximumMessageBytes, stop);
+    const auto request = [&] {
+        return lumen::readEditorHttp(runtimeUrl, credential.accessToken, {}, stop);
     };
-    ProcessResult response = request();
-    if (response.exitCode != 0) {
+    auto response = request();
+    if (!response) {
         if (stop.stop_requested()) throw std::runtime_error("Runtime request cancelled");
         // An in-flight refresh must finish publishing its rotated credential.
         credential = refreshRuntimeCredential(
             std::move(credential), target.endpoint);
         response = request();
     }
-    if (response.exitCode != 0) {
+    if (!response) {
         throw std::runtime_error(
             "Could not fetch the selected home's runtime state");
     }
-    return decodeRuntimeSnapshot(response.output, target.homeId);
+    return decodeRuntimeSnapshot(*response, target.homeId);
 }
 
 std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
@@ -2901,23 +2893,15 @@ fetchLocalRuntimeSnapshot(
         endpointApiBase(credential.endpoint)
         + "/homes/" + percentEncodePath(target.homeId)
         + "/runtime";
-    const ProcessResult response = runCurl(
-        {
-            "--silent",
-            "--show-error",
-            "--config",
-            "-",
-            runtimeUrl,
-        },
-        bearerCurlConfiguration(credential.token, maximumSeconds),
-        lumen::kEditorLiveMaximumMessageBytes, stop);
-    if (response.exitCode != 0) {
+    const auto response = lumen::readEditorHttp(runtimeUrl, credential.token,
+        {.timeoutSeconds = maximumSeconds}, stop);
+    if (!response) {
         throw std::runtime_error(
             "Could not fetch runtime state from the bound local edge");
     }
     auto snapshot =
         std::make_shared<lumen::EditorLiveRuntimeSnapshot>(
-            *decodeRuntimeSnapshot(response.output, target.homeId));
+            *decodeRuntimeSnapshot(*response, target.homeId));
     snapshot->source = lumen::EditorRuntimeSource::LocalEdge;
     snapshot->cloudReachable = false;
     if (!snapshot->edgeReachable) {
@@ -3426,14 +3410,11 @@ private:
             const auto requestedAt = Clock::now();
             std::optional<LocalSightSample> sample;
             try {
-                const auto response = runCurl({
-                    "--silent", "--show-error", "--config", "-",
-                    endpointApiBase(binding->endpoint)
-                        + "/homes/" + percentEncodePath(target_.homeId) + "/sight",
-                }, bearerCurlConfiguration(binding->token, 2), 1024U * 1024U, stop);
-                if (response.exitCode == 0) {
-                    sample = decodeLocalSight(response.output, target_.homeId, requestedAt);
-                }
+                const auto url = endpointApiBase(binding->endpoint)
+                    + "/homes/" + percentEncodePath(target_.homeId) + "/sight";
+                const auto response = lumen::readEditorHttp(url, binding->token,
+                    {.timeoutSeconds = 2, .maximumBytes = 1024U * 1024U}, stop);
+                if (response) sample = decodeLocalSight(*response, target_.homeId, requestedAt);
             } catch (const std::exception&) {
                 // Unavailable evidence clears the ray without creating a detection.
             }
@@ -11125,6 +11106,13 @@ private:
         std::puts("Renderer: Portable SDL\nGPU: not required");
     }
 
+    [[nodiscard]] static bool flushManagedSmokeResult(int written) {
+        // Redirected stdout can stay buffered past the runtime and SDL teardown.
+        if (written >= 0 && std::fflush(stdout) == 0 && !std::ferror(stdout)) return true;
+        std::fputs("Could not write the managed editor test result.\n", stderr);
+        return false;
+    }
+
     [[nodiscard]] bool runRuntimeSmokeTest() {
         showSight_ = commandLine_.sightSmokeTest;
         const auto deadline =
@@ -11167,7 +11155,7 @@ private:
                     }
                     std::puts(hasRay ? "Local sight geometry presented" : "Local sight summary presented");
                 }
-                std::printf(
+                const int written = std::printf(
                     "Managed runtime smoke test passed "
                     "(home=%s event=%llu world=%llu config=%llu)\n",
                     runtime->homeId.c_str(),
@@ -11177,7 +11165,7 @@ private:
                         runtime->worldRevision),
                     static_cast<unsigned long long>(
                         runtime->configRevision));
-                return true;
+                return flushManagedSmokeResult(written);
             }
             SDL_PumpEvents();
             SDL_Delay(10);
@@ -11229,12 +11217,12 @@ private:
             return false;
         }
         if (!cleanSave()) return false;
-        std::printf(
+        const int written = std::printf(
             "Managed world save smoke test passed "
             "(home=%s revision=%llu frames=%u)\n",
             application_.managedTarget()->homeId.c_str(),
             static_cast<unsigned long long>(managedWorld_->worldRevision), frames);
-        return true;
+        return flushManagedSmokeResult(written);
     }
 
     // Real ImGui controls and presentation, without signing into the

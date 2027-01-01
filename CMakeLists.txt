@@ -702,6 +702,15 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE:lumen_editor_live_transport_tests>")
             set_tests_properties(editor_session_lock PROPERTIES TIMEOUT 20)
             lumen_register_test(
+                NAME editor_live_http
+                SUITE editor
+                DISPLAY "Bounded native editor HTTP reads"
+                COMMAND
+                    "${LUMEN_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_live_http_integration.mjs"
+                    "$<TARGET_FILE:lumen_editor_live_transport_tests>")
+            set_tests_properties(editor_live_http PROPERTIES TIMEOUT 15)
+            lumen_register_test(
                 NAME editor_live_websocket
                 SUITE editor
                 DISPLAY "Authenticated native editor WebSocket"

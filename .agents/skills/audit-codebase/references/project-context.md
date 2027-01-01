@@ -327,7 +327,9 @@ Check request identity, accepted receipts and later readings separately.
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
 `server/tests/edge-control.test.ts`, `server/tests/socket-work-queue.test.ts`,
 `mobile/__tests__/live.test.ts`, `mobile/__tests__/api.test.ts`,
-native transport/WebSocket integration tests and rollout parity.
+[native HTTP reads](../../../../tests/editor_live_http_integration.mjs),
+[native WebSocket](../../../../tests/editor_live_websocket_integration.mjs)
+and rollout parity.
 **Owner boundary:** client lane plus contract-owner challenge; regenerate from
 owning schemas rather than hand-editing generated bindings.
 

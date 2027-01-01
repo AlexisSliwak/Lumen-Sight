@@ -2,9 +2,11 @@ import {openQuietStream} from './editor_live_websocket_fixture.mjs';
 import {createHash, randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {
+  closeSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -97,12 +99,12 @@ function listen(server, host = '127.0.0.1') {
   });
 }
 
-function runEditor(arguments_, environment) {
+function runEditor(arguments_, environment, output = 'pipe') {
   return new Promise((resolve, reject) => {
     const child = spawn(nativeEditor, arguments_, {
       env: environment,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', output, 'pipe'],
     });
     const stdout = [];
     const stderr = [];
@@ -110,13 +112,13 @@ function runEditor(arguments_, environment) {
       child.kill('SIGKILL');
       reject(new Error('Native editor local-world smoke timed out.'));
     }, 20_000);
-    child.stdout.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
+    child.stdout?.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
     child.stderr.on('data', (chunk) => stderr.push(Buffer.from(chunk)));
     child.once('error', (error) => {
       clearTimeout(timeout);
       reject(error);
     });
-    // Wait for both pipes so a short-lived failure cannot lose its diagnostic.
+    // Wait for the pipes so a short-lived failure cannot lose its diagnostic.
     child.once('close', (code, signal) => {
       clearTimeout(timeout);
       resolve({
@@ -233,7 +235,7 @@ try {
   let oversizedRuntime = false;
   let quietRecovery = false;
   let sightGets = 0;
-  let resumeCursor;
+  const resumeCursors = [];
   let runtimeGets = 0;
   let stallBackgroundRuntime = false;
   let stalledRuntimeResponses = 0;
@@ -347,6 +349,10 @@ try {
       json(response, 404, {error: {code: 'not_found'}});
     },
   );
+  let localConnections = 0;
+  let localRequests = 0;
+  localServer.on('connection', () => { localConnections += 1; });
+  localServer.on('request', () => { localRequests += 1; });
   const localPort = await listen(localServer, 'localhost');
 
   cloudServer = createHttpServer((request, response) => {
@@ -357,8 +363,7 @@ try {
       return;
     }
     if (oversizedRuntime && request.url === `/api/v2/homes/${homeId}/runtime`) {
-      // Chunked responses have no declared size: enforce the byte budget while
-      // receiving, independently of the installed curl executable's version.
+      // A chunked response has no declared size. Enforce the limit as it arrives.
       response.writeHead(200, {'content-type': 'application/json'});
       for (let index = 0; index < 144; ++index) response.write(Buffer.alloc(65536, 32));
       response.end();
@@ -388,7 +393,7 @@ try {
       socket.destroy();
       return;
     }
-    resumeCursor = new URL(request.url, 'http://localhost').searchParams.get('after_sequence');
+    resumeCursors.push(new URL(request.url, 'http://localhost').searchParams.get('after_sequence'));
     upgradedSockets.add(socket);
     socket.once('close', () => upgradedSockets.delete(socket));
     openQuietStream(socket, key, homeId, 7);
@@ -439,6 +444,7 @@ try {
     return JSON.stringify({
       exit: result.code,
       signal: result.signal,
+      stdoutBytes: Buffer.byteLength(result.stdout),
       expectedError,
       errorMatched: expectedError && result.stderr.includes(expectedError),
       sessionChanged: priorSession === undefined ? undefined : sessionChanged(priorSession),
@@ -462,6 +468,16 @@ try {
       throw new Error(`Endpoint mismatch check failed for ${mode}. `
         + describeRun(mismatch, expected, originalSession));
     }
+  }
+
+  // The controller's temporary CA is trusted only by the runs that opt into it.
+  const untrusted = await runEditor([
+    '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
+  ], {...environment, CURL_CA_BUNDLE: '', SSL_CERT_FILE: ''});
+  if (untrusted.code !== 2 || localConnections === 0 || localRequests !== 0
+      || cloudRequests === 0 || cloudPuts !== 0) {
+    throw new Error('An untrusted controller must receive no HTTP requests before cloud fallback. '
+      + describeRun(untrusted));
   }
 
   const result = await runEditor(
@@ -559,17 +575,34 @@ try {
   ) {
     throw new Error('Native editor did not protect the migrated CLI session.');
   }
-  quietRecovery = true;
-  const quiet = await runEditor([
-    '--home', homeId, '--endpoint', cloudEndpoint, '--runtime-smoke-test', '--renderer=portable',
-  ], environment);
-  if (sightGets !== 0) throw new Error('Local sight must be opt-in, including after an authenticated reconnect.');
-  if (quiet.code !== 0 || resumeCursor !== '7' || !quiet.stdout.includes('event=7 world=0 config=2')) {
-    throw new Error('Quiet stream failed to resume and display its cloud baseline. ' + describeRun(quiet));
+  async function runQuietStream(mode, output) {
+    resumeCursors.length = 0;
+    const run = await runEditor([
+      '--home', homeId, '--endpoint', cloudEndpoint, mode, '--renderer=portable',
+    ], environment, output);
+    if (!resumeCursors.length || resumeCursors.some(cursor => cursor !== '7')) {
+      throw new Error(`${mode} did not resume from the cloud cursor. ` + describeRun(run));
+    }
+    return run;
   }
-  const sight = await runEditor([
-    '--home', homeId, '--endpoint', cloudEndpoint, '--sight-smoke-test', '--renderer=portable',
-  ], environment);
+  quietRecovery = true;
+  const quiet = await runQuietStream('--runtime-smoke-test');
+  if (quiet.code !== 0 || !quiet.stdout.includes('event=7 world=0 config=2')) {
+    throw new Error('Quiet stream did not report its cloud baseline. ' + describeRun(quiet));
+  }
+  // An authenticated stream alone cannot make a diagnostic with lost output pass.
+  const readOnly = openSync(archive, 'r');
+  try {
+    const missing = await runQuietStream('--runtime-smoke-test', readOnly);
+    const expected = 'Could not write the managed editor test result';
+    if (missing.code !== 4 || !missing.stderr.includes(expected)) {
+      throw new Error('An unwritable output must fail the runtime test. ' + describeRun(missing, expected));
+    }
+  } finally {
+    closeSync(readOnly);
+  }
+  if (sightGets !== 0) throw new Error('Local sight must be opt-in, including after an authenticated reconnect.');
+  const sight = await runQuietStream('--sight-smoke-test');
   quietRecovery = false;
   if (sight.code !== 0 || sightGets === 0 || !sight.stdout.includes('Local sight summary presented')
       || !sight.stdout.includes('event=7 world=0 config=2')) {

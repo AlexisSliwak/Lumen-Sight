@@ -25,6 +25,19 @@ inline constexpr std::size_t kEditorLiveMaximumMessageBytes =
 
 [[nodiscard]] std::string canonicalEditorEndpoint(std::string endpoint);
 
+struct EditorHttpRead {
+    long timeoutSeconds{20};
+    std::size_t maximumBytes{kEditorLiveMaximumMessageBytes};
+    bool headersOnly{};
+};
+
+// Reads from a validated property endpoint. Transport errors and HTTP 4xx/5xx
+// return no value. Cancellation, unexpected statuses and size violations throw
+// before the caller can retry with a new credential.
+[[nodiscard]] std::optional<std::string> readEditorHttp(
+    const std::string& url, const std::string& bearerToken,
+    EditorHttpRead options, std::stop_token stop = {});
+
 enum class EditorLiveFrameDisposition {
     Ignored,
     Snapshot,

@@ -1,4 +1,5 @@
 #include "lumen/editor_live_transport.hpp"
+#include "detail/environment.hpp"
 
 #include "lumen_v2.pb.h"
 
@@ -10,6 +11,7 @@
 #include <cctype>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -391,7 +393,104 @@ void scrubHeaders(curl_slist*& headers) {
     headers = nullptr;
 }
 
+struct HttpBuffer {
+    std::size_t limit;
+    std::string bytes;
+    std::exception_ptr failure;
+
+    static std::size_t append(char* data, std::size_t size, std::size_t count,
+                              void* context) noexcept {
+        auto& body = *static_cast<HttpBuffer*>(context);
+        if (size == 0 || count == 0) return 0;
+        try {
+            if (count > (body.limit - body.bytes.size()) / size) {
+                throw std::runtime_error("HTTPS response exceeded the client byte limit");
+            }
+            body.bytes.append(data, count * size);
+            return count * size;
+        } catch (...) {
+            body.failure = std::current_exception();
+            return 0;
+        }
+    }
+};
+
+bool performHttpRead(CURL* request, std::stop_token stop) {
+    // Wake an idle socket immediately on shutdown, including before the first byte.
+    const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(
+        curl_multi_init(), curl_multi_cleanup);
+    if (!multi || curl_multi_add_handle(multi.get(), request) != CURLM_OK) {
+        throw std::runtime_error("Could not start the managed editor request");
+    }
+    std::stop_callback cancel(stop, [&] { curl_multi_wakeup(multi.get()); });
+    int running{};
+    while (!stop.stop_requested()) {
+        if (curl_multi_perform(multi.get(), &running) != CURLM_OK || !running) break;
+        if (curl_multi_poll(multi.get(), nullptr, 0, 1000, nullptr) != CURLM_OK) break;
+    }
+    int pending{};
+    const auto* done = curl_multi_info_read(multi.get(), &pending);
+    const bool success = done && done->msg == CURLMSG_DONE && done->data.result == CURLE_OK;
+    curl_multi_remove_handle(multi.get(), request);
+    return success;
+}
+
 } // namespace
+
+std::optional<std::string> readEditorHttp(
+    const std::string& url, const std::string& bearerToken,
+    EditorHttpRead options, std::stop_token stop) {
+    if (stop.stop_requested()) throw std::runtime_error("HTTPS request cancelled");
+    if (options.timeoutSeconds <= 0 || options.maximumBytes == 0
+        || bearerToken.empty() || std::any_of(bearerToken.begin(), bearerToken.end(),
+            [](unsigned char ch) { return std::iscntrl(ch) || std::isspace(ch); })) {
+        throw std::invalid_argument("Invalid managed editor request");
+    }
+    ensureCurlGlobal();
+    HttpBuffer body{options.maximumBytes, {}, {}};
+    const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> request(
+        curl_easy_init(), curl_easy_cleanup);
+    const auto set = [&](CURLoption key, auto value) {
+        if (!request || curl_easy_setopt(request.get(), key, value) != CURLE_OK) {
+            throw std::runtime_error("Could not configure the managed editor request");
+        }
+    };
+    set(CURLOPT_URL, url.c_str());
+    set(CURLOPT_PROTOCOLS_STR, "https,http");
+    set(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
+    set(CURLOPT_FOLLOWLOCATION, 0L);
+    set(CURLOPT_NOSIGNAL, 1L);
+    set(CURLOPT_CONNECTTIMEOUT, 5L);
+    set(CURLOPT_TIMEOUT, options.timeoutSeconds);
+    set(CURLOPT_HTTPAUTH, static_cast<long>(CURLAUTH_BEARER));
+    set(CURLOPT_XOAUTH2_BEARER, bearerToken.c_str());
+    auto ca = detail::environment("CURL_CA_BUNDLE");
+#ifndef _WIN32
+    // Retain the curl command's secondary trust settings on OpenSSL platforms.
+    if (ca.empty()) {
+        ca = detail::environment("SSL_CERT_FILE");
+        if (const auto path = detail::environment("SSL_CERT_DIR"); !path.empty()) {
+            set(CURLOPT_CAPATH, path.c_str());
+        }
+    }
+#endif
+    if (!ca.empty()) set(CURLOPT_CAINFO, ca.c_str());
+    if (options.headersOnly) {
+        set(CURLOPT_NOBODY, 1L);
+        set(CURLOPT_HEADER, 1L);
+    }
+    set(CURLOPT_WRITEFUNCTION, &HttpBuffer::append);
+    set(CURLOPT_WRITEDATA, &body);
+    const bool success = performHttpRead(request.get(), stop);
+    if (stop.stop_requested()) throw std::runtime_error("HTTPS request cancelled");
+    if (body.failure) std::rethrow_exception(body.failure);
+    long status{};
+    if (!success || curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK
+        || status >= 400) return std::nullopt;
+    // Redirects and partial responses cannot be fixed by rotating a credential.
+    if (status != 200) throw std::runtime_error("Unexpected managed editor HTTP status");
+    return std::move(body.bytes);
+}
 
 std::string canonicalEditorEndpoint(std::string endpoint) {
     const std::size_t schemeEnd = endpoint.find("://");

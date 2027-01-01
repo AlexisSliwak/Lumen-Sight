@@ -399,6 +399,53 @@ void testStrictWebSocketAssembly() {
     require(rejected, "declared messages over the cap must fail early");
 }
 
+void testHttpReads(const std::string& base) {
+    using namespace std::chrono;
+    const auto read = [&](const std::string& path, lumen::EditorHttpRead options = {},
+                          std::stop_token stop = {}) {
+        return lumen::readEditorHttp(base + path, "editor-read-fixture", options, stop);
+    };
+    const auto rejects = [](auto action, const char* expected) {
+        try {
+            action();
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find(expected) != std::string_view::npos;
+        }
+        return false;
+    };
+
+    require(read("/body", {.maximumBytes = 4}) == std::string("a\0bc", 4),
+            "a complete response at the exact limit must preserve all bytes");
+    require(rejects([&] { (void)read("/body", {.maximumBytes = 3}); }, "byte limit"),
+            "the running body limit must apply without a declared length");
+    const auto headers = read("/metadata", {.maximumBytes = 1024, .headersOnly = true});
+    require(headers && headers->find("\"writer\"") != std::string::npos,
+            "a HEAD response must retain the writer tag without fetching the world");
+    require(rejects([&] { (void)read("/metadata", {.maximumBytes = 4, .headersOnly = true}); },
+                    "byte limit"), "writer headers must have a separate size limit");
+    require(rejects([&] { (void)read("/partial"); }, "status")
+                && rejects([&] { (void)read("/redirect"); }, "status"),
+            "partial responses and redirects must stop before retrying credentials");
+    require(!read("/unauthorized") && !read("/unavailable") && !read("/incomplete"),
+            "do not publish an error or a truncated response");
+    const auto start = steady_clock::now();
+    require(!read("/timeout", {.timeoutSeconds = 1}) && steady_clock::now() - start < seconds(4),
+            "an unresponsive server must honor the read timeout");
+
+    std::stop_source stopped;
+    stopped.request_stop();
+    require(rejects([&] { (void)read("/unexpected", {}, stopped.get_token()); }, "cancelled"),
+            "a cancelled read must stop before opening a connection");
+    std::stop_source pending;
+    std::jthread cancel([&] {
+        if (std::cin.get() == 'x') pending.request_stop();
+    });
+    const auto waiting = steady_clock::now();
+    require(rejects([&] { (void)read("/stall", {}, pending.get_token()); }, "cancelled")
+                && steady_clock::now() - waiting < seconds(4),
+            "a pending read must wake before its network timeout");
+}
+
 void testAuthenticatedSocketProbe(
     const std::string& url,
     const std::string& token,
@@ -423,6 +470,11 @@ void testAuthenticatedSocketProbe(
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--http-reads") {
+            testHttpReads(argv[2]);
+            std::cout << "managed editor HTTP reads passed\n";
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--session-lock-probe") {
             const lumen::detail::SessionFileLock lock(
                 std::filesystem::path(argv[2]), "12345678-1234-1234-1234-123456789abc");
