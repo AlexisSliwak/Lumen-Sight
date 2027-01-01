@@ -267,7 +267,8 @@ same-key/different-world conflicts; stale runtime snapshots; cloud reachable
 while edge unavailable. Read-only cloud fallback must not become a save path.
 Check separate header and archive limits, one PUT for an ambiguous receipt,
 and in-process transfers without a command-line HTTP client. Verify the
-editor presents frames while both the revision check and upload are pending.
+editor displays the edit before saving. Count only frames presented while
+the revision check or upload is pending and check both phases separately.
 
 **Evidence:** `edge/tests/authored-world.test.ts`, `active-world.test.ts`,
 `reconstruction.test.ts`, `edge-command-router.test.ts`,

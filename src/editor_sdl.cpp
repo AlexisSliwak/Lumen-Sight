@@ -10984,9 +10984,13 @@ private:
         application_.undo();
         if (!cleanSave()) return false;
         application_.redo();
+        const auto deadline = SDL_GetTicks() + 15'000;
+        // A user sees the edit before saving. Keep first-frame setup out of
+        // both request timings and the count of frames presented during save.
+        if (!presentSmokeUi(false) || !viewportVisible_) return false;
+        if (!flushManagedSmokeResult(std::puts("Managed edit presented"))) return false;
         // Exercise Save and Close, including duplicate shortcut suppression.
         if (!beginPublication(true) || beginPublication()) return false;
-        const auto deadline = SDL_GetTicks() + 15'000;
         unsigned frames = 0;
         while (running_ && publishing_ && SDL_GetTicks() < deadline) {
             pumpEvents();

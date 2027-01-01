@@ -248,8 +248,8 @@ try {
   let sentReviewedEdit = false;
   let delayPublication = true;
   let stalledPublication;
-  // Count actual presentations while each request is outstanding. A slow first
-  // software frame can consume most of a fixed network delay on a shared runner.
+  // Only save frames observed during this request count. The initial review
+  // and frames from the previous request cannot satisfy the next one.
   async function holdForFrames(method, minimumMs, required) {
     const ready = Promise.withResolvers();
     let count = 0;
@@ -609,6 +609,13 @@ try {
   if (stalledPublication) throw new Error(`Publisher stopped presenting the UI. ${stalledPublication}.`);
   if (rendered < 3) {
     throw new Error(`Publisher stopped presenting the UI during delayed HEAD and PUT (${rendered} frames).`);
+  }
+  const [review, ...frames] = result.stdout.split(/\r?\n/u).filter(
+    line => line === 'Managed edit presented' || line === 'Managed save frame',
+  );
+  if (review !== 'Managed edit presented' || frames.length !== rendered
+      || frames.some(line => line !== 'Managed save frame')) {
+    throw new Error('Expected a separate review of the edit before counting save frames.');
   }
   if (sentForeignProject || !sentVerifiedProject || !sentReviewedEdit) {
     throw new Error('Expected exactly the reviewed edit of the verified download.');
