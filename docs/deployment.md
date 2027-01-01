@@ -169,6 +169,11 @@ docker compose -f server/docker-compose.yml up --build
 Compose starts PostgreSQL 17, Redis 8, Silo object storage and the control
 plane. It also creates the bucket. Check readiness on port 8787.
 
+Studio and the development stack check the coordinator every five seconds.
+Only a direct HTTP 200 from `/readyz` counts as ready. A redirect to
+`/healthz` can confirm that a process is running without checking storage
+or Redis. If readiness fails, inspect the dependencies listed by `/readyz`.
+
 ```text
 http://127.0.0.1:8787/healthz
 http://127.0.0.1:8787/readyz

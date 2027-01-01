@@ -24,7 +24,15 @@ services:
       redis: {condition: service_healthy}
       bucket: {condition: service_completed_successfully}
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          const fail = () => process.exit(1);
+          require('node:http').get('http://127.0.0.1:8787/readyz', response => {
+            process.exit(response.statusCode === 200 ? 0 : 1);
+          }).on('error', fail).on('upgrade', fail);
       interval: 5s
       timeout: 3s
       retries: 24
