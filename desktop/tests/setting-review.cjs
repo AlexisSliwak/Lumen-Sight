@@ -92,6 +92,8 @@ module.exports = async function review({evaluate, until, visible, click, screens
   assert.deepEqual((await rows())['Room view'], ['Elevation', 'Plan', 'Restore']);
   assert.deepEqual((await read()).value, custom, 'review never applies a setting');
 
+  // The external channel change can still be rechecking a saved installer.
+  await visible('[data-setting="Import preferences"]:enabled');
   // Keep a settings request pending in the main process to exercise a rejected save and retry.
   const original = dialog.showOpenDialog;
   const pending = Promise.withResolvers();

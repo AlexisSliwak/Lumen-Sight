@@ -118,6 +118,9 @@ async function application({win, evaluate, until, visible, click, screenshot, fi
   const profile = app.getPath('userData');
   const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
   const read = () => settings('read');
+  // Direct IPC calls bypass the disabled file buttons. A channel change can
+  // still be verifying a postponed installer after the preference write.
+  const channelReady = () => until(async () => (await read()).phase === 'idle', 'check saved installer for selected channel');
   const originalFetch = globalThis.fetch;
   const notice = '[aria-label="Software update"]';
   const launchRequests = [];
@@ -247,6 +250,7 @@ async function application({win, evaluate, until, visible, click, screenshot, fi
       confirmations.push(options);
       return {response: answer};
     };
+    await channelReady();
     await settings('export');
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).preferences, saved);
     await assert.rejects(settings('export'), /Existing files are kept/u);
@@ -262,6 +266,7 @@ async function application({win, evaluate, until, visible, click, screenshot, fi
     assert.equal(existsSync(closedStudy), false);
     assert.equal(readFileSync(keep, 'utf8'), 'local data');
     answer = 0;
+    await channelReady();
     assert.deepEqual((await settings('import')).value, fresh);
     assert.match(confirmations.at(-1).detail, /Nightly · .*keeps its automatic check and download permissions/);
     answer = 1;
@@ -277,6 +282,7 @@ async function application({win, evaluate, until, visible, click, screenshot, fi
       savePreferences(preferencesHome, fresh, {askForUpdates: true, automaticDownloads: false});
       return {response: 1};
     };
+    await channelReady();
     const restored = await settings('import');
     assert.deepEqual(restored.value, saved);
     assert.equal(restored.askForUpdates, true, 'an archive cannot answer a pending question');

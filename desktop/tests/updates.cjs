@@ -52,12 +52,17 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
   assert.deepEqual((await read()).value, initial.value, 'finding controls never changes a preference');
 
   // Exercise the renderer without handing the test machine to an installer.
+  win.webContents.send('settings-change', {...initial, phase: 'verifying'});
+  for (const label of ['Export preferences', 'Import preferences', 'Restore defaults']) {
+    await visible(`[data-setting="${label}"]:disabled`);
+  }
   for (const phase of ['installing', 'restarting']) {
     win.webContents.send('settings-change', {...initial, phase, value: {...initial.value, automaticChecks: true}});
     await visible('[aria-label="Automatic downloads"]:disabled');
     await visible('[aria-label="Automatic checks"]:disabled');
   }
   win.webContents.send('settings-change', initial);
+  await visible('[data-setting="Import preferences"]:enabled');
   await visible('[aria-label="Automatic checks"]:enabled');
   savePreferences(directory, initial.value, {automaticDownloads:false, askForUpdates:true});
   win.emit('focus');
