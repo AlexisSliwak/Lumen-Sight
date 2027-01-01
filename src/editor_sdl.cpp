@@ -1723,7 +1723,6 @@ std::optional<std::string> protectRuntimeSession(
     const std::string& reference,
     std::string_view plaintext);
 void saveRuntimeCredentialUnlocked(const RuntimeCredential& credential);
-std::string curlQuoted(std::string_view value);
 
 std::optional<LocalEdgeCredential> localEdgeCredential(
     const RuntimeCredential& credential,
@@ -1917,88 +1916,9 @@ RuntimeCredential loadRuntimeCredential(
     return loadRuntimeCredentialUnlocked(expectedEndpoint, expectedGeneration);
 }
 
-std::string bearerCurlConfiguration(
-    std::string_view bearerToken,
-    int maximumSeconds) {
-    std::ostringstream config;
-    config
-        << "header = "
-        << curlQuoted(
-            "Authorization: Bearer " + std::string(bearerToken))
-        << '\n'
-        << "connect-timeout = 5\n"
-        << "max-time = " << maximumSeconds << "\n"
-        << "fail-with-body\n";
-    if (const auto certificateBundle = environment("CURL_CA_BUNDLE");
-        !certificateBundle.empty()) {
-        config << "cacert = "
-               << curlQuoted(certificateBundle) << '\n';
-    }
-    return config.str();
-}
-
-std::string curlConfiguration(
-    const RuntimeCredential& credential,
-    int maximumSeconds) {
-    return bearerCurlConfiguration(
-        credential.accessToken, maximumSeconds);
-}
-
-using lumen::detail::ProcessResult;
-using lumen::detail::RunningProcess;
-
-SDL_Process* startCurl(
-    const std::vector<std::string>& arguments,
-    const std::string& configuration) {
-    std::vector<const char*> processArguments;
-    processArguments.reserve(arguments.size() + 3);
-    processArguments.push_back("curl");
-    processArguments.push_back("--disable");
-    for (const std::string& argument : arguments) {
-        processArguments.push_back(argument.c_str());
-    }
-    processArguments.push_back(nullptr);
-    SDL_Process* process =
-        SDL_CreateProcess(processArguments.data(), true);
-    if (!process) {
-        throw std::runtime_error(
-            std::string("Could not launch HTTPS client: ")
-            + SDL_GetError());
-    }
-    RunningProcess owned(process);
-    SDL_IOStream* input = SDL_GetProcessInput(process);
-    if (!input) {
-        throw std::runtime_error(
-            "Could not securely pass authentication to HTTPS client");
-    }
-    std::size_t written{};
-    while (written < configuration.size()) {
-        const std::size_t count = SDL_WriteIO(
-            input,
-            configuration.data() + written,
-            configuration.size() - written);
-        if (count == 0) {
-            SDL_CloseIO(input);
-            throw std::runtime_error(
-                "Could not securely pass authentication to HTTPS client");
-        }
-        written += count;
-    }
-    SDL_CloseIO(input);
-    return owned.release();
-}
-
-ProcessResult runCurl(
-    const std::vector<std::string>& arguments,
-    const std::string& configuration,
-    std::size_t maximumBytes = lumen::kEditorLiveMaximumMessageBytes,
-    std::stop_token stop = {}) {
-    if (stop.stop_requested()) throw std::runtime_error("HTTPS request cancelled");
-    return lumen::detail::readBoundedProcess(
-        startCurl(arguments, configuration), maximumBytes, stop);
-}
-
 #if !defined(_WIN32)
+using lumen::detail::ProcessResult;
+
 ProcessResult runSecretProvider(
     const std::string& executable,
     const std::vector<std::string>& arguments,
@@ -2040,24 +1960,7 @@ ProcessResult runSecretProvider(
         written += count;
     }
     SDL_CloseIO(processInput);
-    std::size_t size{};
-    int exitCode{-1};
-    void* bytes = SDL_ReadProcess(process, &size, &exitCode);
-    ProcessResult result;
-    result.exitCode = exitCode;
-    if (size > 8U * 1024U * 1024U) {
-        if (bytes) SDL_free(bytes);
-        SDL_DestroyProcess(process);
-        throw std::runtime_error(
-            "The credential provider returned too much data");
-    }
-    if (bytes) {
-        result.output.assign(
-            static_cast<const char*>(bytes), size);
-        SDL_free(bytes);
-    }
-    SDL_DestroyProcess(process);
-    return result;
+    return lumen::detail::readBoundedProcess(process, 8U * 1024U * 1024U);
 }
 #endif
 
@@ -2463,28 +2366,17 @@ void saveRuntimeCredentialUnlocked(const RuntimeCredential& credential) {
 RuntimeCredential refreshRuntimeCredential(
     RuntimeCredential credential,
     const std::string& endpoint) {
-    std::ostringstream config;
-    config << curlConfiguration(credential, 20)
-           << "header = \"Content-Type: application/json\"\n"
-           << "request = \"POST\"\n"
-           << "data = \"{\\\"refresh_token\\\":\\\""
-           << credential.refreshToken
-           << "\\\"}\"\n";
-    const ProcessResult refreshed = runCurl(
-        {
-            "--silent",
-            "--show-error",
-            "--config",
-            "-",
-            endpointApiBase(endpoint) + "/auth/refresh",
-        },
-        config.str());
-    if (refreshed.exitCode != 0) {
+    // A started rotation must finish even if the editor closes. Its successor
+    // is persisted under the original session generation below.
+    const auto payload = "{\"refresh_token\":\"" + credential.refreshToken + "\"}";
+    const auto refreshed = lumen::requestEditorHttp(
+        endpointApiBase(endpoint) + "/auth/refresh", credential.accessToken,
+        {.method = lumen::EditorHttpMethod::Post, .json = payload});
+    if (refreshed.status != 200) {
         throw std::runtime_error(
             "Editor session refresh failed; sign in from Account");
     }
-    const JsonValue response =
-        JsonParser(refreshed.output).parse();
+    const JsonValue response = JsonParser(refreshed.body).parse();
     const std::string accessToken = jsonString(
         response, {"access_token", "accessToken"});
     const std::string accessExpires = jsonString(
@@ -2614,22 +2506,6 @@ void protectManagedDirectory(const std::filesystem::path& path) {
 #endif
 }
 
-void protectManagedFile(const std::filesystem::path& path) {
-    std::error_code error;
-    std::filesystem::permissions(
-        path,
-        std::filesystem::perms::owner_read
-            | std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::replace,
-        error);
-#if !defined(_WIN32)
-    if (error) {
-        throw std::runtime_error(
-            "Could not restrict managed editor cache file permissions");
-    }
-#endif
-}
-
 // Only the newly allocated child belongs to us. The parent can be a
 // system temporary directory whose permissions must remain untouched.
 std::filesystem::path createPrivateChildDirectory(
@@ -2669,41 +2545,6 @@ std::filesystem::path createManagedTransferDirectory(
 std::filesystem::path createRendererSmokeDirectory() {
     return createPrivateChildDirectory(
         std::filesystem::temp_directory_path(), "lumensight-renderer-smoke-");
-}
-
-std::string curlQuoted(std::string_view value) {
-    if (std::any_of(
-            value.begin(), value.end(),
-            [](unsigned char character) {
-                return character == 0 || character == '\r'
-                    || character == '\n';
-            })) {
-        throw std::runtime_error(
-            "Managed editor transport value contains unsafe characters");
-    }
-    std::string result{"\""};
-    result.reserve(value.size() + 2);
-    for (const char character : value) {
-        if (character == '\\' || character == '"') {
-            result.push_back('\\');
-        }
-        result.push_back(character);
-    }
-    result.push_back('"');
-    return result;
-}
-
-std::string readManagedHeaders(const std::filesystem::path& path) {
-    const auto size = std::filesystem::file_size(path);
-    if (size == 0 || size > 1024U * 1024U) {
-        throw std::runtime_error("Managed world response headers have an invalid size");
-    }
-    std::ifstream stream(path, std::ios::binary);
-    auto bytes = lumen::detail::readFileBytes(stream, size);
-    if (!bytes) {
-        throw std::runtime_error("Could not read the managed world response headers");
-    }
-    return std::move(*bytes);
 }
 
 struct WorldVersion {
@@ -2798,12 +2639,13 @@ WorldVersion fetchWriterVersion(
     std::stop_token stop = {}) {
     const auto url = endpointApiBase(local.endpoint)
         + "/homes/" + percentEncodePath(target.homeId) + "/world";
-    const auto response = lumen::readEditorHttp(url, local.token,
-        {.timeoutSeconds = 4, .maximumBytes = 64U * 1024U, .headersOnly = true}, stop);
-    if (!response) {
+    const auto response = lumen::requestEditorHttp(url, local.token,
+        {.method = lumen::EditorHttpMethod::Head, .timeoutSeconds = 4,
+         .maximumHeaderBytes = 64U * 1024U}, stop);
+    if (response.status != 200) {
         throw std::runtime_error("Unable to verify the local writer's current world. Check its connection and version.");
     }
-    return responseWorldVersion(*response);
+    return responseWorldVersion(response.headers);
 }
 
 std::filesystem::path managedHomeCache(
@@ -2866,21 +2708,19 @@ fetchCloudRuntimeSnapshot(
         + "/homes/" + percentEncodePath(target.homeId)
         + "/runtime";
     const auto request = [&] {
-        return lumen::readEditorHttp(runtimeUrl, credential.accessToken, {}, stop);
+        return lumen::requestEditorHttp(runtimeUrl, credential.accessToken, {}, stop);
     };
     auto response = request();
-    if (!response) {
+    if (response.status == 401) {
         if (stop.stop_requested()) throw std::runtime_error("Runtime request cancelled");
-        // An in-flight refresh must finish publishing its rotated credential.
-        credential = refreshRuntimeCredential(
-            std::move(credential), target.endpoint);
+        credential = refreshRuntimeCredential(std::move(credential), target.endpoint);
         response = request();
     }
-    if (!response) {
+    if (response.status != 200) {
         throw std::runtime_error(
             "Could not fetch the selected home's runtime state");
     }
-    return decodeRuntimeSnapshot(*response, target.homeId);
+    return decodeRuntimeSnapshot(response.body, target.homeId);
 }
 
 std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
@@ -2893,15 +2733,15 @@ fetchLocalRuntimeSnapshot(
         endpointApiBase(credential.endpoint)
         + "/homes/" + percentEncodePath(target.homeId)
         + "/runtime";
-    const auto response = lumen::readEditorHttp(runtimeUrl, credential.token,
+    const auto response = lumen::requestEditorHttp(runtimeUrl, credential.token,
         {.timeoutSeconds = maximumSeconds}, stop);
-    if (!response) {
+    if (response.status != 200) {
         throw std::runtime_error(
             "Could not fetch runtime state from the bound local edge");
     }
     auto snapshot =
         std::make_shared<lumen::EditorLiveRuntimeSnapshot>(
-            *decodeRuntimeSnapshot(*response, target.homeId));
+            *decodeRuntimeSnapshot(response.body, target.homeId));
     snapshot->source = lumen::EditorRuntimeSource::LocalEdge;
     snapshot->cloudReachable = false;
     if (!snapshot->edgeReachable) {
@@ -2942,74 +2782,48 @@ ManagedWorldSession loadManagedWorld(
     const std::optional<LocalEdgeCredential> local =
         localEdgeCredential(credential, target.homeId);
     auto working = std::make_unique<ManagedWorkingCopy>(target);
-    const auto headers = working->directory / "response.headers";
-    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
-        runtime;
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot> runtime;
     bool downloadedFromLocal{};
-    ProcessResult response;
-    const auto requestWorld = [&](const std::string& endpoint,
-                                  const std::string& configuration) {
-        std::error_code ignored;
-        std::filesystem::remove(headers, ignored);
-        std::ostringstream config;
-        config << configuration
-               << "dump-header = "
-               << curlQuoted(pathToUtf8(headers)) << '\n';
-        return runCurl(
-            {
-                "--silent",
-                "--show-error",
-                "--config",
-                "-",
-                endpointApiBase(endpoint)
-                    + "/homes/"
-                    + percentEncodePath(target.homeId)
-                    + "/world",
-            },
-            config.str(), lumen::ManagedWorldBundleLimits{}.maxArchiveBytes, stop);
+    lumen::EditorHttpResponse response;
+    const auto requestWorld = [&](const std::string& endpoint, const std::string& token) {
+        const auto url = endpointApiBase(endpoint)
+            + "/homes/" + percentEncodePath(target.homeId) + "/world";
+        return lumen::requestEditorHttp(url, token,
+            {.timeoutSeconds = 60,
+             .maximumBytes = lumen::ManagedWorldBundleLimits{}.maxArchiveBytes,
+             .maximumHeaderBytes = 1024U * 1024U}, stop);
     };
     if (local) {
         try {
-            runtime =
-                fetchLocalRuntimeSnapshot(target, *local, 20, stop);
-            response = requestWorld(
-                local->endpoint,
-                bearerCurlConfiguration(local->token, 60));
-            downloadedFromLocal = response.exitCode == 0;
+            runtime = fetchLocalRuntimeSnapshot(target, *local, 20, stop);
+            response = requestWorld(local->endpoint, local->token);
+            downloadedFromLocal = response.status == 200;
         } catch (const std::exception&) {
             downloadedFromLocal = false;
         }
     }
     if (!downloadedFromLocal) {
         if (stop.stop_requested()) throw std::runtime_error("World review cancelled");
-        runtime =
-            fetchCloudRuntimeSnapshot(target, credential, stop);
-        const auto cloudRequest = [&]() {
-            return requestWorld(
-                target.endpoint,
-                curlConfiguration(credential, 60));
-        };
-        response = cloudRequest();
-        if (response.exitCode != 0) {
-            credential = refreshRuntimeCredential(
-                std::move(credential), target.endpoint);
-            response = cloudRequest();
+        runtime = fetchCloudRuntimeSnapshot(target, credential, stop);
+        response = requestWorld(target.endpoint, credential.accessToken);
+        if (response.status == 401) {
+            if (stop.stop_requested()) throw std::runtime_error("World review cancelled");
+            credential = refreshRuntimeCredential(std::move(credential), target.endpoint);
+            response = requestWorld(target.endpoint, credential.accessToken);
         }
-        if (response.exitCode != 0) {
+        if (response.status != 200) {
             throw std::runtime_error(
                 "Could not download the selected home's world "
                 "snapshot from its edge or control plane");
         }
     }
-    protectManagedFile(headers);
-    auto version = responseWorldVersion(readManagedHeaders(headers),
+    auto version = responseWorldVersion(response.headers,
         downloadedFromLocal ? std::nullopt : std::optional{runtime->worldRevision});
-    std::filesystem::remove(headers);
     if (version.revision != runtime->worldRevision) {
         throw std::runtime_error("The active world changed during download. Review the new layout.");
     }
     {
-        const auto content = std::as_bytes(std::span{response.output});
+        const auto content = std::as_bytes(std::span{response.body});
         if (content.empty() || lumen::managedWorldSha256(content) != version.digest) {
             throw std::runtime_error(
                 "Managed world snapshot failed content-addressed "
@@ -3017,7 +2831,7 @@ ManagedWorldSession loadManagedWorld(
         }
         lumen::ManagedWorldBundle::extractTar(content, working->projectPath());
     }
-    std::string{}.swap(response.output);
+    response = {};
     auto confirmedRuntime =
         downloadedFromLocal
             ? fetchLocalRuntimeSnapshot(target, *local, 20, stop)
@@ -3069,29 +2883,13 @@ ManagedPublication publishManagedWorld(
 
     auto working = std::make_unique<ManagedWorkingCopy>(target);
     const auto stagedProject = working->projectPath();
-    const auto payload = working->directory / "request.json";
     lumen::WorldProjectStore::save(stagedProject, snapshot, &buffer);
     std::string digest;
+    std::string payload;
     {
-        const std::vector<std::byte> bundle =
-            lumen::ManagedWorldBundle::packTar(stagedProject);
+        const auto bundle = lumen::ManagedWorldBundle::packTar(stagedProject);
         digest = lumen::managedWorldSha256(bundle);
-        std::ofstream stream(
-            payload, std::ios::binary | std::ios::trunc);
-        if (!stream) {
-            throw std::runtime_error(
-                "Could not stage the managed world upload");
-        }
-        stream << "{\"content_base64\":\""
-               << lumen::managedWorldBase64(bundle)
-               << "\",\"expected_world_revision\":"
-               << expectedWorldRevision << "}\n";
-        stream.close();
-        if (!stream) {
-            throw std::runtime_error(
-                "Could not stage the managed world upload");
-        }
-        protectManagedFile(payload);
+        payload = lumen::managedWorldUploadJson(bundle, expectedWorldRevision);
     }
 
     // The selected binding or active revision may have changed during encoding.
@@ -3120,55 +2918,35 @@ ManagedPublication publishManagedWorld(
         "editor-world-"
         + std::to_string(expectedWorldRevision)
         + '-' + digest;
-    const auto request = [&]() {
-        std::ostringstream config;
-        config << bearerCurlConfiguration(local->token, 90)
-               << "header = "
-               << curlQuoted("Content-Type: application/json")
-               << '\n'
-               << "header = "
-               << curlQuoted(
-                   "Idempotency-Key: " + idempotencyKey)
-               << '\n'
-               << "request = \"PUT\"\n"
-               << "data-binary = "
-               << curlQuoted(
-                   "@" + pathToUtf8(payload))
-               << '\n';
-        return runCurl(
-            {
-                "--silent",
-                "--show-error",
-                "--config",
-                "-",
-                worldUrl,
-            },
-            config.str(), lumen::kEditorLiveMaximumMessageBytes, stop);
-    };
-    ProcessResult response;
+    // The writer may commit before its connection drops. Never replay the PUT.
+    lumen::EditorHttpResponse response;
     try {
-        response = request();
+        response = lumen::requestEditorHttp(worldUrl, local->token,
+            {.method = lumen::EditorHttpMethod::Put, .timeoutSeconds = 90,
+             .json = payload, .idempotencyKey = idempotencyKey}, stop);
     } catch (const std::exception&) {
         throw PublicationNeedsReview("The writer did not confirm the upload. Review the active layout.");
     }
-    // Never turn a committed receipt into a failed save because of cleanup.
-    std::error_code ignored;
-    std::filesystem::remove(payload, ignored);
-    if (response.exitCode != 0) {
-        if (response.output.find("inactive_edge_lease") != std::string::npos) {
-            throw std::runtime_error(
-                "The bound edge no longer holds this home's active writer lease. Select the active edge.");
-        }
-        if (response.output.find("revision_conflict") != std::string::npos) {
-            throw PublicationNeedsReview("The active layout changed. Review it before publishing.");
-        }
+    if (response.status != 200 && response.status != 409) {
         throw PublicationNeedsReview("The writer did not confirm the upload. Review the active layout.");
     }
     JsonValue result;
     try {
-        result = JsonParser(response.output).parse();
+        result = JsonParser(response.body).parse();
     } catch (const std::exception&) {
         throw PublicationNeedsReview("The writer returned an unreadable commit receipt. Review the active layout.");
+    }
+    if (response.status == 409) {
+        const auto* error = jsonField(result, {"error"});
+        const auto code = error ? jsonString(*error, {"code"}) : std::string{};
+        if (code == "inactive_edge_lease") {
+            throw std::runtime_error(
+                "The bound edge no longer holds this home's active writer lease. Select the active edge.");
+        }
+        if (code == "revision_conflict") {
+            throw PublicationNeedsReview("The active layout changed. Review it before publishing.");
+        }
+        throw PublicationNeedsReview("The writer did not confirm the upload. Review the active layout.");
     }
     const std::string storedDigest =
         jsonString(result, {"digest"});
@@ -3412,9 +3190,11 @@ private:
             try {
                 const auto url = endpointApiBase(binding->endpoint)
                     + "/homes/" + percentEncodePath(target_.homeId) + "/sight";
-                const auto response = lumen::readEditorHttp(url, binding->token,
+                const auto response = lumen::requestEditorHttp(url, binding->token,
                     {.timeoutSeconds = 2, .maximumBytes = 1024U * 1024U}, stop);
-                if (response) sample = decodeLocalSight(*response, target_.homeId, requestedAt);
+                if (response.status == 200) {
+                    sample = decodeLocalSight(response.body, target_.homeId, requestedAt);
+                }
             } catch (const std::exception&) {
                 // Unavailable evidence clears the ray without creating a detection.
             }

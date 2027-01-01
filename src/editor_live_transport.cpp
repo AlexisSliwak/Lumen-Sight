@@ -14,6 +14,7 @@
 #include <exception>
 #include <iomanip>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -415,7 +416,7 @@ struct HttpBuffer {
     }
 };
 
-bool performHttpRead(CURL* request, std::stop_token stop) {
+bool performHttpRequest(CURL* request, std::stop_token stop) {
     // Wake an idle socket immediately on shutdown, including before the first byte.
     const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(
         curl_multi_init(), curl_multi_cleanup);
@@ -437,17 +438,27 @@ bool performHttpRead(CURL* request, std::stop_token stop) {
 
 } // namespace
 
-std::optional<std::string> readEditorHttp(
+EditorHttpResponse requestEditorHttp(
     const std::string& url, const std::string& bearerToken,
-    EditorHttpRead options, std::stop_token stop) {
+    EditorHttpRequest options, std::stop_token stop) {
     if (stop.stop_requested()) throw std::runtime_error("HTTPS request cancelled");
+    const bool put = options.method == EditorHttpMethod::Put;
+    const bool sendsJson = put || options.method == EditorHttpMethod::Post;
+    const bool hasBody = !options.json.empty();
+    const bool hasKey = !options.idempotencyKey.empty();
+    const auto unsafeHeader = [](std::string_view value) {
+        return std::any_of(value.begin(), value.end(),
+            [](unsigned char ch) { return std::iscntrl(ch) || std::isspace(ch); });
+    };
     if (options.timeoutSeconds <= 0 || options.maximumBytes == 0
-        || bearerToken.empty() || std::any_of(bearerToken.begin(), bearerToken.end(),
-            [](unsigned char ch) { return std::iscntrl(ch) || std::isspace(ch); })) {
+        || bearerToken.empty() || unsafeHeader(bearerToken)
+        || sendsJson != hasBody || put != hasKey || unsafeHeader(options.idempotencyKey)) {
         throw std::invalid_argument("Invalid managed editor request");
     }
     ensureCurlGlobal();
     HttpBuffer body{options.maximumBytes, {}, {}};
+    HttpBuffer headers{options.maximumHeaderBytes, {}, {}};
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> fields(nullptr, curl_slist_free_all);
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> request(
         curl_easy_init(), curl_easy_cleanup);
     const auto set = [&](CURLoption key, auto value) {
@@ -475,21 +486,38 @@ std::optional<std::string> readEditorHttp(
     }
 #endif
     if (!ca.empty()) set(CURLOPT_CAINFO, ca.c_str());
-    if (options.headersOnly) {
-        set(CURLOPT_NOBODY, 1L);
-        set(CURLOPT_HEADER, 1L);
+    if (options.method == EditorHttpMethod::Head) set(CURLOPT_NOBODY, 1L);
+    if (options.maximumHeaderBytes) {
+        set(CURLOPT_HEADERFUNCTION, &HttpBuffer::append);
+        set(CURLOPT_HEADERDATA, &headers);
+    }
+    if (sendsJson) {
+        fields.reset(curl_slist_append(nullptr, "Content-Type: application/json"));
+        if (!fields) throw std::bad_alloc();
+        if (put) {
+            const auto key = "Idempotency-Key: " + std::string(options.idempotencyKey);
+            if (!curl_slist_append(fields.get(), key.c_str())) throw std::bad_alloc();
+            set(CURLOPT_CUSTOMREQUEST, "PUT");
+        }
+        set(CURLOPT_HTTPHEADER, fields.get());
+        // The caller owns the immutable JSON until this synchronous transfer ends.
+        set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(options.json.size()));
+        set(CURLOPT_POSTFIELDS, options.json.data());
     }
     set(CURLOPT_WRITEFUNCTION, &HttpBuffer::append);
     set(CURLOPT_WRITEDATA, &body);
-    const bool success = performHttpRead(request.get(), stop);
+    const bool success = performHttpRequest(request.get(), stop);
     if (stop.stop_requested()) throw std::runtime_error("HTTPS request cancelled");
+    if (headers.failure) std::rethrow_exception(headers.failure);
     if (body.failure) std::rethrow_exception(body.failure);
     long status{};
-    if (!success || curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK
-        || status >= 400) return std::nullopt;
-    // Redirects and partial responses cannot be fixed by rotating a credential.
-    if (status != 200) throw std::runtime_error("Unexpected managed editor HTTP status");
-    return std::move(body.bytes);
+    if (!success || curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) {
+        return {};
+    }
+    if (status != 200 && (status < 400 || status >= 600)) {
+        throw std::runtime_error("Unexpected managed editor HTTP status");
+    }
+    return {status, std::move(body.bytes), std::move(headers.bytes)};
 }
 
 std::string canonicalEditorEndpoint(std::string endpoint) {

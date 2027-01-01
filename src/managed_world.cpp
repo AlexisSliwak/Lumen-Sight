@@ -723,14 +723,18 @@ void ManagedWorldBundle::extractTar(
     }
 }
 
-std::string managedWorldBase64(
-    std::span<const std::byte> content) {
+namespace {
+
+// Encode directly into the final request to avoid a second full archive copy.
+std::string encodeBase64(std::span<const std::byte> content,
+                         std::string_view prefix, std::string_view suffix) {
     static constexpr char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         "abcdefghijklmnopqrstuvwxyz"
         "0123456789+/";
     std::string result;
-    result.reserve((content.size() + 2U) / 3U * 4U);
+    result.reserve(prefix.size() + (content.size() + 2U) / 3U * 4U + suffix.size());
+    result.append(prefix);
     for (std::size_t offset = 0; offset < content.size();
          offset += 3) {
         const std::uint32_t first = byteValue(content[offset]);
@@ -751,7 +755,20 @@ std::string managedWorldBase64(
             offset + 2 < content.size()
             ? alphabet[value & 0x3fU] : '=');
     }
+    result.append(suffix);
     return result;
+}
+
+} // namespace
+
+std::string managedWorldBase64(std::span<const std::byte> content) {
+    return encodeBase64(content, {}, {});
+}
+
+std::string managedWorldUploadJson(
+    std::span<const std::byte> archive, std::uint64_t expectedRevision) {
+    return encodeBase64(archive, R"({"content_base64":")",
+        R"(","expected_world_revision":)" + std::to_string(expectedRevision) + "}\n");
 }
 
 std::string managedWorldSha256(

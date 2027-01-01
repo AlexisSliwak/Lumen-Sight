@@ -704,7 +704,7 @@ if(BUILD_TESTING)
             lumen_register_test(
                 NAME editor_live_http
                 SUITE editor
-                DISPLAY "Bounded native editor HTTP reads"
+                DISPLAY "Bounded native editor HTTP transfers"
                 COMMAND
                     "${LUMEN_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_live_http_integration.mjs"

@@ -1115,14 +1115,20 @@ The native editor validates `--home` and `--endpoint`, rejects endpoint
 userinfo/query credentials, and refuses credential flags. The account
 credential and selected home's local-edge binding are read through the
 platform secure credential provider. Runtime fan-out remains on the
-authenticated cloud Protobuf WebSocket. The editor uses libcurl in process
-for runtime snapshots, local sight and the local writer's world revision.
-Only a complete HTTP 200 response is accepted. These reads reject redirects
-and stop at 8 MiB for runtime, 1 MiB for sight or 64 KiB for revision headers.
-World transfers and credential refresh still use the curl executable.
-Both paths honor `CURL_CA_BUNDLE`. Binary world downloads stop at 64 MiB.
-The editor discards oversized responses before parsing or publishing a staged world.
-Background runtime reads, publication requests and WebSocket connection
+authenticated cloud Protobuf WebSocket. The editor handles all HTTP requests
+in process with libcurl, including world transfers and session renewal. It
+honors `CURL_CA_BUNDLE` and rejects redirects and partial responses. A
+successful result requires HTTP 200. Runtime, refresh and receipt bodies
+stop at 8 MiB, sight at 1 MiB and writer HEAD responses at 64 KiB. The
+archive and its response headers have separate limits of 64 MiB and 1 MiB.
+The writer receives the reviewed archive in one JSON request with a stable
+idempotency key. There is no temporary upload file. A conflict uses the
+edge's structured HTTP 409 error code. An uncertain receipt requires
+review before another save.
+
+A cloud runtime or world read can renew the session once on HTTP 401.
+Network outages, forbidden responses and server errors cannot trigger
+renewal. Background reads, publication requests and WebSocket connection
 attempts honor shutdown cancellation. An already-started token refresh
 finishes and persists its rotated credentials before exit. The editor verifies
 the digest against the downloaded bytes and extracts them directly into a

@@ -265,10 +265,13 @@ serialization; prepare versus commit; catalog/files/oracle rollback; publication
 after persistence; lost/duplicate/old ACKs; newer offline worlds during reconnect;
 same-key/different-world conflicts; stale runtime snapshots; cloud reachable
 while edge unavailable. Read-only cloud fallback must not become a save path.
+Check separate header and archive limits, one PUT for an ambiguous receipt,
+and in-process transfers without a command-line HTTP client.
 
 **Evidence:** `edge/tests/authored-world.test.ts`, `active-world.test.ts`,
 `reconstruction.test.ts`, `edge-command-router.test.ts`,
 `tests/native_editor_local_world_integration.mjs`,
+[private Linux writer check](../../../../scripts/ci/test-editor-writer.sh),
 [e2e rollout](../../../../e2e/rollout/runner.ts).
 Inject native-readiness, file, database and cloud failures independently.
 **Owner boundary:** coordinator owns this cross-lane flow; native/edge/server each
@@ -291,6 +294,9 @@ across C++/JS; gaps, duplicates and stale snapshots; reconnect ordering;
 quiet socket cancellation; authentication before subscription; removed accounts;
 selected-home changes; canonical endpoint binding before token refresh/migration
 or local-edge access; endpoint path/port/IPv6; DPAPI/Keychain and permissions.
+Test one renewal on a cloud read's 401, no renewal on outage or denial and
+completion of a started rotation during shutdown. Exercise the Windows
+workspace helper's pipes without opening a console window.
 Compare Pending On/On/Pending Off, occupancy uncertainty, actual/desired state,
 stale/error display and read-only state across every supported client.
 Delay a telemetry commit and send consecutive binary readings around a gap,
@@ -327,7 +333,7 @@ Check request identity, accepted receipts and later readings separately.
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
 `server/tests/edge-control.test.ts`, `server/tests/socket-work-queue.test.ts`,
 `mobile/__tests__/live.test.ts`, `mobile/__tests__/api.test.ts`,
-[native HTTP reads](../../../../tests/editor_live_http_integration.mjs),
+[native HTTP transfers](../../../../tests/editor_live_http_integration.mjs),
 [native WebSocket](../../../../tests/editor_live_websocket_integration.mjs)
 and rollout parity.
 **Owner boundary:** client lane plus contract-owner challenge; regenerate from

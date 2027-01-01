@@ -20,12 +20,18 @@ import {join, relative} from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 
-const [nativeEditor, portableEditor, openssl, tar, dpapi] =
+const [nativeEditor, portableEditor, openssl, tar, sessionHelper] =
   process.argv.slice(2);
-if (!nativeEditor || !portableEditor || !openssl || !tar || !dpapi) {
+if (!nativeEditor || !portableEditor || !openssl || !tar || !sessionHelper) {
   throw new Error(
-    'Expected native editor, portable editor, openssl, tar, and DPAPI helper paths.',
+    'Expected native editor, portable editor, openssl, tar, and session helper paths.',
   );
+}
+
+const linux = process.platform === 'linux';
+if (linux && (!process.env.DBUS_SESSION_BUS_ADDRESS || process.env.PATH !== join(process.env.HOME, 'bin')
+    || sessionHelper !== join(process.env.PATH, 'secret-tool'))) {
+  throw new Error('Use scripts/ci/test-editor-writer.sh for an isolated Linux keyring and helper path.');
 }
 
 const temporary = mkdtempSync(
@@ -241,6 +247,9 @@ try {
   let cloudRequests = 0;
   let refreshReplacement;
   let refreshResponses = 0;
+  let refreshAttempts = 0;
+  let cloudWorldStatus;
+  let cloudWorldGets = 0;
   let oversizedRuntime = false;
   let quietRecovery = false;
   let sightGets = 0;
@@ -328,7 +337,8 @@ try {
         localPuts += 1;
         if (
           typeof request.headers['idempotency-key'] !== 'string' ||
-          !request.headers['idempotency-key'].startsWith('editor-world-0-')
+          !request.headers['idempotency-key'].startsWith('editor-world-0-') ||
+          request.headers['content-type'] !== 'application/json'
         ) {
           json(response, 400, {error: {code: 'missing_idempotency'}});
           return;
@@ -349,6 +359,26 @@ try {
         sentReviewedEdit ||= committed.includes('writer-check') && committed.includes('reviewed');
         if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 350));
         const digest = createHash('sha256').update(committed).digest('hex');
+        if (request.headers['idempotency-key'] !== `editor-world-0-${digest}`) {
+          json(response, 400, {error: {code: 'changed_idempotency_key'}});
+          return;
+        }
+        if (receiptMode === 'inactive') {
+          json(response, 409, {error: {code: 'inactive_edge_lease'}});
+          return;
+        }
+        if (receiptMode === 'ambiguous') {
+          json(response, 409, {error: {code: 'unknown', message: 'Possible inactive_edge_lease'}});
+          return;
+        }
+        if (receiptMode === 'conflict') {
+          json(response, 409, {error: {code: 'revision_conflict'}});
+          return;
+        }
+        if (receiptMode === 'redirect') {
+          response.writeHead(307, {location: '/unexpected'}).end();
+          return;
+        }
         if (receiptMode === 'dropped') {
           response.destroy();
           return;
@@ -369,10 +399,23 @@ try {
   localServer.on('request', () => { localRequests += 1; });
   const localPort = await listen(localServer);
 
-  cloudServer = createHttpServer((request, response) => {
+  cloudServer = createHttpServer(async (request, response) => {
     lastRequest = request.url === '/api/v2/auth/refresh' ? 'cloud refresh' : 'cloud API';
     cloudRequests += 1;
-    if (quietRecovery && request.url === '/api/v2/homes/' + homeId + '/runtime') {
+    if (request.method === 'PUT') cloudPuts += 1;
+    if (cloudWorldStatus && request.url === `/api/v2/homes/${homeId}/world`) {
+      cloudWorldGets += 1;
+      if (request.method !== 'GET') return json(response, 405, {});
+      if (cloudWorldStatus === 401 && request.headers.authorization === 'Bearer rotated-access-token') {
+        // Hosted downloads use the runtime revision when this header is absent.
+        response.writeHead(200, {'content-type': 'application/octet-stream', etag: `"${initialDigest}"`});
+        response.end(initialBundle);
+        return;
+      }
+      json(response, cloudWorldStatus, {error: {code: 'world_unavailable'}});
+      return;
+    }
+    if ((quietRecovery || cloudWorldStatus) && request.url === `/api/v2/homes/${homeId}/runtime`) {
       json(response, 200, {home_id: homeId, event_sequence: 7, world_revision: 0,
         config_revision: 2, lifecycle: 'shadow', edge: {state: 'online'}});
       return;
@@ -384,9 +427,23 @@ try {
       response.end();
       return;
     }
-    if (request.url === '/api/v2/auth/refresh' && refreshReplacement) {
+    if (refreshReplacement && request.url === `/api/v2/homes/${homeId}/runtime`) {
+      json(response, 401, {error: {code: 'unauthorized'}});
+      return;
+    }
+    if (request.url === '/api/v2/auth/refresh') {
+      refreshAttempts += 1;
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      if ((!refreshReplacement && cloudWorldStatus !== 401)
+          || request.method !== 'POST' || request.headers['content-type'] !== 'application/json'
+          || request.headers.authorization !== 'Bearer original-access-token'
+          || body !== JSON.stringify({refresh_token: 'original-refresh-token'})) {
+        json(response, 400, {error: {code: 'unexpected_refresh'}});
+        return;
+      }
       // The response is in flight while another CLI process replaces storage.
-      writeFileSync(sessionPath, JSON.stringify(refreshReplacement), {mode: 0o600});
+      if (refreshReplacement) writeFileSync(sessionPath, JSON.stringify(refreshReplacement), {mode: 0o600});
       refreshResponses += 1;
       json(response, 200, {
         accessToken: 'rotated-access-token',
@@ -396,7 +453,6 @@ try {
       });
       return;
     }
-    if (request.method === 'PUT') cloudPuts += 1;
     json(response, 503, {error: {code: 'cloud_offline'}});
   });
   cloudServer.on('upgrade', (request, socket) => {
@@ -461,6 +517,7 @@ try {
       exit: result.code,
       signal: result.signal,
       stdoutBytes: Buffer.byteLength(result.stdout),
+      stderrBytes: Buffer.byteLength(result.stderr), lastRequest,
       expectedError,
       errorMatched: expectedError && result.stderr.includes(expectedError),
       sessionChanged: priorSession === undefined ? undefined : sessionChanged(priorSession),
@@ -495,6 +552,8 @@ try {
     throw new Error('An untrusted controller must receive no HTTP requests before cloud fallback. '
       + describeRun(untrusted));
   }
+
+  if (refreshAttempts !== 0) throw new Error('Cloud outages must not rotate the desktop session.');
 
   const result = await runEditor(
     'publish reviewed edit',
@@ -547,17 +606,19 @@ try {
   }
   metadataRevision = '0';
   metadataDigest = initialDigest;
-  for (const mode of ['dropped', 'different']) {
+  for (const mode of ['dropped', 'different', 'conflict', 'redirect', 'inactive', 'ambiguous']) {
     receiptMode = mode;
     const priorPuts = localPuts;
     const unconfirmed = await runEditor(`${mode} receipt`, [
       '--home', homeId, '--endpoint', cloudEndpoint,
       '--managed-save-smoke-test', '--renderer=portable',
     ], environment);
-    const expected = 'Publication unconfirmed. Editor open for review.';
+    const expected = mode === 'inactive' ? 'Select the active edge.'
+      : 'Publication unconfirmed. Editor open for review.';
     if (unconfirmed.code !== 5 || localPuts !== priorPuts + 1 || cloudPuts !== 0
+        || (mode === 'conflict' && !unconfirmed.stderr.includes('active layout changed'))
         || !unconfirmed.stderr.includes(expected)) {
-      throw new Error(`A ${mode} receipt must keep the editor open without replaying the PUT. `
+      throw new Error(`The ${mode} receipt must keep the editor open without replaying the PUT. `
         + describeRun(unconfirmed, expected));
     }
   }
@@ -662,6 +723,23 @@ try {
   if (oversized.code !== 2 || !oversized.stderr.includes('response exceeded the client byte limit')) {
     throw new Error('Native editor did not reject an oversized chunked runtime response at its byte boundary.');
   }
+  if (refreshAttempts !== 0) throw new Error('An offline cloud or a rejected transfer started a token refresh.');
+  for (const status of [403, 503, 401]) {
+    writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
+    cloudWorldStatus = status;
+    cloudWorldGets = 0;
+    const before = refreshAttempts;
+    const hosted = await runEditor(`hosted world HTTP ${status}`, [
+      '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
+    ], environment);
+    cloudWorldStatus = undefined;
+    const expired = status === 401;
+    if (hosted.signal || hosted.code !== (expired ? 0 : 2) || cloudPuts !== 0
+        || cloudWorldGets !== (expired ? 2 : 1) || refreshAttempts - before !== (expired ? 1 : 0)
+        || (expired && !hosted.stdout.includes('SDL driver: software'))) {
+      throw new Error('Only an expired session permits one refresh and one retry. ' + describeRun(hosted));
+    }
+  }
   for (const replacement of [
     {endpoint: 'https://new-account.invalid', tokens: originalTokens},
     {endpoint: cloudEndpoint},
@@ -672,17 +750,25 @@ try {
     writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
     refreshReplacement = replacement;
     const previousResponses = refreshResponses;
+    const previousAttempts = refreshAttempts;
     const failedRuntime = await runEditor('refresh during session replacement', [
       '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
     ], environment);
-    if (failedRuntime.code !== 2 || refreshResponses !== previousResponses + 1) {
+    if (failedRuntime.code !== 2 || refreshResponses !== previousResponses + 1
+        || refreshAttempts !== previousAttempts + 1) {
       throw new Error('Session race fixture did not execute exactly one refresh.');
     }
     let persisted = JSON.parse(readFileSync(sessionPath, 'utf8'));
     if (persisted.version === 2) {
-      const decoded = command(dpapi, ['unprotect'], {
-        input: Buffer.from(persisted.protected_payload, 'base64'),
-      });
+      if (linux && persisted.protection !== 'linux-secret-service') {
+        throw new Error('Expected a protected Linux desktop session.');
+      }
+      const decoded = linux
+        ? command(sessionHelper, ['lookup', 'application', 'lumensight',
+          'kind', 'cli-session', 'reference', persisted.reference])
+        : command(sessionHelper, ['unprotect'], {
+          input: Buffer.from(persisted.protected_payload, 'base64'),
+        });
       persisted = JSON.parse(decoded.stdout);
     }
     if (replacement.selectedHomeId) {

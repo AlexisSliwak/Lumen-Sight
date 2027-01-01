@@ -129,10 +129,22 @@ default docking layout and leave the operator's saved layout intact.
 The desktop test launcher removes each temporary profile once Electron exits,
 when Chromium has released its cache files.
 
+The editor handles managed requests with its linked libcurl library. It
+does not need a `curl` executable on the user's path. On Windows the
+workspace service uses private pipes without opening a console window.
+
 The `editor_live_http` test uses a loopback server to check bearer
-authentication, response limits, redirects, partial replies, timeouts and
-cancellation. The `native_editor_local_world` fixture also verifies that an
-untrusted local controller receives no HTTP requests before cloud fallback.
+authentication, response limits, uploads, redirects, partial replies,
+timeouts and cancellation. The `native_editor_local_world` fixture verifies
+that an untrusted local controller receives no HTTP requests before cloud
+fallback. It checks that cloud outages leave the session intact and that
+only an HTTP 401 can trigger one renewal and retry of a cloud read.
+An unconfirmed save stays open for review without repeating the upload.
+On Linux, run `bash scripts/ci/test-editor-writer.sh build/managed/debug`
+with a native build. It creates a temporary desktop and keyring, then
+limits the editor's search path to `secret-tool`. Both the full source
+check and Linux native CI run this test. Windows uses the DPAPI helper
+in the `native_editor_local_world` CTest.
 
 The `native_editor_local_world` test sets `LUMEN_SMOKE_RUNTIME_PENDING` to a
 private marker path for one managed smoke run. The test server creates it

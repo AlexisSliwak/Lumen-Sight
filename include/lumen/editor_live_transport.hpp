@@ -25,18 +25,31 @@ inline constexpr std::size_t kEditorLiveMaximumMessageBytes =
 
 [[nodiscard]] std::string canonicalEditorEndpoint(std::string endpoint);
 
-struct EditorHttpRead {
+enum class EditorHttpMethod { Get, Head, Post, Put };
+
+struct EditorHttpRequest {
+    EditorHttpMethod method{EditorHttpMethod::Get};
     long timeoutSeconds{20};
     std::size_t maximumBytes{kEditorLiveMaximumMessageBytes};
-    bool headersOnly{};
+    // Capture headers separately only when a world transfer needs them.
+    std::size_t maximumHeaderBytes{};
+    std::string_view json{};
+    std::string_view idempotencyKey{};
 };
 
-// Reads from a validated property endpoint. Transport errors and HTTP 4xx/5xx
-// return no value. Cancellation, unexpected statuses and size violations throw
-// before the caller can retry with a new credential.
-[[nodiscard]] std::optional<std::string> readEditorHttp(
+struct EditorHttpResponse {
+    // A zero status means the transfer failed. Never expose a partial body.
+    long status{};
+    std::string body;
+    std::string headers;
+};
+
+// Uses a validated property endpoint. Only 200 carries a successful result.
+// Preserve HTTP errors for session renewal and writer conflict handling.
+// Cancellation, redirects, partial responses and size violations throw.
+[[nodiscard]] EditorHttpResponse requestEditorHttp(
     const std::string& url, const std::string& bearerToken,
-    EditorHttpRead options, std::stop_token stop = {});
+    EditorHttpRequest options, std::stop_token stop = {});
 
 enum class EditorLiveFrameDisposition {
     Ignored,

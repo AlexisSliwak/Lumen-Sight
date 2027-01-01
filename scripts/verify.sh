@@ -29,6 +29,7 @@ pnpm install --frozen-lockfile
 cmake --build "$build" --config "$configuration" --target lumen_checks \
   --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 ctest --test-dir "$build" -C "$configuration" --output-on-failure
+if [[ $(uname -s) == Linux ]]; then bash scripts/ci/test-editor-writer.sh "$build"; fi
 
 # Studio smoke uses the generated guide and the services built by root tests.
 pnpm --dir guide-site install --frozen-lockfile

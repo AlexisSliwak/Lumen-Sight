@@ -8,14 +8,31 @@ if (!probe) throw new Error('Expected the editor live transport probe executable
 
 const reads = [];
 let child;
-const server = createServer((request, response) => {
+const server = createServer(async (request, response) => {
   reads.push(`${request.method} ${request.url}`);
   if (request.headers.authorization !== 'Bearer editor-read-fixture') {
     response.writeHead(401).end();
     return;
   }
+  if (request.method === 'POST' || request.method === 'PUT') {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const put = request.method === 'PUT';
+    assert.equal(request.headers['content-type'], 'application/json');
+    assert.equal(request.headers['idempotency-key'], put ? 'same-key' : undefined);
+    const expected = put ? {data: 'z'.repeat(1_100_000)} : {renew: true};
+    const received = Buffer.concat(chunks).toString('utf8');
+    assert.ok(received === JSON.stringify(expected), 'the JSON transfer changed in flight');
+  }
   switch (request.url) {
+    case '/renew':
+      response.writeHead(200).end('ok');
+      break;
+    case '/save':
+      response.writeHead(409).end('conflict');
+      break;
     case '/body':
+      response.setHeader('etag', '"world"');
       response.write('a\0');
       response.end('bc');
       break;
@@ -41,7 +58,7 @@ const server = createServer((request, response) => {
       break;
     case '/stall':
       // Confirm that a real request is pending before asking the reader to cancel.
-      child.stdin.end('x');
+      child.stdin.write('x');
       break;
     default:
       response.writeHead(404).end();
@@ -58,9 +75,10 @@ try {
   assert.equal(signal, null);
   assert.equal(code, 0);
   assert.deepEqual(reads, [
-    'GET /body', 'GET /body', 'HEAD /metadata', 'HEAD /metadata',
-    'GET /partial', 'GET /redirect', 'GET /unauthorized',
-    'GET /unavailable', 'GET /incomplete', 'GET /timeout', 'GET /stall',
+    'GET /body', 'GET /body', 'GET /body', 'HEAD /metadata', 'HEAD /metadata',
+    'GET /partial', 'GET /redirect', 'GET /incomplete', 'GET /unauthorized',
+    'GET /unavailable', 'POST /renew', 'PUT /save', 'PUT /redirect', 'POST /renew',
+    'GET /timeout', 'GET /stall', 'PUT /stall',
   ]);
 } finally {
   server.closeAllConnections();

@@ -399,11 +399,12 @@ void testStrictWebSocketAssembly() {
     require(rejected, "declared messages over the cap must fail early");
 }
 
-void testHttpReads(const std::string& base) {
+void testHttpRequests(const std::string& base) {
     using namespace std::chrono;
-    const auto read = [&](const std::string& path, lumen::EditorHttpRead options = {},
-                          std::stop_token stop = {}) {
-        return lumen::readEditorHttp(base + path, "editor-read-fixture", options, stop);
+    using Method = lumen::EditorHttpMethod;
+    const auto request = [&](const std::string& path, lumen::EditorHttpRequest options = {},
+                             std::stop_token stop = {}) {
+        return lumen::requestEditorHttp(base + path, "editor-read-fixture", options, stop);
     };
     const auto rejects = [](auto action, const char* expected) {
         try {
@@ -414,36 +415,66 @@ void testHttpReads(const std::string& base) {
         return false;
     };
 
-    require(read("/body", {.maximumBytes = 4}) == std::string("a\0bc", 4),
-            "a complete response at the exact limit must preserve all bytes");
-    require(rejects([&] { (void)read("/body", {.maximumBytes = 3}); }, "byte limit"),
+    const auto binary = request("/body", {.maximumBytes = 4, .maximumHeaderBytes = 1024});
+    require(binary.status == 200 && binary.body == std::string("a\0bc", 4)
+                && binary.headers.find("\"world\"") != std::string::npos,
+            "world data and headers must be independent at the exact byte limit");
+    require(rejects([&] { (void)request("/body", {.maximumBytes = 3}); }, "byte limit"),
             "the running body limit must apply without a declared length");
-    const auto headers = read("/metadata", {.maximumBytes = 1024, .headersOnly = true});
-    require(headers && headers->find("\"writer\"") != std::string::npos,
-            "a HEAD response must retain the writer tag without fetching the world");
-    require(rejects([&] { (void)read("/metadata", {.maximumBytes = 4, .headersOnly = true}); },
-                    "byte limit"), "writer headers must have a separate size limit");
-    require(rejects([&] { (void)read("/partial"); }, "status")
-                && rejects([&] { (void)read("/redirect"); }, "status"),
+    require(rejects([&] { (void)request("/body", {.maximumHeaderBytes = 4}); }, "byte limit"),
+            "a world GET must bound its headers independently from the archive");
+    const auto head = request("/metadata", {.method = Method::Head, .maximumHeaderBytes = 1024});
+    require(head.status == 200 && head.headers.find("\"writer\"") != std::string::npos
+                && head.body.empty(), "HEAD must retain the writer tag without fetching the world");
+    require(rejects([&] {
+        (void)request("/metadata", {.method = Method::Head, .maximumHeaderBytes = 4});
+    }, "byte limit"), "writer headers must have a separate size limit");
+    require(rejects([&] { (void)request("/partial"); }, "status")
+                && rejects([&] { (void)request("/redirect"); }, "status"),
             "partial responses and redirects must stop before retrying credentials");
-    require(!read("/unauthorized") && !read("/unavailable") && !read("/incomplete"),
-            "do not publish an error or a truncated response");
+    const auto incomplete = request("/incomplete");
+    require(request("/unauthorized").status == 401 && request("/unavailable").status == 503
+                && incomplete.status == 0 && incomplete.body.empty(),
+            "distinguish a rejected session, an outage and a broken connection");
+    const auto renewed = request("/renew", {.method = Method::Post, .json = R"({"renew":true})"});
+    require(renewed.status == 200 && renewed.body == "ok", "session POST lost its reply");
+    const auto payload = std::string("{\"data\":\"") + std::string(1'100'000, 'z') + "\"}";
+    const lumen::EditorHttpRequest put{
+        .method = Method::Put, .json = payload, .idempotencyKey = "same-key"};
+    const auto conflict = request("/save", put);
+    require(conflict.status == 409 && conflict.body == "conflict",
+            "a writer error must preserve its status and diagnostic");
+    require(rejects([&] { (void)request("/redirect", put); }, "status"),
+            "a writer must never forward a PUT on redirect");
+    require(rejects([&] {
+        (void)request("/renew", {.method = Method::Post, .maximumBytes = 1, .json = R"({"renew":true})"});
+    }, "byte limit"), "a session response must be bounded before parsing");
+    try {
+        (void)request("/unexpected",
+            {.method = Method::Put, .json = "{}", .idempotencyKey = "key\r\nOther: value"});
+        require(false, "invalid idempotency key was accepted");
+    } catch (const std::invalid_argument&) {
+        // No connection may be made with malformed headers.
+    }
     const auto start = steady_clock::now();
-    require(!read("/timeout", {.timeoutSeconds = 1}) && steady_clock::now() - start < seconds(4),
+    require(request("/timeout", {.timeoutSeconds = 1}).status == 0
+                && steady_clock::now() - start < seconds(4),
             "an unresponsive server must honor the read timeout");
 
     std::stop_source stopped;
     stopped.request_stop();
-    require(rejects([&] { (void)read("/unexpected", {}, stopped.get_token()); }, "cancelled"),
+    require(rejects([&] { (void)request("/unexpected", {}, stopped.get_token()); }, "cancelled"),
             "a cancelled read must stop before opening a connection");
-    std::stop_source pending;
-    std::jthread cancel([&] {
-        if (std::cin.get() == 'x') pending.request_stop();
-    });
-    const auto waiting = steady_clock::now();
-    require(rejects([&] { (void)read("/stall", {}, pending.get_token()); }, "cancelled")
-                && steady_clock::now() - waiting < seconds(4),
-            "a pending read must wake before its network timeout");
+    for (const auto& options : {lumen::EditorHttpRequest{}, put}) {
+        std::stop_source pending;
+        std::jthread cancel([&] {
+            if (std::cin.get() == 'x') pending.request_stop();
+        });
+        const auto waiting = steady_clock::now();
+        require(rejects([&] { (void)request("/stall", options, pending.get_token()); }, "cancelled")
+                    && steady_clock::now() - waiting < seconds(4),
+                "pending reads and writes must wake before their network timeout");
+    }
 }
 
 void testAuthenticatedSocketProbe(
@@ -471,7 +502,7 @@ void testAuthenticatedSocketProbe(
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string(argv[1]) == "--http-reads") {
-            testHttpReads(argv[2]);
+            testHttpRequests(argv[2]);
             std::cout << "managed editor HTTP reads passed\n";
             return 0;
         }

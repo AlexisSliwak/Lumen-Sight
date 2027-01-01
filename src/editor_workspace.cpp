@@ -114,7 +114,7 @@ public:
     }
 
 private:
-    std::unique_ptr<detail::RunningProcess> child_;
+    std::optional<detail::RunningProcess> child_;
     void start() {
         const char* base = SDL_GetBasePath();
         if (!base) throw std::runtime_error("Could not locate the installed editor.");
@@ -140,7 +140,7 @@ private:
         const auto entry = detail::pathToUtf8(script);
         const auto executable = detail::pathToUtf8(editor);
         const char* args[] = {node.c_str(), entry.c_str(), executable.c_str(), nullptr};
-        child_ = std::make_unique<detail::RunningProcess>(SDL_CreateProcess(args, true));
+        child_.emplace(detail::startWorkspaceService(args));
         if (!child_->get()) {
             child_.reset();
             throw std::runtime_error("Could not start the desktop runtime.");

@@ -5,10 +5,12 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #endif
 
 void require(bool condition, const char* message) {
@@ -17,6 +19,15 @@ void require(bool condition, const char* message) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--service-probe") {
+#if defined(_WIN32)
+            // A console client may have an invisible message-only window.
+            if (const auto window = GetConsoleWindow(); window && IsWindowVisible(window)) return 3;
+#endif
+            if (std::cin.get() != 'q') return 4;
+            std::cout << "ready" << std::flush;
+            return 0;
+        }
         if (argc == 3) {
 #if defined(_WIN32)
             _setmode(_fileno(stdout), _O_BINARY);
@@ -37,6 +48,16 @@ int main(int argc, char** argv) {
             if (mode == "closed") std::fclose(stdout);
             if (mode == "overflow" || mode == "closed") SDL_Delay(10000);
             return mode == "error" ? 7 : 0;
+        }
+        {
+            const char* args[]{argv[0], "--service-probe", nullptr};
+            lumen::detail::RunningProcess service(lumen::detail::startWorkspaceService(args));
+            require(service.get(), "workspace service must start");
+            auto* input = SDL_GetProcessInput(service.get());
+            require(input && SDL_WriteIO(input, "q", 1) == 1, "workspace service input failed");
+            SDL_CloseIO(input);
+            const auto reply = lumen::detail::readBoundedProcess(service.release(), 5);
+            require(reply.output == "ready", "workspace service needs working pipes without a console");
         }
         const auto run = [&](const char* mode, std::size_t count, std::size_t maximum,
                              std::stop_token stop = {}) {

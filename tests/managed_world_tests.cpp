@@ -57,6 +57,12 @@ void testHashAndBase64() {
         lumen::managedWorldBase64(bytes("a")) == "YQ=="
             && lumen::managedWorldBase64(bytes("ab")) == "YWI=",
         "managed bundle base64 padding must be canonical");
+    require(
+        lumen::managedWorldUploadJson(bytes("ab"), 0)
+            == "{\"content_base64\":\"YWI=\",\"expected_world_revision\":0}\n"
+        && lumen::managedWorldUploadJson(content, 9'007'199'254'740'991ULL)
+            == "{\"content_base64\":\"YWJj\",\"expected_world_revision\":9007199254740991}\n",
+        "world uploads must retain padding and the exact base revision");
 }
 
 void testDeterministicRoundTrip() {

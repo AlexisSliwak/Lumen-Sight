@@ -33,6 +33,9 @@ public:
 [[nodiscard]] std::string managedWorldBase64(
     std::span<const std::byte> content);
 
+[[nodiscard]] std::string managedWorldUploadJson(
+    std::span<const std::byte> archive, std::uint64_t expectedRevision);
+
 [[nodiscard]] std::string managedWorldSha256(
     std::span<const std::byte> content);
 
