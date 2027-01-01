@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import WebSocket, {WebSocketServer} from 'ws';
+import metadata from '../package.json' with {type: 'json'};
 import {
   EDGE_PROTOBUF_SUBPROTOCOL,
   decodeEdgeServerControl,
@@ -109,6 +110,7 @@ test('edge runtime snapshots preserve zone transitions and activation reasons', 
   if (envelope.payload?.$case !== 'runtimeSnapshot') {
     assert.fail('Expected a runtime snapshot.');
   }
+  assert.equal(envelope.payload.value.edge?.version, metadata.version);
   assert.deepEqual(envelope.payload.value.zones, [{
     homeId: home.id,
     zoneId: 'zone-entry',
@@ -228,6 +230,7 @@ test('cloud link negotiates protobuf and sends edge outbox records as binary fra
               assert.fail('Expected a binary edge hello.');
             }
             assert.equal(hello.payload.value.protocolVersion, 2);
+            assert.equal(hello.payload.value.version, metadata.version);
             assert.equal(hello.payload.value.homes[0]?.homeId, home.id);
             helloReceived = true;
           } catch (error) {

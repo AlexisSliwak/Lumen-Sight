@@ -101,7 +101,7 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
 }
 
 module.exports = async function updates({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win}) {
-  const {dataFormats, formatMarker} = await import('../../dist/shared/releases.js');
+  const {dataFormats, formatMarker, runningNotes} = await import('../../dist/shared/releases.js');
   const {loadPreferences, savePreferences} = await import('../../dist/cli/services/studio-settings.js');
   const {configDirectory, cacheDirectory} = await import('../../dist/cli/services/platform-paths.js');
   const directory = configDirectory(process.platform, process.env, profile);
@@ -199,7 +199,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await click('.release-notes:first-child summary');
     await click('.version-state + .release-notes summary');
     const notes = await evaluate("Array.from(document.querySelectorAll('.release-notes[open] div'), n => n.innerText)");
-    assert.match(notes[0], /room/i);
+    assert.equal(notes[0], runningNotes);
     assert.equal(notes[1], 'Save interrupted layouts.');
     await screenshot('release-notes');
     await control('Download installer');

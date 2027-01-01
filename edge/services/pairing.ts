@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import metadata from '../package.json' with {type: 'json'};
 import type {DeviceIdentity} from './device-identity.js';
 import type {SecretStore} from './secret-store.js';
 
@@ -57,7 +58,7 @@ export async function resolveEdgeCloudConfiguration(options: {
       pairingCode: options.pairingCode,
       identity: options.identity,
       ...(options.expectedHomeId !== undefined ? {expectedHomeId: options.expectedHomeId} : {}),
-      version: options.version ?? '0.9.0',
+      version: options.version ?? metadata.version,
       architecture: options.architecture ?? process.arch,
       ...(options.fetchImplementation
         ? {fetchImplementation: options.fetchImplementation}

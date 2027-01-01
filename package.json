@@ -1,6 +1,6 @@
 {
   "name": "@lumensight/lumen",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "LumenSight desktop application and control plane",
   "private": true,
   "packageManager": "pnpm@11.5.1",

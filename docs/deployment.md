@@ -1,6 +1,6 @@
 # Deployment
 
-LumenSight 0.9.0 deploys as three independent services:
+LumenSight 0.9.1 deploys as three independent services:
 
 1. one shared control plane;
 2. one Linux edge per property; and

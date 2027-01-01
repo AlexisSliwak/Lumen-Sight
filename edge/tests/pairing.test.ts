@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createPublicKey, verify} from 'node:crypto';
 import test from 'node:test';
+import metadata from '../package.json' with {type: 'json'};
 import {DeviceIdentity} from '../services/device-identity.js';
 import {
   claimEdge,
@@ -26,11 +27,12 @@ test('one-time pairing proves Ed25519 key possession and persists the claim', as
       assert.equal(init?.method, 'POST');
       const body = JSON.parse(String(init?.body)) as Record<string, string>;
       assert.equal(body.pairing_code, 'ABCD-1234');
+      assert.equal(body.version, metadata.version);
       assert.equal(
         verify(
           null,
           Buffer.from(
-            ['lumensight-edge-claim-v2', 'ABCD-1234', '0.9.0', 'arm64']
+            ['lumensight-edge-claim-v2', 'ABCD-1234', metadata.version, 'arm64']
               .join('\0'),
             'utf8',
           ),
@@ -53,7 +55,6 @@ test('one-time pairing proves Ed25519 key possession and persists the claim', as
       identity,
       controlPlaneUrl: 'https://control.example',
       pairingCode: 'abcd-1234',
-      version: '0.9.0',
       architecture: 'arm64',
       fetchImplementation,
     });

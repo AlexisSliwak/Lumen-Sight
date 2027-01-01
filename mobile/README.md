@@ -1,6 +1,6 @@
 # LumenSight Mobile
 
-The React Native 0.87.1 client for LumenSight 0.9.0 manages one selected
+The React Native 0.87.1 client for LumenSight 0.9.1 manages one selected
 property at a time. On Android and iOS, it reports controller readings and
 guides mapping passes using frames captured on the phone. See [Build and
 test](#build-and-test) for a local setup and the [mobile runbook](../docs/mobile.md)

@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import type {HomeSummary} from '../../shared/contracts.js';
+import {runningNotes} from '../../shared/releases.js';
 import {createControlPlane} from '../../server/app.js';
 import {generateTotp} from '../../server/security.js';
 import {ControlRepository, MemoryEventBus, MemoryStatePersistence} from '../../server/store.js';
@@ -53,7 +54,7 @@ for (const cleanupFails of [false, true]) test(cleanupFails
   assert.ok(application.actions?.some(item => item.key === 'idea'));
   assert.ok(application.actions?.some(item => item.key === 'bug'));
   assert.equal(application.actions?.some(item => item.key === 'install'), false);
-  assert.match((await workspace.request('notes', '', '', {})).description ?? '', /room/u);
+  assert.equal((await workspace.request('notes', '', '', {})).description, runningNotes);
   const available = await workspace.request('check', '', '', {});
   const install = available.actions?.find(item => item.key === 'install');
   assert.ok(install?.target && install.confirm);

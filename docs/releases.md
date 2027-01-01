@@ -20,7 +20,7 @@ Use a fresh directory with one installer. For example, to check the
 Stable Linux x64 DEB from a Bash shell in that directory, run
 
 ```bash
-package=LumenSight-Desktop-0.9.0-linux-x64.deb
+package=LumenSight-Desktop-0.9.1-linux-x64.deb
 test -s "$package" && test -s build.json &&
   grep -F "  $package" SHA256SUMS &&
   grep -F '  build.json' SHA256SUMS &&
@@ -66,6 +66,13 @@ verify the required channels and platforms, then point clients at the new
 directory. Keep the previous feed available until the switch is complete.
 
 ## Update from the app
+
+On Windows, update 0.9.0 before opening a managed property. Its background
+checks can leave terminal windows open. Preserve unfinished work and close
+the model editor to stop the requests. Use **Application → Check for updates**
+in Studio. If you installed the standalone editor too, open its workspace
+without loading a property and use **Settings → Check now**. Update both
+copies to 0.9.1 or later. This patch keeps the 0.9.0 saved-data formats.
 
 Studio and the phone ask **Check for updates automatically?** on first
 launch. **Enable checks** contacts the public GitHub API at launch and once

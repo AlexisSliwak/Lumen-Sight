@@ -6,7 +6,7 @@ worker verify the recorded SHA-256 before starting.
 
 ## Fixed-camera pose model
 
-LumenSight 0.9.0 uses the pinned official MMPose RTMO-s Body7 640x640 ONNX SDK
+LumenSight 0.9.1 uses the pinned official MMPose RTMO-s Body7 640x640 ONNX SDK
 artifact for anonymous multi-person pose:
 
 | Value | Expected |

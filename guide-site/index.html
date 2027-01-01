@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="guide-version" content="0.9.0">
+    <meta name="guide-version" content="0.9.1">
     <meta name="theme-color" content="#0d0e10">
     <meta name="description" content="Set up LumenSight Studio, map rooms with your phone and test how lighting responds before activating a property.">
     <meta property="og:title" content="LumenSight — Light Engine Operator Guide">
@@ -103,7 +103,7 @@
               <button data-later>Later</button>
             </div>
           </div>
-          <details><summary>What’s new in this guide</summary><p data-running-notes>Choose Troubleshoot this step for fixes that match your setup. Follow the return link to pick up where you left off. Use Saved to keep a setup step, reference topic, editor view or simulation handy. Export progress to move saved instructions and checklists between browsers. Download any of the six short simulations as a .sim file to run offline.</p></details>
+          <details><summary>What’s new in this guide</summary><p data-running-notes>See Studio and phone updates for the Windows fix. If you use both Studio and the standalone editor, the guide explains how to update each copy without opening a managed property.</p></details>
         </section>
         <section aria-labelledby="progress-title">
           <h3 id="progress-title">Setup progress</h3>
@@ -158,7 +158,7 @@
       <section class="hero" id="top">
         <div class="wrap cover">
           <div class="hero-copy">
-            <p class="eyebrow">Light Engine <span></span> v0.9.0</p>
+            <p class="eyebrow">Light Engine <span></span> v0.9.1</p>
             <h1>Operator<br>guide<span>.</span></h1>
             <p class="lede">Set up LumenSight, map your rooms, and test how lighting responds to movement.</p>
             <div class="hero-actions">
@@ -519,6 +519,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <p id="quickstart-offline" data-topic="Read the guide offline"><strong>Read the guide offline.</strong> Choose <b>Application → Operator guide</b> in Studio or <b>Open operator guide</b> in the native Workspace. The guide opens on <code>127.0.0.1</code>. Choose <b>Saved</b> in the top bar to save the current instruction or return to your last setup step. Use <b>Get local link</b> to open the address yourself. <b>Stop local guide</b> or <b>Stop guide</b> closes the server. Export progress before closing if you will use another browser, file or port.</p>
             <details id="quickstart-updates" data-topic>
               <summary>Studio and phone updates</summary>
+              <p><strong>Windows Terminal keeps opening in 0.9.0.</strong> Preserve your work and close the model editor to stop the extra windows. Update to 0.9.1 or later before reopening a managed property. Open Studio without opening a property and use <b>Application → Check for updates</b>. If you also installed the standalone editor, update it separately from <b>Workspace → Settings → Check now</b>.</p>
             <p>At first launch, choose <b>Enable checks</b> to check GitHub at launch and daily while open. Studio and the phone show the channel and version on the main screen. Choose <b>View update</b> for details or dismiss that version until your next launch. <b>No thanks</b> keeps checks manual.</p>
             <p>Choose Application → Stable or Nightly → Check for updates. Read <b>What’s new</b> for the running and offered builds. Choose <b>Download installer</b>, then <b>Later</b> to keep it under Application. Save your work and close Light study and the editor. Choose <b>Update and Restart</b>. If Windows reports files in use, save your work and close the listed apps before retrying. Studio verifies both versions and checks startup. If startup fails it tries to restore the previous version. Check the running version at the same shortcut. Keep projects outside a portable app folder.</p>
               <p>Stable is the default. In Application, type in <b>Find a setting</b>, use the arrow keys and press Enter. Results show current choices. Under <b>Compare with defaults</b>, choose <b>Restore</b> for one preference. <b>Review</b> opens the separate update permissions. <b>Not chosen</b> means the prompt is unanswered. <b>Keep checks manual</b> answers a pending prompt. Change automatic checks in Application or phone Settings. In Studio, turn on Automatic downloads separately. Use Cancel update to stop a transfer. Import keeps this computer’s permissions for checks and downloads. Restore defaults turns both off. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
@@ -1397,7 +1398,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
       </section>
     </main>
     <footer class="wrap">
-      <a href="#top">LumenSight · v0.9.0</a>
+      <a href="#top">LumenSight · v0.9.1</a>
       <a href="#library">Guide reference ↑</a>
     </footer>
 

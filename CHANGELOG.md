@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.9.1
+
+### Windows update
+
+The model editor no longer opens extra terminal windows while loading,
+saving or monitoring a managed property. This fix applies to both the
+editor included with Studio and the standalone editor.
+
+- If you use 0.9.0 on Windows, preserve your edits and close the managed
+  property before updating. You can check for updates from the workspace
+  without reopening the property.
+- In Studio, open Application and choose Stable → Check for updates.
+  For a separate editor installation, use Workspace → Settings → Check now.
+  Download the installer, then choose Update and Restart when ready.
+  If you installed both products separately, update each one.
+- Your settings, projects and drafts stay in place. This patch uses the
+  same saved-data formats as 0.9.0. Updating Studio leaves the property
+  controller running.
+
+### Editing and recovery
+
+- The editor loads and saves managed layouts without starting an external
+  HTTP client or writing an extra upload file.
+- A cloud outage no longer triggers a sign-in refresh. An expired session
+  can still renew once and retry the read.
+- If the controller cannot confirm a save, the editor keeps the layout
+  open for review. Check the active layout before trying again.
+- Forcing software rendering now works even when the preferred graphics
+  driver is unavailable. The graphics report identifies the active driver.
+
+### Controllers and updates
+
+- Controller pairing, connections and status reports use the installed
+  controller version.
+- Local coordinator readiness checks use less CPU and require HTTP 200.
+  They keep the existing timeout.
+- The operator guide explains how to update each Windows installation.
+  Studio keeps the full release notes available after you choose Later.
+
 ## 0.9.0
 
 ### Start here

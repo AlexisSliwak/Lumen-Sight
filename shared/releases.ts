@@ -8,15 +8,11 @@ export const localFeedMaximumBytes = 1024 * 1024;
 export const installerDownloadTimeoutMs = 15 * 60_000;
 
 // Ship the highlights with the clients so reading them never needs network consent.
-export const notesVersion = '0.9.0';
+export const notesVersion = '0.9.1';
 export const runningNotes = [
-  'Explore a room without hardware. Compare ways to clear a sightline in Light study and test a late return to view.',
-  'Pin live readings, find active zones and trace a light change to its camera or occupancy evidence.',
-  'Edit a path at the playhead, review zone assignments and correct calibration markers individually.',
-  'On the phone, return to count edits, prepare three survey positions and check a missing mapping result.',
-  'Compare service checks, review update activity and return to the exact setup step after troubleshooting offline.',
-  'Replace a lost authenticator using a spare recovery code, review sessions and retire paired phones.',
-  'Review Stable or Nightly releases in the app. Choose Later or Update and Restart on desktop. The same shortcut opens the new build.',
+  'The Windows model editor no longer opens extra terminal windows while loading, saving or monitoring a managed property. Update both Studio and the standalone editor if you use both.',
+  'A cloud outage leaves your sign-in intact. If a save is unconfirmed, the editor keeps your work open so you can review the active layout before retrying.',
+  'Controller pairing and live status now report the installed controller version. This update keeps the same saved-data formats as 0.9.0.',
 ].join('\n\n');
 
 // Each number identifies a mutually readable family of persisted data. Change it before

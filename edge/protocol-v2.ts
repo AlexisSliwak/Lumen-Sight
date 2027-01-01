@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import metadata from './package.json' with {type: 'json'};
 import {cameraIssue} from './generated/camera-health.js';
 import {overrideWireFields} from './generated/light-overrides.js';
 import {
@@ -215,7 +216,7 @@ function edgeStatus(value: RuntimeSnapshot): EdgeStatus {
     edgeId: value.edgeId,
     connected: value.connectedToCloud,
     activeLease: value.activeLease,
-    version: '0.9.0',
+    version: metadata.version,
     observedAtUnixMs: 0,
     diagnostic: value.connectedToCloud ? 'online' : 'offline_local_control',
   };
@@ -364,7 +365,7 @@ export function encodeEdgeHello(
       $case: 'hello',
       value: {
         edgeId,
-        version: '0.9.0',
+        version: metadata.version,
         challengeSignature: new Uint8Array(),
         cachedHomeIds: homes.map((home) => home.id),
         resumeAfterSequence: Math.max(

@@ -1,6 +1,6 @@
 # Running LumenSight locally
 
-This is the executable source-checkout runbook for LumenSight 0.9.0. It
+This is the executable source-checkout runbook for LumenSight 0.9.1. It
 covers the guide, durable control plane, desktop workspace and editor, Linux edge,
 React Native app, cameras, Home Assistant lights, lifecycle, tests, and shutdown.
 

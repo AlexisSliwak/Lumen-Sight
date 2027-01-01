@@ -2,18 +2,30 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import test from 'node:test';
-import {notesVersion} from '../../shared/releases.js';
+import {notesVersion, runningNotes} from '../../shared/releases.js';
 import {packageMetadata, packageRoot} from '../runtime.js';
 
-async function readJson(path: string): Promise<Record<string, unknown>> {
-  return JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+async function readJson(path: string) {
+  const value: unknown = JSON.parse(await readFile(path, 'utf8'));
+  assert.ok(value && typeof value === 'object' && !Array.isArray(value), path);
+  return value;
 }
 
+test('desktop, services, phone and guide match the root release', async () => {
+  for (const packageName of ['desktop', 'edge', 'cloud-worker', 'guide-site', 'mobile']) {
+    const metadata = await readJson(join(packageRoot, packageName, 'package.json'));
+    assert.ok('version' in metadata, packageName);
+    assert.equal(metadata.version, packageMetadata.version, packageName);
+  }
+  const project = await readFile(join(packageRoot, 'mobile/ios/Runner.xcodeproj/project.pbxproj'), 'utf8');
+  const versions = [...project.matchAll(/MARKETING_VERSION = ([^;]+);/gu)];
+  assert.ok(versions.length > 0, 'Expected an iOS release version');
+  for (const [, version] of versions) assert.equal(version, packageMetadata.version, 'iOS');
+});
+
 test('root package version governs guide, native, package, and changelog metadata', async () => {
-  const [guidePackage, desktop, vcpkg, changelog, guide, cmake, editor] =
+  const [vcpkg, changelog, guide, cmake, editor] =
     await Promise.all([
-      readJson(join(packageRoot, 'guide-site', 'package.json')),
-      readJson(join(packageRoot, 'desktop', 'package.json')),
       readJson(join(packageRoot, 'vcpkg.json')),
       readFile(join(packageRoot, 'CHANGELOG.md'), 'utf8'),
       readFile(join(packageRoot, 'guide-site', 'index.html'), 'utf8'),
@@ -22,8 +34,8 @@ test('root package version governs guide, native, package, and changelog metadat
     ]);
 
   assert.equal(notesVersion, packageMetadata.version, 'Update the bundled release highlights');
-  assert.equal(guidePackage.version, packageMetadata.version);
-  assert.equal(desktop.version, packageMetadata.version);
+  assert.ok(runningNotes.trim(), 'Bundle nonempty highlights for offline use');
+  assert.ok('version-string' in vcpkg);
   assert.equal(vcpkg['version-string'], packageMetadata.version);
   assert.equal(
     /^## ([^\r\n]+)/m.exec(changelog)?.[1],

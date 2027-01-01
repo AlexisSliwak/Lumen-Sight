@@ -1,6 +1,6 @@
 {
   "name": "@lumensight/desktop",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "LumenSight desktop lighting studio",
   "type": "module",
   "main": "dist/main.cjs",
