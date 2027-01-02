@@ -1,4 +1,4 @@
-import {fork, type ChildProcess} from 'node:child_process';
+import {spawn, type ChildProcess} from 'node:child_process';
 import {constants} from 'node:fs';
 import {copyFile, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rm, unlink} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
@@ -92,15 +92,18 @@ function send(child: ChildProcess, message: RestartPlan | 'apply', response: str
   });
 }
 
-function launchWorker(execPath: string, cwd: string) {
+export function launchUpdateWorker(execPath: string, worker: string, cwd: string) {
   const env = {...process.env};
   // A channel switch must select the new build's profile. Do not pass the old
   // runtime identity, Node switches, or service credentials to an installer.
   for (const key of Object.keys(env)) {
     if (/^(?:NODE_|ELECTRON_|LUMEN_(?!UPDATE_SOURCE$))/iu.test(key)) delete env[key];
   }
-  const worker = fileURLToPath(new URL('./package-runner.js', import.meta.url));
-  const child = fork(worker, [], {cwd, execPath, env, execArgv: [], detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc']});
+  // Electron's fork sets ELECTRON_RUN_AS_NODE even with a custom execPath.
+  // That makes both the startup check and relaunch run Studio as a Node CLI.
+  const child = spawn(execPath, [worker], {
+    cwd, env, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
   child.on('error', () => { if (child.connected) child.disconnect(); });
   return child;
 }
@@ -198,7 +201,8 @@ export async function prepareRestart(request: RestartRequest, signal: AbortSigna
           runtime = copy;
         }
         signal.throwIfAborted();
-        worker = launchWorker(runtime ?? paths.node, directory);
+        const script = fileURLToPath(new URL('./package-runner.js', import.meta.url));
+        worker = launchUpdateWorker(runtime ?? paths.node, script, directory);
         await send(worker, plan, 'ready', signal);
         signal.throwIfAborted();
         if (!worker.connected) throw new Error(cannotStart);

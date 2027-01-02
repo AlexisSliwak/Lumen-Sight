@@ -1369,8 +1369,11 @@ against the platform, architecture, format, size and digest. For GitHub
 packages it also matches the tag and commit in `build.json` and verifies
 the published checksums before accepting either package. After explicit
 approval and a clean-workspace check, a [separate process](../cli/services/package-runner.ts)
-waits for the app to exit and checks the active installation again. The OS
-package manager replaces the installed version at the existing shortcut.
+waits for the app to exit and checks the active installation again. Studio
+starts the bundled Node executable directly with an IPC channel. Electron’s
+fork helper would set `ELECTRON_RUN_AS_NODE` in the worker and cause Studio
+to run as a command-line process during startup checks and relaunch.
+The OS package manager replaces the installed version at the existing shortcut.
 [Portable Studio](../cli/services/portable-update.ts) compares the whole app
 directory with the published archive before swapping directories. Unexpected
 files block replacement. The worker frees its temporary reference before

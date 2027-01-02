@@ -100,9 +100,18 @@ Studio and the phone show **View update** when a release is available.
 Choose **No thanks** to keep checks manual. Stable is the default.
 Open **Application** to read **What’s new**, check manually or allow
 automatic downloads separately. Choose **Later** to keep a verified download
-for another session. Save your work, close the editor and choose **Update and
+for another session.
+
+**Using Studio 0.9.0 or 0.9.1?** Save your work, close Studio and the editor,
+then [install the verified Desktop download](docs/releases.md#update-from-the-app).
+**Update and Restart** in those builds can roll back a working update.
+On Windows, update 0.9.0 before reopening a managed property. Update a
+separately installed editor too.
+
+In newer builds, save your work, close the editor and choose **Update and
 Restart** in Studio. Approve the system prompt if asked. The same shortcut
-opens the new version, including after a channel switch.
+opens the new version, including after a channel switch. Check the running
+version under **Application** when Studio reopens.
 Use **Compare with defaults** to restore one preference at a time.
 
 Sign in directly on the private Docker stack. **Use browser** works with a

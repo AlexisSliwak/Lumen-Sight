@@ -6,6 +6,29 @@ const {readFileSync, writeFileSync} = require('node:fs');
 const {basename, join} = require('node:path');
 const {dialog, shell} = require('electron');
 
+// Electron changes how fork starts a child, even with a separate Node executable.
+// Exercise the actual main process and IPC without authorizing an installation.
+async function checkUpdateWorker(profile) {
+  const {once} = require('node:events');
+  const {launchUpdateWorker} = await import('../../dist/cli/services/managed-update.js');
+  const script = join(profile, 'restart check.cjs');
+  writeFileSync(script, `
+    process.once('message', command => {
+      process.send({command, nodeMode: 'ELECTRON_RUN_AS_NODE' in process.env,
+        oldVersion: 'LUMEN_STUDIO_VERSION' in process.env});
+      process.disconnect();
+    });
+  `);
+  const child = launchUpdateWorker('node', script, profile);
+  const closed = once(child, 'close');
+  let reply;
+  child.once('message', message => { reply = message; });
+  child.send('check');
+  assert.deepEqual(await closed, [0, null]);
+  assert.deepEqual(reply, {command: 'check', nodeMode: false, oldVersion: false},
+    'The updater must be able to start Studio as a desktop app for both verification and relaunch');
+}
+
 function settingSearch(evaluate, visible) {
   const search = async text => {
     await evaluate(`(() => {
@@ -101,6 +124,7 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
 }
 
 module.exports = async function updates({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win}) {
+  await checkUpdateWorker(profile);
   const {dataFormats, formatMarker, runningNotes} = await import('../../dist/shared/releases.js');
   const {loadPreferences, savePreferences} = await import('../../dist/cli/services/studio-settings.js');
   const {configDirectory, cacheDirectory} = await import('../../dist/cli/services/platform-paths.js');

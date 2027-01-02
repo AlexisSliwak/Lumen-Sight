@@ -434,7 +434,12 @@ release links through [Studio packaging](../../../../packaging/studio/CMakeLists
 and [installation checks](../../../../scripts/ci/smoke-studio-installer.sh).
 Check both installs against the [unsigned matrix](../../../../docs/releases.md#verify-installers-without-publishing).
 Verify that a damaged upgrade preserves the working build and preferences.
-Follow the same shortcut across channels. Test startup with a locked keyring
+Start a confirmed update from the packaged Electron app so the
+[worker launch](../../../../cli/services/managed-update.ts) inherits Studio’s
+actual environment. Check that a healthy build reopens as a desktop app and
+that a failed startup restores the old app with a visible result. Verify
+preferences, drafts and postponed downloads in both cases. Follow the same
+shortcut across channels. Test startup with a locked keyring
 separately from the full sign-in diagnostic. Check split releases, missing
 metadata, unconfigured Debian packages, recovery, extra files in a portable
 app and retained drafts after removal in a disposable OS.

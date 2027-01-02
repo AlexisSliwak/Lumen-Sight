@@ -2,22 +2,27 @@
 
 ## 0.9.1
 
+### Updating Studio
+
+If you run Studio 0.9.0 or 0.9.1, skip Update and Restart. It can roll back
+a working update. Save your work and close Studio and the editor.
+Download the matching Desktop installer from LumenSight on GitHub Releases,
+verify it against SHA256SUMS and run it. For portable Studio, verify and
+extract the archive into a fresh folder. Keep the old copy until you check
+the new version in Application and confirm your projects open.
+
 ### Windows update
 
 The model editor no longer opens extra terminal windows while loading,
 saving or monitoring a managed property. This fix applies to both the
 editor included with Studio and the standalone editor.
 
-- If you use 0.9.0 on Windows, preserve your edits and close the managed
-  property before updating. You can check for updates from the workspace
-  without reopening the property.
-- In Studio, open Application and choose Stable → Check for updates.
-  For a separate editor installation, use Workspace → Settings → Check now.
-  Download the installer, then choose Update and Restart when ready.
-  If you installed both products separately, update each one.
-- Your settings, projects and drafts stay in place. This patch uses the
-  same saved-data formats as 0.9.0. Updating Studio leaves the property
-  controller running.
+- If you use 0.9.0 on Windows, preserve your edits and close the model
+  editor. Update before reopening a managed property.
+- If you also installed the standalone editor, update it separately using
+  Workspace → Settings → Check now or the Editor only download.
+- This patch keeps the 0.9.0 saved-data formats. Updating Studio leaves
+  the property controller running.
 
 ### Editing and recovery
 
@@ -36,8 +41,7 @@ editor included with Studio and the standalone editor.
   controller version.
 - Local coordinator readiness checks use less CPU and require HTTP 200.
   They keep the existing timeout.
-- The operator guide explains how to update each Windows installation.
-  Studio keeps the full release notes available after you choose Later.
+- Studio keeps the full release notes available after you choose Later.
 
 ## 0.9.0
 

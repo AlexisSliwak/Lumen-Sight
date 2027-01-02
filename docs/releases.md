@@ -67,12 +67,26 @@ directory. Keep the previous feed available until the switch is complete.
 
 ## Update from the app
 
-On Windows, update 0.9.0 before opening a managed property. Its background
-checks can leave terminal windows open. Preserve unfinished work and close
-the model editor to stop the requests. Use **Application → Check for updates**
-in Studio. If you installed the standalone editor too, open its workspace
-without loading a property and use **Settings → Check now**. Update both
-copies to 0.9.1 or later. This patch keeps the 0.9.0 saved-data formats.
+**Starting from Studio 0.9.0 or 0.9.1 on any platform?** Skip **Update and
+Restart**. Those builds can mistake a working installation for a failed
+startup and roll it back. This also applies if you already chose **Later**
+or saw a recovery warning.
+
+1. Preserve unfinished work. Close Studio and the model editor. On Windows,
+   0.9.0 can open extra terminal windows while a managed property is open.
+   Leave it closed until you update.
+2. [Verify and install the matching Desktop package](#install-and-verify).
+   For portable Studio, verify the ZIP or tar.gz instead and extract it into
+   a new folder. Keep the previous copy and any recovery folder.
+3. Launch the updated copy. Check the running version under **Application**
+   and confirm your layouts and drafts are available. If you also installed
+   the standalone editor, update it separately using **Workspace → Settings
+   → Check now** without opening a property, or use **Editor only**.
+   Both Windows copies need 0.9.1 or later. This patch keeps the 0.9.0
+   saved-data formats.
+
+The in-app steps below apply to newer Studio builds, the standalone editor
+and the phone.
 
 Studio and the phone ask **Check for updates automatically?** on first
 launch. **Enable checks** contacts the public GitHub API at launch and once
@@ -232,6 +246,15 @@ The new machine starts at the first step with the same packages. The test
 Nightlies expire after one day.
 The Windows job in **Light Engine CI** also exercises changes of the standalone
 editor’s bundled Node runtime. Keep installation tests off operator machines.
+
+Also exercise **Update and Restart** from a packaged Studio window with
+two disposable, verified builds. Choose **Later**, reopen, cancel the
+restart once and then confirm. Verify the startup result, the running
+version at the original shortcut, retained settings and drafts, and
+removal of the matching download. Repeat with a build that fails its
+startup check. The previous app should reopen with a recovery message
+and the verified download should remain available. Launching just the
+Node helper misses the environment that Electron supplies.
 
 The **Mobile Capture CI** workflow builds the unsigned iOS app, installs a simulator
 build on a temporary iPhone, compares the installed launcher icon with the
