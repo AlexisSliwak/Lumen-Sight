@@ -11,7 +11,15 @@ for (const status of [0, 27]) {
     const result = spawnSync(process.execPath, [
       launcher, process.execPath, '-e', `
         const suite = process.env.LUMEN_VERIFY_SUITE;
-        console.log(JSON.stringify({suite, profile: require('node:os').tmpdir()}));
+        const profile = require('node:os').tmpdir();
+        console.log(JSON.stringify({suite, profile}));
+        if (suite === 'application') {
+          const fs = require('node:fs');
+          const {join} = require('node:path');
+          const cache = join(profile, 'lumensight-ui-stub', 'studio-update-stable');
+          fs.mkdirSync(cache, {recursive: true});
+          fs.writeFileSync(join(cache, 'ready.json'), '{}');
+        }
         if (suite === 'navigation') process.exitCode = ${status};
       `, '--', '--verify-studio',
     ], {encoding: 'utf8', windowsHide: true, env: {...process.env, LUMEN_VERIFY_SUITE: 'room'}});

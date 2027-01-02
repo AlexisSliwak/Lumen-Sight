@@ -256,6 +256,11 @@ startup check. The previous app should reopen with a recovery message
 and the verified download should remain available. Launching just the
 Node helper misses the environment that Electron supplies.
 
+In a separate test, close Studio during recovery package preparation
+before confirming the restart. Check that the original version opens,
+the postponed download still verifies and this attempt’s temporary
+directory is gone. Leave any other recovery directories intact.
+
 The **Mobile Capture CI** workflow builds the unsigned iOS app, installs a simulator
 build on a temporary iPhone, compares the installed launcher icon with the
 built icon and checks removal. Inspect the `installed-ios-launcher` artifact.

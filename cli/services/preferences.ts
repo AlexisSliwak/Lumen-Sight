@@ -148,7 +148,7 @@ export class DesktopPreferences {
   cancel() {
     ++this.#generation;
     this.#checking = false;
-    this.#prepared?.cancel();
+    void this.#prepared?.cancel();
     this.#prepared = undefined;
     this.#request?.abort();
     this.#request = undefined;
@@ -188,13 +188,13 @@ export class DesktopPreferences {
       const saved = await load(this.#file);
       if (!safe || saved.value.channel !== this.value.channel) {
         this.#warning = 'Update postponed. Save your layout, finish any open forms and return to Settings to restart.';
-        restart.cancel();
+        await restart.cancel();
         return false;
       }
       await restart.apply();
       return true;
     } catch {
-      restart.cancel();
+      await restart.cancel();
       this.#warning = 'Could not restart. Your editor is still running. Review the selected release and try again.';
       return false;
     }
@@ -354,7 +354,7 @@ export class DesktopPreferences {
             if (this.#request === controller) this.#progress = 'Recovery package · ' + percent + '%';
           });
           if (!await permitted().catch(() => false) || this.#request !== controller) {
-            restart.cancel();
+            await restart.cancel();
             throw new Error('The update was postponed. Review your preferences before restarting.');
           }
           this.#prepared = restart;

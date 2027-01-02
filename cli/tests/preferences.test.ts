@@ -388,7 +388,7 @@ for (const condition of ['ready', 'unsaved', 'other window switched', 'cancel', 
             calls.push('apply');
             if (condition === 'worker exited') throw new Error('gone');
           },
-          cancel() { calls.push('cancel'); },
+          async cancel() { calls.push('cancel'); },
         };
       }});
     t.after(() => settings.stop());

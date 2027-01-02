@@ -39,6 +39,7 @@ export class SettingsDesk {
   #offer: DesktopOffer | undefined;
   #ready: ReadyInstaller | undefined;
   #operation: AbortController | undefined;
+  #fileWork: Promise<void> | undefined;
   #automatic = false;
   #restorePending = false;
   #timer: NodeJS.Timeout | undefined;
@@ -63,12 +64,14 @@ export class SettingsDesk {
       if (result && !win.isDestroyed()) this.#publish({outcome: result.status});
     });
     this.#schedule(true);
-    win.once('closed', () => {
-      clearTimeout(this.#timer);
-      this.#operation?.abort();
-      this.#operation = undefined;
-    });
     win.on('focus', () => this.#refresh());
+  }
+
+  close() {
+    clearTimeout(this.#timer);
+    this.#operation?.abort();
+    this.#operation = undefined;
+    return this.#fileWork;
   }
 
   // Stable and Nightly share preferences. A background download must also
@@ -145,6 +148,7 @@ export class SettingsDesk {
   #finish(operation: AbortController) {
     if (operation !== this.#operation) return;
     this.#operation = undefined;
+    this.#fileWork = undefined;
     this.#automatic = false;
     // Some cancelled requests still resolve. Report the stop even when no exception was thrown.
     const cancelled = operation.signal.aborted;
@@ -192,7 +196,8 @@ export class SettingsDesk {
         notification: automatic ? updateNotice(info, this.#state.value, this.#dismissedVersion) : ''});
       if (automatic && info.state === 'available' && !this.#ready && this.#state.automaticDownloads) {
         this.#finish(operation);
-        await this.#download(offer, true);
+        this.#fileWork = this.#download(offer, true);
+        await this.#fileWork;
       }
     } catch (error) { this.#failure(operation, error); }
     finally {
@@ -244,9 +249,7 @@ export class SettingsDesk {
     finally { this.#finish(operation); }
   }
 
-  async #restart() {
-    const saved = this.#ready;
-    if (!saved) throw new Error('Check for updates and download an installer first.');
+  async #restart(saved: ReadyInstaller) {
     const operation = this.#begin('verifying');
     const {signal} = operation;
     let restart: PreparedRestart | undefined;
@@ -292,7 +295,7 @@ export class SettingsDesk {
       }
       this.#failure(operation, error);
     } finally {
-      restart?.cancel();
+      await restart?.cancel();
       if (!this.#restarting) this.#finish(operation);
     }
   }
@@ -381,11 +384,16 @@ export class SettingsDesk {
         if (folder && !this.#operation) void this.#local(folder);
         break;
       }
-      case 'restart': void this.#restart(); break;
+      case 'restart': {
+        const saved = this.#ready;
+        if (!saved) throw new Error('Check for updates and download an installer first.');
+        this.#fileWork = this.#restart(saved);
+        break;
+      }
       case 'download': {
         const offer = this.#offer;
         if (!offer || offer.info.state !== 'available') throw new Error('Check the selected channel again before downloading.');
-        void this.#download(offer, false);
+        this.#fileWork = this.#download(offer, false);
         break;
       }
       default: throw new Error('Unknown application setting.');

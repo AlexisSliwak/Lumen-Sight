@@ -1,4 +1,6 @@
+import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {globSync} from 'node:fs';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
@@ -24,6 +26,13 @@ for (const suite of suites) {
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
     if (process.exitCode) break;
+    if (suite === 'application') {
+      const cache = 'lumensight-ui-*/**/studio-update-stable/';
+      assert.equal(globSync(cache + 'ready.json', {cwd: profile}).length, 1,
+        'Studio must keep the verified update when its replacement is interrupted');
+      assert.deepEqual(globSync(cache + 'download.part', {cwd: profile}), [],
+        'Studio must remove the interrupted download before quitting');
+    }
   } finally {
     await rm(profile, {recursive: true, force: true, maxRetries: 8});
   }

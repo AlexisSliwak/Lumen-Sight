@@ -1373,6 +1373,11 @@ waits for the app to exit and checks the active installation again. Studio
 starts the bundled Node executable directly with an IPC channel. Electron’s
 fork helper would set `ELECTRON_RUN_AS_NODE` in the worker and cause Studio
 to run as a command-line process during startup checks and relaunch.
+On normal close, Studio cancels unfinished transfers and allows up to
+five seconds for their cleanup and service shutdown. Before approval, only
+the current attempt can discard its temporary files. After handoff, the
+worker owns the recovery copy.
+
 The OS package manager replaces the installed version at the existing shortcut.
 [Portable Studio](../cli/services/portable-update.ts) compares the whole app
 directory with the published archive before swapping directories. Unexpected

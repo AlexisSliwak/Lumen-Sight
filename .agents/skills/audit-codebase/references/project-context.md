@@ -438,8 +438,9 @@ Start a confirmed update from the packaged Electron app so the
 [worker launch](../../../../cli/services/managed-update.ts) inherits Studio’s
 actual environment. Check that a healthy build reopens as a desktop app and
 that a failed startup restores the old app with a visible result. Verify
-preferences, drafts and postponed downloads in both cases. Follow the same
-shortcut across channels. Test startup with a locked keyring
+preferences, drafts and postponed downloads in both cases. Close Studio
+mid-transfer before confirming and check for leftover temporary copies.
+Follow the same shortcut across channels. Test startup with a locked keyring
 separately from the full sign-in diagnostic. Check split releases, missing
 metadata, unconfigured Debian packages, recovery, extra files in a portable
 app and retained drafts after removal in a disposable OS.

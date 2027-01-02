@@ -2,6 +2,7 @@ import {app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, screen, sess
 import {mkdtempSync} from 'node:fs';
 import {readFile, readdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
 import {dirname, join} from 'node:path';
 import {clearPlacements, loadPlacement, restorePlacement, savePlacement} from '../../dist/cli/services/studio-settings.js';
 import {feedbackUrl, releasesUrl} from '../../shared/releases';
@@ -421,10 +422,18 @@ async function start() {
     }
   });
   win.once('closed', () => {
+    // Electron can quit on the last window before an aborted update removes
+    // its temporary files. Bound the wait if a transfer or guide is stuck.
+    const hold = (event: Electron.Event) => event.preventDefault();
+    app.on('will-quit', hold);
     stop();
     desk.forgetRailway();
     study?.close();
-    void runtime.close().finally(() => app.quit());
+    const cleanup = Promise.allSettled([settings.close(), runtime.close()]);
+    void Promise.race([cleanup, delay(5_000, undefined, {ref: false})]).then(() => {
+      app.off('will-quit', hold);
+      app.quit();
+    });
   });
   await win.loadURL(base);
   if (!testing) { win.show(); return; }

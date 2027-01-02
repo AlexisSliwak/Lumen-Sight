@@ -15,7 +15,7 @@ import {DirectoryUpdateSource, prepareDestination, type UpdateCandidate} from '.
 
 export interface PreparedRestart {
   apply(): Promise<void>;
-  cancel(): void;
+  cancel(): Promise<void>;
 }
 
 export interface RestartRequest {
@@ -181,10 +181,10 @@ export async function prepareRestart(request: RestartRequest, signal: AbortSigna
   // and take the installation lock after an explicit restart decision.
   let decided = false;
   return {
-    cancel() {
+    async cancel() {
       if (decided) return;
       decided = true;
-      void discard();
+      await discard();
     },
     async apply() {
       if (decided) throw new Error(cannotStart);

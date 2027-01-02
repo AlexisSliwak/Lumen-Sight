@@ -2,8 +2,8 @@
 
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
-const {readFileSync, writeFileSync} = require('node:fs');
-const {basename, join} = require('node:path');
+const {existsSync, readFileSync, writeFileSync} = require('node:fs');
+const {basename, dirname, join} = require('node:path');
 const {dialog, shell} = require('electron');
 
 // Electron changes how fork starts a child, even with a separate Node executable.
@@ -142,7 +142,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     assets: Object.entries(files).map(([name, bytes]) =>
       ({name, size: bytes.length, digest: 'sha256:' + digest(bytes), state: 'uploaded'})),
   };
-  let defer = true;
+  let cancelDelay = 0;
   const transfers = [];
   let opened = '';
   let shown = '';
@@ -156,8 +156,8 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     assert.ok(files[name]);
     if (name === installer) {
       transfers.push(options.signal);
-      if (defer) return new Promise((_resolve, reject) =>
-        options.signal.addEventListener('abort', () => reject(new Error('Stopped')), {once: true}));
+      if (cancelDelay !== undefined) return new Promise((_resolve, reject) =>
+        options.signal.addEventListener('abort', () => setTimeout(reject, cancelDelay, new Error('Stopped')), {once: true}));
     }
     return new Response(Uint8Array.from(files[name]));
   };
@@ -275,7 +275,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await idle();
     assert.equal((await read()).value.automaticChecks, false);
 
-    defer = false;
+    cancelDelay = undefined;
     await settings('change', {automaticChecks: true, updateNotifications: false});
     await settings('allowDownloads');
     await click('[aria-label="Workspace"]');
@@ -336,6 +336,8 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     assert.equal((await read()).ready, false);
     assert.equal((await read()).failure, true);
     assert.equal((await read()).info, null, 'an invalid restored package needs a fresh check before offering another download');
+    await assert.rejects(settings('restart'), /Check for updates and download an installer first/u,
+      'a stale restart request must fail before it starts any background work');
     await until(() => evaluate("document.querySelector('.release-panel .primary')?.innerText.includes('Check for updates')"),
       'no unusable download actions after losing a postponed package');
     await control('Check for updates');
@@ -348,6 +350,15 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     assert.equal(loadPreferences(directory).automaticDownloads, false);
     await require('./services-panel.cjs').inspectWithInstaller({evaluate, visible, click});
     assert.equal((await read()).ready, true, 'inspecting services leaves the verified installer ready');
+    // A real transfer can take time to stop after the window closes.
+    if (process.env.LUMEN_VERIFY_SUITE === 'application') {
+      cancelDelay = 250;
+      await settings('download');
+      await until(() => transfers.length === 6 && existsSync(join(dirname(cached), 'download.part')),
+        'installer write in progress at shutdown');
+      assert.equal(transfers[5].aborted, false);
+      assert.deepEqual(readFileSync(cached), payload);
+    }
     console.log('Update consent, interruption, typing, postponed package, integrity and guarded restart passed.');
   } finally {
     globalThis.fetch = original.fetch;
